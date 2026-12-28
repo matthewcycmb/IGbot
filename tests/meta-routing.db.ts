@@ -1,0 +1,888 @@
+// Real queue and database, isolated schema. All Graph and Unipile calls are in memory.
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { after, before, beforeEach, describe, mock, test } from 'node:test';
+import OpenAI from 'openai';
+import { POST } from '../src/app/api/meta/route';
+import type { RemoteMessage } from '../src/provider';
+import { hugoReady, monitorSnapshot } from '../src/server/hugo-monitor';
+import { resetAfterGap, status as dashboard } from '../src/server/account';
+import { createBotAI, type BotAI, type BotInput } from '../src/server/bot-ai';
+import { CloudWake, wakeCloud } from '../src/server/cloud';
+import { mac } from '../src/server/config';
+import { clearData, configureDirectMessages, controlDb, db, owner, transaction } from '../src/server/db';
+import { deliverNext } from '../src/server/deliver';
+import { ingest } from '../src/server/inbox';
+import { metaChatId, metaReady } from '../src/server/meta-config';
+import { checkMetaRoute, metaStatus } from '../src/server/meta-routing';
+import { processNext, type Client } from '../src/server/process';
+
+const schema = 'meta_routing_' + randomBytes(10).toString('hex');
+const account = 'uni-account',
+  self = 'uni-bot',
+  group = 'group-1',
+  dm = 'direct-1';
+const metaId = '17841400000000001',
+  peer = '9007199254740993',
+  app = '120001',
+  handle = 'hugothedog.co';
+const secret = randomBytes(16).toString('hex'),
+  token = randomBytes(32).toString('hex');
+const messages: RemoteMessage[] = [];
+const seen: BotInput[] = [];
+const uniCalls: string[] = [],
+  uniSends: string[] = [],
+  graphCalls: string[] = [];
+const graphSends: { recipient: { id: string }; message: { text: string }; reply_to?: { mid: string } }[] = [];
+const actions: unknown[] = [];
+let actionResult: (() => Promise<Response>) | undefined;
+let created = false,
+  username = handle,
+  subscription = app;
+const api: Client = {
+  account: async (id) => ({ id, userId: self, active: true, name: handle }),
+  chat: async (_, id) => {
+    uniCalls.push(id);
+    return { id, group: id === group, name: 'demo' };
+  },
+  chats: async () => ({ items: [] }),
+  messages: async (_, id) => {
+    uniCalls.push(id);
+    return messages.filter((m) => m.chatId === id);
+  },
+  reactions: async (_, id) => {
+    uniCalls.push(id);
+    return [];
+  },
+  send: async (_, id, text) => {
+    uniCalls.push(id);
+    uniSends.push(text);
+    return { id: 'uni-' + uniSends.length };
+  },
+};
+const ai: BotAI = {
+  async decide(input) {
+    seen.push(input);
+    return { kind: 'answer', text: 'try charades' };
+  },
+  async restaurants() {
+    return 'test';
+  },
+};
+async function graphFetch(input: string | URL, init: RequestInit = {}) {
+  const url = new URL(input);
+  const request = init.method + ' ' + url.pathname;
+  graphCalls.push(request);
+  assert.equal(
+    url.origin,
+    process.env.META_LOGIN === 'unified' ? 'https://graph.facebook.com' : 'https://graph.instagram.com',
+  );
+  assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer ' + token);
+  assert(!url.href.includes(token));
+  if (request === 'GET /v27.0/me') return Response.json({ user_id: metaId, username });
+  if (request === 'GET /v27.0/me/assigned_instagram_accounts')
+    return Response.json({
+      data: [
+        { id: '12000', username: 'other' },
+        { id: metaId, username },
+      ],
+    });
+  if (request === 'GET /v27.0/' + metaId + '/subscribed_apps')
+    return Response.json({
+      data: [{ id: subscription, subscribed_fields: ['messages', 'message_reactions'] }],
+    });
+  if (request === 'POST /v27.0/' + metaId + '/messages') {
+    const sent = JSON.parse(String(init.body));
+    if ('sender_action' in sent) {
+      actions.push(sent);
+      return actionResult?.() ?? Response.json({ recipient_id: sent.recipient.id });
+    }
+    graphSends.push(sent);
+    return Response.json({ recipient_id: sent.recipient.id, message_id: 'graph-' + graphSends.length });
+  }
+  assert.fail('Unexpected request');
+}
+function entry(mid: string, text = 'hugo', senderId = peer) {
+  return {
+    sender: { id: senderId },
+    recipient: { id: metaId },
+    timestamp: Date.now(),
+    message: { mid, text },
+  };
+}
+async function webhook(messaging: unknown[], key = secret) {
+  const body = JSON.stringify({ object: 'instagram', entry: [{ id: metaId, time: Date.now(), messaging }] });
+  const signature = 'sha256=' + createHmac('sha256', key).update(body).digest('hex');
+  const res = await POST(
+    new Request('https://bot.example/api/meta', {
+      method: 'POST',
+      body,
+      headers: { 'x-hub-signature-256': signature, 'content-type': 'application/json' },
+    }),
+  );
+  assert.equal(res.status, key === secret ? 200 : 401);
+}
+async function activate() {
+  await webhook([entry('probe')]);
+  process.env.META_DM_MODE = 'active';
+  await checkMetaRoute();
+  const o = await owner();
+  assert(metaReady(o), o.meta_issue ?? 'cutover not ready');
+}
+async function uni(chatId: string, id: string, text = 'hugo') {
+  const message = { chatId, id, self: false, senderId: 'friend', text, at: new Date().toISOString() };
+  messages.push(message);
+  await ingest({ kind: 'new', accountId: account, eventId: 'uni-' + id, message });
+}
+async function seed(chat: string) {
+  await db().query(
+    `INSERT INTO threads(id,name,is_group,selected,bot_approved,started_at,synced,direct_peer)
+ VALUES ($1,'test',$2,true,true,now()-interval '3 seconds',true,$3)`,
+    [chat, chat === group, chat === group ? null : mac('participant', JSON.stringify([chat, 'friend']))],
+  );
+}
+async function drain(model = ai) {
+  for (let i = 0; i < 10; i++) if (!(await processNext(api, model))) return;
+  assert.fail('queue did not drain');
+}
+async function deliver() {
+  const res = await db().query(
+    "SELECT 1 FROM deliveries WHERE status='pending' AND kind='reply' AND due_at<=now()",
+  );
+  assert.equal(res.rowCount, 1);
+  assert(await deliverNext(api));
+  assert.equal(await deliverNext(api), false);
+}
+describe('official private inbox and Unipile groups', () => {
+  before(async () => {
+    const url = URL.parse(process.env.TEST_DATABASE_URL ?? '');
+    if (
+      !url ||
+      !['postgres:', 'postgresql:'].includes(url.protocol) ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+      !/^\/[\w-]+_test$/.test(url.pathname)
+    )
+      throw Error('Use a local database ending in _test');
+    url.searchParams.set('options', '-c search_path=' + schema);
+    process.env = {
+      NODE_ENV: 'test',
+      DATABASE_URL: url.href,
+      APP_SECRET: randomBytes(32).toString('hex'),
+      APP_ORIGIN: 'https://bot.example',
+      PILOT_INVITE: randomBytes(32).toString('hex'),
+      APPROVED_SCOPE: 'bot',
+      IGBOT_DIRECT_MESSAGES: '1',
+      BOT_HANDLE: handle,
+      UNIPILE_API_KEY: 'fake',
+      UNIPILE_WEBHOOK_SECRET: 'fake',
+      META_IG_ACCOUNT_ID: metaId,
+      META_IG_APP_ID: app,
+      META_IG_ACCESS_TOKEN: token,
+      META_APP_SECRET: secret,
+      META_VERIFY_TOKEN: randomBytes(32).toString('hex'),
+      META_GRAPH_VERSION: 'v27.0',
+    };
+    mock.method(globalThis, 'fetch', graphFetch);
+    const result = (
+      await db().query("SELECT current_database() AS name,current_setting('search_path') AS path")
+    ).rows[0];
+    assert.deepEqual(result, { name: url.pathname.slice(1), path: schema });
+    await db().query('CREATE SCHEMA ' + schema);
+    created = true;
+    assert.equal((await db().query('SELECT current_schema() AS name')).rows[0].name, schema);
+    await db().query(await readFile(new URL('../scripts/schema.sql', import.meta.url), 'utf8'));
+  });
+  after(async () => {
+    mock.restoreAll();
+    if (!created) return;
+    try {
+      await db().query('DROP SCHEMA ' + schema + ' CASCADE');
+    } finally {
+      await Promise.all([db().end(), controlDb().end()]);
+    }
+  });
+  beforeEach(async () => {
+    actionResult = undefined;
+    actions.length = 0;
+    process.env.META_LOGIN = 'instagram';
+    process.env.META_DM_MODE = 'verify';
+    username = handle;
+    subscription = app;
+    seen.length =
+      messages.length =
+      uniCalls.length =
+      uniSends.length =
+      graphCalls.length =
+      graphSends.length =
+        0;
+    await transaction(async (c) => {
+      await clearData(c);
+      await c.query(
+        'DELETE FROM bot_meta_invalid; DELETE FROM bot_request_budget; DELETE FROM bot_provider_calls',
+      );
+      await c.query(
+        "UPDATE organizer SET active=true,account_id=$1,self_id=$2,bot_handle=$3,timezone='UTC',bot_direct_since=now()-interval '5 seconds',enabled_at=now()-interval '5 seconds'",
+        [account, self, handle],
+      );
+      await configureDirectMessages(c);
+    });
+  });
+
+  for (const kind of ['disconnected', 'interrupted'] as const)
+    test(
+      kind + ' Unipile preserves only bound signed Meta DMs, including queued replies and credential renewal',
+      async (t) => {
+        process.env.META_LOGIN = 'unified';
+        process.env.OPENAI_API_KEY = 'fake';
+        t.after(() => {
+          delete process.env.OPENAI_API_KEY;
+        });
+        await activate();
+        await db().query('UPDATE organizer SET worker_at=now()');
+        await seed(group);
+        await uni(group, 'group', 'hugo tell a joke');
+        await webhook([entry('before', 'what is a puffin?')]);
+        await ingest({ kind, accountId: account, eventId: 'outage' });
+        assert.equal((await owner()).active, false);
+        assert.equal(await hugoReady(), false);
+        assert.equal(await hugoReady(true), true);
+        assert((await monitorSnapshot()).alerts.includes('unipile_disconnected'));
+        await drain();
+        await deliver();
+        assert.equal(graphSends.length, 1);
+        await db().query("UPDATE organizer SET meta_checked_at=now()-interval '3 hours'");
+        assert.equal(await hugoReady(true), false);
+        await checkMetaRoute();
+        assert.equal(await hugoReady(true), true);
+        await webhook([entry('after', 'what does it eat?')]);
+        await drain();
+        assert.equal(seen.length, 2);
+        assert(seen[1].history.some((m) => m.text === 'what is a puffin?'));
+        await transaction(async (c) => {
+          await c.query('UPDATE organizer SET active=true,interrupted=false');
+          await resetAfterGap(c, true);
+        });
+        await deliver();
+        assert.equal(graphSends.length, 2);
+        assert.equal(uniCalls.length, 0);
+        assert.equal((await owner()).unipile_offline, false);
+        await ingest({ kind, accountId: account, eventId: 'down2' });
+        await db().query('UPDATE organizer SET paused=true');
+        assert.equal(await hugoReady(true), false);
+        await webhook([entry('blocked', 'hello?')]);
+        await drain();
+        assert.equal(await deliverNext(api), false);
+        await ingest({ kind: 'removed', accountId: account, eventId: 'bye' });
+        assert.equal(await hugoReady(true), false);
+        assert.equal((await owner()).account_id, null);
+      },
+    );
+  for (const testCase of ['success', 'denied', 'slow'] as const) {
+    test(
+      'native DM typing during generation, one real reply when action is ' + testCase,
+      { timeout: 6500 },
+      async () => {
+        process.env.META_LOGIN = 'unified';
+        await activate();
+        const pulse = Promise.withResolvers<Response>();
+        const waitForCount = async (n: number) => {
+          for (let i = 0; i < 150 && actions.length < n; i++) await new Promise((r) => setTimeout(r, 10));
+          assert.equal(actions.length, n);
+        };
+        actionResult = async () => {
+          if (testCase === 'denied') return Response.json({ error: { code: 10 } }, { status: 403 });
+          if (testCase === 'slow' && actions.length === 1) return pulse.promise;
+          return Response.json({ recipient_id: peer });
+        };
+        await webhook([entry('typing-test', 'how do we play charades?')]);
+        await drain({
+          ...ai,
+          async decide(input) {
+            await waitForCount(1);
+            assert.equal(graphSends.length, 0);
+            return ai.decide(input);
+          },
+        });
+        // In the slow case typing_on remains in flight through actual delivery.
+        await deliver();
+        pulse.resolve(Response.json({ recipient_id: peer }));
+        const values = testCase === 'denied' ? ['typing_on'] : ['typing_on', 'typing_off'];
+        await waitForCount(values.length);
+        assert.deepEqual(
+          actions,
+          values.map((sender_action) => ({ recipient: { id: peer }, sender_action })),
+        );
+        assert.equal(graphSends.length, 1);
+        assert.equal(graphSends[0].message.text, 'Try charades');
+        assert.deepEqual(uniCalls, []);
+        assert.equal((await db().query('SELECT 1 FROM bot_meta_invalid')).rowCount, 0);
+      },
+    );
+  }
+  test('quick answers and verified stops do not emit delayed typing actions', async () => {
+    await activate();
+    await webhook([entry('quick')]);
+    await drain();
+    await deliver();
+    await webhook([entry('stop', 'stop')]);
+    await drain();
+    await new Promise((r) => setTimeout(r, 240));
+    assert.deepEqual(actions, []);
+    assert.equal(graphSends.length, 1);
+  });
+  test('simultaneous serverless wakes scale a signed batch and release their slots', async () => {
+    await activate();
+    await webhook(Array.from({ length: 8 }, (_, i) => entry('wake-' + i, 'hugo', String(300 + i))));
+    await db().query('UPDATE bot_cloud_control SET enabled=true');
+    const previous = process.env;
+    process.env = {
+      ...previous,
+      HUGO_CLOUD: '1',
+      HUGO_ACCOUNT_ID: account,
+      BOT_EXCLUDED_USER: 'other',
+      OPENAI_API_KEY: 'fake',
+      HUGO_MAX_WORKERS: '3',
+    };
+    try {
+      const deadline = Date.now() + 10000;
+      await Promise.all([wakeCloud(deadline), wakeCloud(deadline)]);
+      assert.equal(graphSends.length, 8);
+      assert.equal(new Set(graphSends.map((s) => s.recipient.id)).size, 8);
+      const released = await db().query(
+        "SELECT slot,expires_at<=now() AS free FROM bot_worker_leases WHERE claim<>'00000000-0000-0000-0000-000000000000'",
+      );
+      assert.equal(released.rowCount, 3);
+      assert(released.rows.every((row) => row.free));
+      assert.equal((await db().query('SELECT id FROM events WHERE body IS NOT NULL')).rowCount, 0);
+    } finally {
+      process.env = previous;
+      await db().query('UPDATE bot_cloud_control SET enabled=false');
+    }
+  });
+  test('an idle instance leaves the timer to slot one on another instance', async (t) => {
+    const { claimWorkers, releaseWorker } = await import('../src/server/worker-leases');
+    await activate();
+    await webhook([entry('waiting')]);
+    await db().query("UPDATE events SET run_at=now()+interval '4 seconds' WHERE body IS NOT NULL");
+    await db().query('UPDATE bot_cloud_control SET enabled=true');
+    const [held] = await claimWorkers(1);
+    assert.equal(held.slot, 1);
+    const previous = process.env;
+    const sleep = t.mock.method(CloudWake.prototype, 'sleep', async () => {
+      throw Error('unexpected sleep');
+    });
+    process.env = {
+      ...previous,
+      HUGO_CLOUD: '1',
+      HUGO_ACCOUNT_ID: account,
+      BOT_EXCLUDED_USER: 'other',
+      OPENAI_API_KEY: 'fake',
+      HUGO_MAX_WORKERS: '2',
+    };
+    try {
+      await wakeCloud(Date.now() + 10000);
+      assert.equal(sleep.mock.callCount(), 0);
+      assert.equal(
+        (await db().query('SELECT slot FROM bot_worker_leases WHERE expires_at>now()')).rowCount,
+        1,
+      );
+    } finally {
+      process.env = previous;
+      await releaseWorker(held);
+      await db().query('UPDATE bot_cloud_control SET enabled=false');
+    }
+  });
+  test('a broken preparation backs off without blocking another chat or allowing overtaking', async () => {
+    await activate();
+    await webhook([entry('first'), entry('next'), entry('other', 'hugo', '457')]);
+    const id = metaChatId(metaId, peer);
+    await db().query(
+      "UPDATE events SET body=decode('deadbeef','hex') WHERE id=(SELECT id FROM events WHERE chat_id=$1 ORDER BY occurred_at,queue_order LIMIT 1)",
+      [id],
+    );
+    await drain();
+    const queued = async () =>
+      (
+        await db().query(
+          'SELECT retries, body IS NULL AS consumed FROM events WHERE chat_id=$1 ORDER BY queue_order',
+          [id],
+        )
+      ).rows;
+    assert.deepEqual(await queued(), [
+      { retries: 1, consumed: false },
+      { retries: 0, consumed: false },
+    ]);
+    await deliver();
+    assert.equal(graphSends[0].recipient.id, '457');
+    for (let n = 2; n <= 4; n++) {
+      await db().query('UPDATE events SET run_at=now() WHERE chat_id=$1 AND retries>0', [id]);
+      assert(await processNext(api, ai));
+    }
+    assert.deepEqual(await queued(), [
+      { retries: 4, consumed: true },
+      { retries: 0, consumed: false },
+    ]);
+    await drain();
+    await deliver();
+    assert.equal(graphSends[1].recipient.id, peer);
+  });
+
+  test('a verified opt-out can pass a stalled message, cancelling the backoff', async () => {
+    await activate();
+    await webhook([entry('blocked')]);
+    await db().query("UPDATE events SET retries=1,run_at=now()+interval '1 minute' WHERE body IS NOT NULL");
+    await webhook([entry('halt', 'stop')]);
+    await drain();
+    assert.equal(
+      (await db().query('SELECT stopped FROM threads WHERE id=$1', [metaChatId(metaId, peer)])).rows[0]
+        .stopped,
+      true,
+    );
+    assert.equal((await db().query('SELECT 1 FROM events WHERE body IS NOT NULL')).rowCount, 0);
+    assert.equal(graphSends.length, 0);
+  });
+
+  test('worker leases grow across separate chats, expire and fence stale claimants', async () => {
+    const { claimWorkers, releaseWorker, refreshWorker } = await import('../src/server/worker-leases');
+    await activate();
+    await webhook([entry('first'), entry('second')]);
+    const one = await claimWorkers(4);
+    assert.equal(one.length, 1);
+    await releaseWorker(one[0]);
+    await webhook(Array.from({ length: 9 }, (_, i) => entry('more' + i, 'hugo', String(300 + i))));
+    const leases = (await Promise.all([claimWorkers(4), claimWorkers(4), claimWorkers(4)])).flat();
+    assert.equal(new Set(leases.map((l) => l.slot)).size, 6);
+    assert.equal(leases.length, 6);
+    assert.equal((await claimWorkers(1)).length, 0);
+    const old = leases.pop()!;
+    await db().query("UPDATE bot_worker_leases SET expires_at=now()-interval '1 second' WHERE slot=$1", [
+      old.slot,
+    ]);
+    const [next] = await claimWorkers(2);
+    assert.equal(old.slot, next.slot);
+    assert.notEqual(next.claim, old.claim);
+    assert.equal(await refreshWorker(old), false);
+    await releaseWorker(old);
+    assert.equal(await refreshWorker(next), true);
+    await Promise.all([...leases, next].map(releaseWorker));
+    assert.equal((await db().query('SELECT 1 FROM bot_worker_leases WHERE expires_at>now()')).rowCount, 0);
+  });
+
+  test('verification authenticates a fresh inbound DM and stores only proof while Unipile stays live', async () => {
+    await webhook([entry('forged')], token);
+    await webhook([entry('echo', 'hugo', metaId), { ...entry('stale'), timestamp: Date.now() - 600000 }]);
+    assert(!(await owner()).meta_probe_at);
+    await webhook([entry('probe', 'verification text')]);
+    const status = await metaStatus(await owner());
+    assert(status.verifiedAt);
+    assert.equal(status.route, 'unipile');
+    assert.equal((await dashboard('operator')).profile?.meta?.route, 'unipile');
+    assert.equal((await dashboard(null)).profile, undefined);
+    assert.equal((await db().query('SELECT 1 FROM threads UNION ALL SELECT 1 FROM events')).rowCount, 0);
+    assert.deepEqual(graphCalls, []);
+    await uni(dm, 'hello');
+    await drain();
+    await deliver();
+    assert.deepEqual(uniSends, ['Yeah? What’s up?']);
+    assert.deepEqual(graphSends, []);
+  });
+  test('activation requires fresh webhook proof, correct identity and a subscription for this app', async () => {
+    process.env.META_DM_MODE = 'active';
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'webhook');
+    assert.deepEqual(graphCalls, []);
+    process.env.META_DM_MODE = 'verify';
+    await webhook([entry('probe')]);
+    process.env.META_DM_MODE = 'active';
+    username = 'someoneelse';
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'identity');
+    subscription = '1222';
+    username = handle;
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'subscriptions');
+    subscription = app;
+    await seed(dm);
+    await db().query('UPDATE threads SET stopped=true,muted=true');
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'existing_chats');
+    assert.equal((await metaStatus(await owner())).route, 'unipile');
+  });
+  test('a pending Unipile reminder blocks cutover and stays available for cancellation in its own DM', async () => {
+    await webhook([entry('probe')]);
+    await uni(dm, 'task', 'remind me in 10 minutes to stretch');
+    await drain();
+    await deliver();
+    process.env.META_DM_MODE = 'active';
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'existing_chats');
+    assert.equal((await metaStatus(await owner())).route, 'unipile');
+    await webhook([entry('cancel', 'cancel reminder')]);
+    await uni(dm, 'cancel', 'cancel reminder');
+    await drain();
+    await deliver();
+    assert.match(uniSends[1], /cancelled/i);
+    assert.deepEqual(graphSends, []);
+    await checkMetaRoute();
+    assert(metaReady(await owner()));
+  });
+  test('Unified Login requires its own signed proof and uses only the assigned Instagram account', async () => {
+    await webhook([entry('instagram-probe')]);
+    process.env.META_LOGIN = 'unified';
+    process.env.META_DM_MODE = 'active';
+    await checkMetaRoute();
+    assert.equal((await owner()).meta_issue, 'webhook');
+    assert.deepEqual(graphCalls, []);
+    process.env.META_DM_MODE = 'verify';
+    await activate();
+    await webhook([entry('test')]);
+    await drain();
+    await deliver();
+    assert.deepEqual(graphCalls, [
+      'GET /v27.0/me/assigned_instagram_accounts',
+      'GET /v27.0/' + metaId + '/subscribed_apps',
+      'POST /v27.0/' + metaId + '/messages',
+    ]);
+    assert.equal(graphSends[0].recipient.id, peer);
+    assert(!Object.hasOwn(graphSends[0], 'reply_to'), 'Live Meta rejects quoted private replies');
+    assert.deepEqual(uniCalls, []);
+  });
+  test('signed DM delivers once despite replay, concurrent retries and a mirrored Unipile DM', async () => {
+    await seed(dm);
+    await activate();
+    const msg = entry('hello');
+    await Promise.all([webhook([msg]), webhook([msg])]);
+    await uni(dm, 'hello');
+    await uni('unseen-private', 'other');
+    await drain();
+    await deliver();
+    await webhook([msg]);
+    await drain();
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 1);
+    assert.equal(graphSends[0].recipient.id, peer);
+    assert.equal(graphSends[0].message.text, 'Yeah? What’s up?');
+    assert(!Object.hasOwn(graphSends[0], 'reply_to'));
+    assert.deepEqual(uniCalls, []);
+    assert.equal((await db().query('SELECT 1 FROM bot_direct_probes')).rowCount, 0);
+    const chat = metaChatId(metaId, peer);
+    const {
+      rows: [row],
+    } = await db().query('SELECT id,meta_recipient FROM threads WHERE meta_recipient IS NOT NULL');
+    assert.equal(row.id, chat);
+    assert(!row.id.includes(peer));
+    assert(!row.meta_recipient.includes(peer));
+    const profile = (await dashboard('operator')).profile!;
+    assert.equal(profile.meta?.route, 'meta');
+    const usage = profile.endpoints?.find((e) => e.route === 'Meta POST /{account_id}/messages');
+    assert.equal(usage?.day, 1);
+    assert.equal(usage?.failures, 0);
+    assert(!JSON.stringify(profile).includes(peer));
+    assert.equal((await dashboard(null)).profile, undefined);
+    assert.equal(
+      (
+        await db().query(
+          "SELECT 1 FROM bot_provider_calls WHERE route='Meta POST /{account_id}/messages' AND status=200",
+        )
+      ).rowCount,
+      1,
+    );
+  });
+  test('redeliveries of the same message ID cannot refresh the private reply window', async () => {
+    await activate();
+    const message = entry('same-id');
+    const last = async () => (await db().query('SELECT inbound_at FROM bot_meta_windows')).rows[0].inbound_at;
+    await webhook([message]);
+    const firstAt = await last();
+    await webhook([{ ...message, timestamp: Date.now() + 3000 }]);
+    assert.deepEqual(await last(), firstAt);
+    await drain();
+    await deliver();
+    // Even after normal expiry of the raw queue, the message mark remains.
+    await db().query('DELETE FROM events WHERE body IS NULL');
+    await webhook([{ ...message, timestamp: Date.now() + 3000 }]);
+    assert.deepEqual(await last(), firstAt);
+    assert.equal(await processNext(api, ai), false);
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 1);
+  });
+  test('Unipile cannot inject a stop into a private Meta chat and still serves approved groups', async () => {
+    await seed(group);
+    await activate();
+    await webhook([entry('hello')]);
+    const chat = metaChatId(metaId, peer);
+    await uni(chat, 'spoof', 'stop');
+    await drain();
+    await deliver();
+    assert.equal(graphSends.length, 1);
+    await uni(group, 'group-1');
+    await drain();
+    await deliver();
+    assert.deepEqual(uniSends, ['Yeah? What’s up?']);
+    assert(uniCalls.every((id) => id === group));
+    assert.equal(graphSends.length, 1);
+  });
+  test('a follow-up reuses only this private DM history even with another DM in between', async () => {
+    await activate();
+    const other = '9007199254740992';
+    for (const item of [
+      entry('question', 'what can we play?'),
+      entry('private', 'who invented football?', other),
+      entry('followup', 'how do we play it?'),
+    ]) {
+      await webhook([{ ...item, timestamp: Date.now() }]);
+      await drain();
+      await deliver();
+    }
+    assert.deepEqual(
+      graphSends.map((m) => m.recipient.id),
+      [peer, other, peer],
+    );
+    assert.equal(seen.length, 3);
+    assert(seen.every((input) => input.direct && input.addressed));
+    assert.deepEqual(
+      seen[1].history.map((m) => m.id),
+      ['private'],
+    );
+    assert.deepEqual(
+      seen[2].history.map((m) => m.id),
+      ['question', 'graph-1', 'followup'],
+    );
+    assert.deepEqual(uniCalls, []);
+  });
+  test('cross-account messages, group payloads, echoes and late pre-cutover messages cannot create a thread', async () => {
+    const old = { ...entry('old'), timestamp: Date.now() - 2000 };
+    await activate();
+    await webhook([
+      old,
+      { ...entry('foreign'), recipient: { id: '112233' } },
+      { ...entry('group'), is_group: true },
+      { ...entry('echo'), message: { mid: 'echo', text: 'hugo', is_echo: true } },
+      { ...entry('future'), timestamp: Date.now() + 45000 },
+    ]);
+    await webhook([entry('invalid-signature')], token);
+    assert.equal(
+      (
+        await db().query(
+          'SELECT 1 FROM threads UNION ALL SELECT 1 FROM events UNION ALL SELECT 1 FROM bot_meta_windows',
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal(await processNext(api, ai), false);
+    assert.equal(await deliverNext(api), false);
+    assert.deepEqual(graphSends, []);
+    assert.deepEqual(uniCalls, []);
+  });
+  test('speaker perspective in the bio test DM survives the queue and expired history', async () => {
+    await activate();
+    const source = entry('bio', 'Hugo can u remind me in 5 mins to do my bio test');
+    await webhook([source]);
+    await drain();
+    await deliver();
+    assert.match(graphSends[0].message.text, /^Got it, .* I’ll remind you to do your bio test\.$/);
+    const { rows } = await db().query(
+      "SELECT due_at FROM deliveries WHERE kind='chat_reminder' AND status='pending'",
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(+rows[0].due_at, source.timestamp + 300_000);
+    await db().query(
+      "UPDATE threads SET history=NULL; UPDATE deliveries SET due_at=now() WHERE kind='chat_reminder'",
+    );
+    assert(await deliverNext(api));
+    assert.equal(graphSends[1].message.text, 'Quick reminder 👋\nDo your bio test');
+    assert.equal(await deliverNext(api), false);
+    assert.equal(seen.length, 0);
+    assert.deepEqual(uniCalls, []);
+  });
+
+  test('edits and unsends revoke scheduled replies and reminders without extending the send window', async () => {
+    await activate();
+    const msg = entry('source', 'remind me in 10 minutes to stretch');
+    await webhook([msg]);
+    await drain();
+    const pending = async () =>
+      (await db().query("SELECT 1 FROM deliveries WHERE status='pending'")).rowCount;
+    const last = async () => (await db().query('SELECT inbound_at FROM bot_meta_windows')).rows[0].inbound_at;
+    assert.equal(await pending(), 2);
+    const at = await last();
+    const { sender, recipient } = msg;
+    await webhook([
+      {
+        sender,
+        recipient,
+        timestamp: Date.now(),
+        message_edit: { mid: 'source', text: 'instead remind me to cook', num_edit: 1 },
+      },
+    ]);
+    await drain();
+    assert.deepEqual(await last(), at);
+    assert.equal(await pending(), 0);
+    await webhook([entry('next')]);
+    await drain();
+    const nextAt = await last();
+    assert.equal(await pending(), 1);
+    await webhook([{ sender, recipient, timestamp: Date.now(), message: { mid: 'next', is_deleted: true } }]);
+    await drain();
+    assert.deepEqual(await last(), nextAt);
+    assert.equal(await pending(), 0);
+    assert.equal(await deliverNext(api), false);
+    assert.deepEqual(graphSends, []);
+    assert.deepEqual(uniCalls, []);
+  });
+  test('a signed opt-out is still applied while the organizer is paused', async () => {
+    await activate();
+    await webhook([entry('first')]);
+    await drain();
+    await db().query('UPDATE organizer SET paused=true');
+    await webhook([entry('stop', 'stop')]);
+    assert.equal((await db().query('SELECT 1 FROM threads WHERE stopped AND muted')).rowCount, 1);
+    assert.equal((await db().query("SELECT 1 FROM deliveries WHERE status='pending'")).rowCount, 0);
+    assert.deepEqual(graphSends, []);
+    assert.deepEqual(uniCalls, []);
+  });
+  test('private model suggestions cannot offer an unsupported reaction-backed reminder', async () => {
+    await activate();
+    const localStart = new Date(Date.now() + 4 * 86400000).toISOString().slice(0, 10) + 'T19:00';
+    const decision = {
+      kind: 'plan',
+      title: 'Dinner',
+      proposer: 0,
+      location: null,
+      leadMinutes: null,
+      localStart,
+    };
+    const prompts: string[] = [];
+    const model = createBotAI(
+      new OpenAI({
+        apiKey: 'unused',
+        maxRetries: 0,
+        fetch: async (_, init) => {
+          prompts.push(JSON.parse(String(init?.body)).instructions);
+          return Response.json({
+            id: 'mock',
+            object: 'response',
+            status: 'completed',
+            output: [
+              {
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: JSON.stringify({ decision }) }],
+              },
+            ],
+          });
+        },
+      }),
+    );
+    await webhook([entry('request', 'remind me about dinner ' + localStart)]);
+    await drain(model);
+    await deliver();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /Never return a plan or ask for reactions/);
+    assert.doesNotMatch(prompts[0], /one red heart|Hearts authorize|Default meetup reminders/);
+    assert.match(graphSends[0].message.text, /What time should I send/);
+    assert.equal((await db().query("SELECT 1 FROM threads WHERE plans <> '[]'")).rowCount, 0);
+    await webhook([entry('policy', 'how many hearts for a reminder?')]);
+    await drain();
+    await deliver();
+    assert.match(graphSends[1].message.text, /No heart needed/);
+    await webhook([entry('task', 'remind me in 10 minutes about dinner')]);
+    await drain();
+    await deliver();
+    assert.match(graphSends[2].message.text, /I’ll remind you.*dinner/i);
+    assert.equal(
+      (await db().query("SELECT 1 FROM deliveries WHERE kind='chat_reminder' AND status='pending'")).rowCount,
+      1,
+    );
+    assert(!graphSends.some((m) => m.message.text.includes('❤')));
+    assert.deepEqual(uniCalls, []);
+  });
+  test('a new opt-out cancels a queued reply without suppressing another sender in the same batch', async () => {
+    await activate();
+    const other = '9007199254740992';
+    await webhook([entry('first')]);
+    await drain();
+    await webhook([entry('other', 'hugo', other), entry('stop', 'unsubscribe')]);
+    await drain();
+    await deliver();
+    assert.deepEqual(
+      graphSends.map((m) => m.recipient.id),
+      [other],
+    );
+    assert.equal(
+      (
+        await db().query('SELECT 1 FROM threads WHERE stopped AND muted AND id=$1', [
+          metaChatId(metaId, peer),
+        ])
+      ).rowCount,
+      1,
+    );
+    assert.deepEqual(uniCalls, []);
+  });
+  test('changing the bound peer before dispatch fails closed without retrying via Unipile', async () => {
+    await activate();
+    await webhook([entry('before')]);
+    await drain();
+    await db().query("UPDATE threads SET direct_peer='other'");
+    await deliver();
+    assert.deepEqual(graphSends, []);
+    assert.deepEqual(uniCalls, []);
+    assert.equal(
+      (await db().query("SELECT 1 FROM deliveries WHERE status IN ('pending','sending','sent')")).rowCount,
+      0,
+    );
+  });
+  test('private check-ins get an immediate answer even if the model is unavailable', async () => {
+    await activate();
+    for (const [i, text] of ['yo u there', 'hugo u there', 'hey, are you still there?'].entries()) {
+      await webhook([entry('ping' + i, text)]);
+      await drain();
+      await deliver();
+      assert.match(graphSends[i].message.text, /I.m here/);
+    }
+    assert.equal(seen.length, 0);
+    await webhook([entry('actual-question', 'yo u there? what is a puffin?')]);
+    await drain();
+    await deliver();
+    assert.equal(seen.length, 1);
+  });
+  test('at the actor cap cancellation and STOP suppress pending reminders and later messages', async () => {
+    await activate();
+    await webhook([entry('task', 'remind me in 10 minutes to stretch')]);
+    await drain();
+    await deliver();
+    assert.match(graphSends[0].message.text, /stretch/i);
+    const remaining = async () =>
+      (await db().query("SELECT 1 FROM deliveries WHERE kind='chat_reminder' AND status='pending'")).rowCount;
+    assert.equal(await remaining(), 1);
+    await db().query("INSERT INTO bot_request_budget SELECT $1,'c',now() FROM generate_series(1,11)", [
+      mac('reservation-actor', peer),
+    ]);
+    await webhook([entry('blocked', 'remind me in 5 minutes to read')]);
+    await drain();
+    assert.equal(await remaining(), 1);
+    await deliver();
+    assert.match(graphSends[1].message.text, /chat limit/i);
+    await webhook([entry('blocked-again', 'please tell me a joke')]);
+    await drain();
+    assert.equal(seen.length, 0);
+    assert.equal(await deliverNext(api), false);
+    await webhook([entry('cancel', 'cancel reminder')]);
+    await drain();
+    assert.equal(await remaining(), 0);
+    await deliver();
+    assert.match(graphSends[2].message.text, /cancelled/i);
+    await webhook([entry('stop', 'stop')]);
+    await drain();
+    const {
+      rows: [t],
+    } = await db().query('SELECT stopped,muted,history FROM threads');
+    assert(t.stopped && t.muted && !t.history);
+    await webhook([entry('after')]);
+    await drain();
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 3);
+    assert.deepEqual(uniCalls, []);
+  });
+});

@@ -1,0 +1,12 @@
+{"age_seconds":296.024,"in_flight":6,"sent":972,"dispatch_pending":6,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":0}
+{"age_seconds":297.011,"in_flight":7,"sent":973,"dispatch_pending":5,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":0}
+{"age_seconds":298.024,"in_flight":6,"sent":978,"dispatch_pending":6,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":0}
+{"age_seconds":299.012,"in_flight":6,"sent":978,"dispatch_pending":6,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":0}
+{"age_seconds":300.020,"in_flight":6,"sent":984,"dispatch_pending":6,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":0}
+{"age_seconds":301.011,"in_flight":6,"sent":990,"dispatch_pending":0,"consumed_unmarked":0,"unmarked_claimed_in_last_3s":0,"expired_consumed":187}
+{"age_seconds":302.015,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":1285}
+{"age_seconds":303.016,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":2295}
+{"age_seconds":304.026,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":3047}
+{"age_seconds":305.023,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":3669}
+{"age_seconds":306.031,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":4197}
+{"age_seconds":307.032,"in_flight":0,"sent":990,"dispatch_pending":0,"consumed_unmarked":6,"unmarked_claimed_in_last_3s":6,"expired_consumed":4659}

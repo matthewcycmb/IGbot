@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hugo · Instagram launch assessment</title>
+<style>
+:root{--ink:#132743;--blue:#204fc2;--bg:#eff4fd;--red:#9d311c;--line:#d7e0ee;--muted:#50617a}
+*{box-sizing:border-box}
+body{background:#edf1f6;color:var(--ink);margin:0;font:16px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:890px;margin:0 auto;padding:18px}
+section{padding:clamp(20px,5vw,54px);background:white;margin:18px 0 32px;border:1px solid var(--line);border-radius:18px}
+header,footer,.key,.spread{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:700;line-height:1.2;border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:26px}
+header span,footer,small,.note{font-size:.83em;color:var(--muted)}
+footer{border-top:1px solid var(--line);margin-top:20px;padding-top:14px}
+.brand{letter-spacing:-.06em;color:var(--blue);font-size:1.52em}
+h1,h2,h3{letter-spacing:-.035em;line-height:1.11;text-wrap:balance;margin:.56em 0 .45em}
+h1{font-size:clamp(2.1em,5vw,2.85em)}h2{font-size:2.1em}h3{font-size:1.18em;margin-top:1.2em}
+p{margin:.58em 0 .85em}a{color:var(--blue);text-underline-offset:2.5px}
+.label{font-weight:700;letter-spacing:.09em;text-transform:uppercase;font-size:.73em;color:var(--blue)}
+.alert{color:var(--red)}.lead{font-size:1.09em;color:var(--muted)}
+aside{background:var(--bg);border-radius:12px;padding:16px 20px;margin:18px 0}
+aside p{margin:.35em 0}.warm{background:#fff2ed}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:.93em}
+th,td{text-align:left;padding:.65em .53em .65em 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.87em;color:var(--muted)}td:first-child{font-weight:600}
+td:last-child,th:last-child{padding-right:0}
+.stats,.controls{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.stats>div{background:var(--bg);padding:14px 18px;border-radius:12px;display:flex;flex-direction:column}
+.stats b{font-size:1.85em;letter-spacing:-.045em;line-height:1.25}
+.meter{margin:.48em 0;height:7px;background:#d4dff9;border-radius:99px;overflow:hidden}
+.meter i{display:block;background:var(--blue);height:100%}
+label{display:flex;flex-direction:column;gap:6px;font-weight:560;font-size:.92em}
+output{font-weight:700;color:var(--blue);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--blue);margin:6px 0}
+button{border:1px solid #b8c9eb;background:white;color:var(--blue);font:inherit;font-size:.83em;border-radius:16px;padding:.42em .92em;cursor:pointer}
+button:hover{background:var(--bg)}.presets{display:flex;flex-wrap:wrap;gap:8px}
+li{margin:.5em 0}ul,ol{padding-left:1.24em}
+.tight p{margin-bottom:.47em}.tight h3{margin-top:1em}
+code{font-size:.92em;overflow-wrap:anywhere}
+@media(max-width:570px){main{padding:5px}section{margin:6px 0 12px;padding:20px 16px}body{font-size:15px}header{gap:5px}h2{font-size:1.8em}.controls,.stats{grid-template-columns:1fr}.stats{gap:8px}td,th{font-size:.92em;overflow-wrap:anywhere}aside{padding:14px}.key{gap:6px}.presets{gap:5px}button{padding:.65em .85em}}
+@page{size:A4;margin:15mm 16mm}
+@media print{
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body,main,section{background:white;margin:0;padding:0;border:0;border-radius:0}
+body{font-size:10.6pt;line-height:1.37}main{max-width:none}section{break-after:page}section:last-child{break-after:auto}
+header{margin-bottom:18px;padding-bottom:10px}footer{margin-top:12px;padding-top:10px}
+h1{font-size:2.48em}h2{font-size:2em}h3{margin-top:1.05em}
+input,.presets,.screen{display:none}a{text-decoration:none}aside{padding:12px 15px;margin:12px 0}
+th,td{padding:.57em .54em .57em 0}.stats>div{padding:10px 14px}.controls{gap:6px 14px}.stats{gap:10px}
+}
+</style>
+<main>
+<section id="status">
+<header><b class="brand">hugo.</b><span>Instagram launch review &nbsp; / &nbsp; 28 Dec 2026</span></header>
+<div class="label alert">Decision &nbsp; / &nbsp; Hold public launch</div>
+<h1>Can one Hugo account serve 100,000 people?</h1>
+<p class="lead">The pilot is healthy at its current volume. The group product needs explicit platform authorization, and the existing worker already drops requests in small bursts.</p>
+<aside class="warm"><b>Seven days of trial remaining</b><p>The signed-in Unipile dashboard showed a Development application on a free trial. Its ten billable account slots refer to linked accounts. People messaging one Hugo account do not each consume a slot. Unipile <a href="https://developer.unipile.com/v2.0/docs/billing">locks API access</a> after the trial without an active subscription.</p></aside>
+<h3>What is left today?</h3>
+<div class="stats">
+<div><span>Message history reads</span><b>2,761 / 3,000</b><div class="meter"><i style="width:92.033%"></i></div><small>92.0% left · Last read 14:53 UTC</small><small>Expected reset 21:21 UTC</small></div>
+<div><span>Conversation list reads</span><b>2,443 / 3,000</b><div class="meter"><i style="width:81.433%"></i></div><small>81.4% left · Last read 14:54 UTC</small><small>Expected reset 21:14 UTC</small></div>
+</div>
+<p class="note">Snapshot at 15:15 UTC, 08:15 Vancouver. These are the last provider headers recorded for each endpoint. Hugo does not store remaining sends. No active read cooldown or overdue work was visible. One private chat and two groups were enabled.</p>
+<h3>Configured limits on the Hugo account</h3>
+<table><thead><tr><th>Scope</th><th>Short window</th><th>Longer window</th></tr></thead><tbody>
+<tr><td>Ordinary requests, all Hugo chats</td><td>Shared across senders</td><td>300 per rolling hour</td></tr>
+<tr><td>One sender</td><td>12 per minute</td><td>40 per hour</td></tr>
+<tr><td>One chat</td><td>30 per minute</td><td>120 per hour</td></tr>
+<tr><td>Unipile, each method route</td><td>50 per minute</td><td>3,000 per day</td></tr>
+<tr><td>Unipile, starting a new chat</td><td>10 per minute</td><td>100 per day</td></tr>
+</tbody></table>
+<p>Hugo uses the existing chat send endpoint. The start-chat limit applies to a different endpoint. The Instagram settings were marked custom. <a href="https://developer.unipile.com/v2.0/docs/rate-limits">Unipile windows</a> start on first use and can overlap. Instagram can separately restrict the account.</p>
+<p class="note">At the snapshot, 0 of 300 ordinary request slots had been used in the preceding hour. In 24 hours, 85 outgoing deliveries were marked sent and one unavailable. The four deliveries since the latest release all succeeded. The last 24 hours span several releases.</p>
+<footer><span>Production counters and dashboard · Read-only</span><span>01 / 04</span></footer>
+</section>
+
+<section id="model">
+<header><b class="brand">hugo.</b><span>Traffic model &nbsp; / &nbsp; 100,000 registered users</span></header>
+<div class="label">Scenario calculator</div>
+<h2>How much traffic would they generate?</h2>
+<p class="lead">Use daily activity and feature mix to estimate demand. The timing of reminders can cause additional peaks.</p>
+<div class="presets"><button data-values="1,1,0,0">1% daily use</button><button data-values="10,2,25,0">10% daily use</button><button data-values="100,1,100,0">100k reminders</button><button data-values="100,1,100,100">First day</button></div>
+<aside class="controls">
+<label><span class="spread">Daily active share <output id="o0">100%</output></span><input type="range" min="0.1" max="100" step="0.1" value="100"></label>
+<label><span class="spread">Requests per active user <output id="o1">1</output></span><input type="range" min="1" max="10" value="1"></label>
+<label><span class="spread">Requests with a reminder <output id="o2">100%</output></span><input type="range" min="0" max="100" value="100"></label>
+<label><span class="spread">Users in a new DM <output id="o3">0%</output></span><input type="range" min="0" max="100" value="0"></label>
+</aside>
+<div class="stats" aria-live="polite">
+<div><span>Requests per day</span><b id="req">100,000</b><small id="reqRatio"></small></div>
+<div><span>Outgoing messages per day</span><b id="out">200,000</b><small id="outRatio"></small></div>
+<div><span>History reads per day</span><b id="reads">200,000</b><small id="readRatio"></small></div>
+<div><span>Baseline method calls per day</span><b id="total">800,000</b><small>Excludes typing, polling, retries and tools</small></div>
+</div>
+<p id="verdict"></p>
+<h3>Where the numbers come from</h3>
+<p>Assume each request earns one immediate answer. Each reminder adds one later message. Counts reflect steady daily demand if all requests were served. The worker usually checks the account, chat and history before each send. A first-time DM typically adds a chat lookup and a history read.</p>
+<table><thead><tr><th>Workload</th><th>Daily best case for one route</th><th>Assumption</th></tr></thead><tbody>
+<tr><td>Simple reply</td><td>3,000</td><td>One send in an existing chat</td></tr>
+<tr><td>Reminder</td><td>1,500</td><td>Confirmation plus reminder</td></tr>
+<tr><td>First DM and reminder</td><td>1,000</td><td>Three history reads per lifecycle</td></tr>
+</tbody></table>
+<p class="note">The figures above are optimistic arithmetic ceilings. They assume unshared capacity for this workload, evenly spread use and no rejections. New DM lookup, confirmation and reminder count in the same modeled day. A 3,000-read allowance says nothing about permission to automate. The 300/hour guard permits at most 7,200 ordinary requests over 24 hours.</p>
+<h3>Computer use has separate limits</h3><p>Hugo admits 20 browser requests per hour across chats, eight per chat and three per sender. The reviewed restaurant booking flow allows one submission per hour and three per day across the account. These limits would still block a public booking service after a messaging upgrade.</p><footer><span>Capacity estimate · One Hugo sender · No real traffic</span><span>02 / 04</span></footer>
+</section>
+<section id="tests">
+<header><b class="brand">hugo.</b><span>Local load tests &nbsp; / &nbsp; Real PostgreSQL, simulated Instagram</span></header>
+<div class="label">Failure modes</div>
+<h2>Hugo answered 300 of 1,000 requests in a burst.</h2>
+<p>Tests used separate local schemas, synthetic senders and the actual admission and worker code. The provider was simulated, and external fetches were disabled. No live accounts received load-test traffic.</p>
+<div class="stats">
+<div><span>One-hour admission check</span><b class="alert">300 / 100,000</b><small>99,700 rejected at one transaction time</small></div>
+<div><span>1,000 reminders due together</span><b class="alert">81 / 1,000</b><small>919 expired in a virtual-time simulation</small></div>
+</div>
+<h3>What we exercised</h3>
+<table><thead><tr><th>Test</th><th>Observed result</th></tr></thead><tbody>
+<tr><td>100,000 callers</td><td>Ran the actual admission SQL once per distinct sender and chat, sequentially in one transaction. This isolates the shared limit. It does not measure concurrent connections.</td></tr>
+<tr><td>100,000 stored threads</td><td>Seeded empty approved DMs. With four workers and instant API mocks, 1,000 requests from distinct users earned 300 replies. A separate 1,000-reminder run scheduled 300. No retry work remained for the other 700 in either run.</td></tr>
+<tr><td>Four workers</td><td>Only one delivery ran at a time. Four simultaneous replies finished in 14.93 s with provider delays modeled on the last group test. At 5% of those delays, 20 replies took 4.02 s on one worker and 3.97 s on four.</td></tr>
+<tr><td>Reminder burst</td><td>Seeded 1,000 due jobs. After each simulated send, advanced the worker clock by 3.721 s, based on a 1.840 s parallel check and a 1.881 s send. The real five-minute expiry rule rejected the rest. Actual throughput varies with provider latency.</td></tr>
+<tr><td>After the cap</td><td>Ten new DMs triggered 20 discovery reads and zero replies. Ten established DMs triggered zero reads. A separate run confirmed “cancel reminder” left a job active. “Hugo stop” muted the chat and cleared the pending reminder.</td></tr>
+</tbody></table>
+<aside><b>Adding workers alone will not fix it.</b><p>A shared organizer row stays locked during external calls. Keep the durable send claim, use short transactions, process separate chats concurrently, preserve order within a chat and recheck opt-outs just before sending.</p></aside>
+<p class="note">361 targeted regression tests passed. The extra overload scenarios exposed risks outside those tests. In production, 46 sampled replies over the prior day had a 7.53 s median and 21.26 s p95. The two latest confirmation samples were 5.14 s and 4.86 s. Two samples cannot establish a sustained improvement.</p>
+<p class="note">Recovery traffic also matters. At 3,000 calls per route, speculative recovery checks stop below 2,550 history reads left. The directory watch stops at 1,800 remaining. With 2,443 remaining, that leaves 643 reads, roughly 19 more full 33-read watches if they run separately.</p><footer><span>Local test schemas removed · No changes to production</span><span>03 / 04</span></footer>
+</section>
+
+<section id="risk" class="tight">
+<header><b class="brand">hugo.</b><span>Account protection &nbsp; / &nbsp; Proposed release criteria</span></header>
+<div class="label alert">Highest priority</div>
+<h2>Start with private Instagram DMs.</h2>
+<p class="lead">For a public release, let people start a private conversation with a professional Hugo account. Send a shareable plan link they can post in their own group. Participants can RSVP and opt in to reminders on the plan page.</p>
+<h3>1 &nbsp; Resolve permission before adding users</h3>
+<p><a href="https://srt.facebook.com/help/instagram/581066165581870/">Instagram’s terms</a> require express permission for automated access and allow account restrictions. <a href="https://www.unipile.com/pricing-api/">Unipile describes reverse engineering</a> for Instagram. Its <a href="https://www.unipile.com/terms-of-use/">terms</a> also restrict use that violates third-party rules. I found no public evidence that Meta authorized Hugo’s group workflow.</p>
+<p>Pause live group automation while seeking written authorization from Meta. Unipile documents <a href="https://developer.unipile.com/v2.0/docs/instagram-manage-groups">group membership</a> but describes <a href="https://developer.unipile.com/v2.0/docs/instagram-send-messages">individual conversations</a> in its sending guide. Ask for written confirmation of production support, how reminders count, and how account restrictions are handled.</p>
+<p><a href="https://developer.unipile.com/v2.0/docs/provider-limits-and-restrictions">Unipile guidance</a> recommends 10 actions per hour and 100 per day for activities such as outreach. It treats inbound replies separately. Scheduled reminders have no clear exemption. No volume guarantees protection. Avoid cold messages and disable unsolicited nudges.</p>
+<h3>2 &nbsp; Keep the private version useful</h3>
+<p><a href="https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/messaging-api">Meta’s Instagram Login API</a> supports user-initiated individual conversations with a professional account and excludes groups. Confirm permissions and review for the exact app. Standard Access covers eligible accounts you manage. Serving other businesses’ professional accounts requires Advanced Access.</p>
+<p>Check <a href="https://developers.facebook.com/documentation/business-messaging/messenger-platform/policy">messaging eligibility</a> at scheduling and again at delivery. Ordinary organic DMs generally allow 24 hours from a qualifying user action. A Monday request for a Friday reminder needs an opted-in fallback unless a later action reopens the window. Offer calendar or push immediately. Keep human-agent extensions for human responses, identify Hugo as automated and provide <a href="https://developers.facebook.com/documentation/business-messaging/instagram-messaging/overview">human support</a>.</p>
+<h3>3 &nbsp; Prove performance before public traffic</h3>
+<p>Give opt-outs and cancellations priority at all loads. Count method and sender budgets before costly lookups. Suppress speculative polling under pressure. Pause on account restrictions, require operator review and follow <a href="https://developer.unipile.com/v2.0/docs/rate-limits">provider retry rules</a>. Retain only necessary message data, publish deletion controls and obtain individual opt-in for any alternate channel. Require manual review after account locks. The current recovery job can resume automatically after an active status check.</p>
+<p><a href="https://developers.facebook.com/documentation/instagram-platform/overview">Meta lists</a> 100 text sends/s and two Conversations API calls/s per professional account on the official path. Design around webhooks. For 200,000 sends/day, average demand is 2.31/s. A burst of 10,000 in one minute needs 167/s. Test peak demand and outages first. Require zero lost cancellations or duplicate sends and explicit handling of every declined job.</p>
+<footer><span>Recommendations only · Links open primary sources</span><span>04 / 04</span></footer>
+</section>
+</main>
+<script>
+const inputs=Array.from(document.querySelectorAll('input'))
+const fmt=v=>v.toLocaleString('en-US')
+const el=id=>document.getElementById(id)
+function traffic(){
+ const [pct,n,reminder,newChat]=inputs.map((t,i)=>{
+   el('o'+i).value=t.value+(i===1?'':'%')
+   return Number(t.value)
+ })
+ const users=Math.round(100000*pct/100)
+ const requests=users*n
+ const outbound=requests+Math.round(requests*reminder/100)
+ const first=Math.round(users*newChat/100)
+ const history=outbound+first
+ for (const [name,value,limit] of [['req',requests,7200],['out',outbound,3000],['read',history,3000]]) {
+   const target=el(name==='read'?'reads':name)
+   target.textContent=fmt(value)
+   target.classList.toggle('alert',value>limit)
+   el(name+'Ratio').textContent=(value/limit).toFixed(2)+'× the '+fmt(limit)+' daily ceiling'
+ }
+ el('total').textContent=fmt(outbound*4+first*2)
+ el('verdict').textContent=fmt(users)+' daily users would generate '+fmt(Math.ceil(requests/24))+' requests per hour on average. '+(history>3000||requests>7200?'This exceeds at least one daily ceiling before peaks or retries.':'This fits the daily arithmetic. Check bursts, provider rules and delivery deadlines separately.')
+}
+for(const input of inputs)input.addEventListener('input',traffic)
+for(const b of document.querySelectorAll('[data-values]'))b.addEventListener('click',()=>{b.dataset.values.split(',').forEach((v,i)=>inputs[i].value=v);traffic()})
+traffic()
+</script>
+</html>

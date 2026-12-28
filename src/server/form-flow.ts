@@ -1,0 +1,628 @@
+import { appointmentInstant, type Appointment } from './appointment-plan';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import type { PoolClient } from 'pg';
+import type { Message } from '../planner';
+import type { RemoteMessage } from '../provider';
+import type { Thread } from './db';
+import type { BotReply } from './group-bot';
+import {
+  documentTransport,
+  enabledBranch,
+  joinRequest,
+  waitlistBrowser,
+  waitlistEngine,
+  type FormTransport,
+} from './waitlist';
+import { pendingFor } from './reconcile';
+import { isMetaChat, metaMode } from './meta-config';
+import { takePreview } from './waitlist-preview';
+import { chatVoice } from './chat-voice';
+import { botHandle, directMessages, mac, open, scope, seal } from './config';
+import { addressedText } from './bot-address';
+import { privateDetails } from './action-intent';
+import { multipleBookings, suspicious } from './hugo-safety';
+import { bigWayAnswer, isBigWay, isBranchQuestion, branchSelection } from './big-way';
+import { actionInstruction } from './computer-request';
+import { admitBrowser } from './computer-use';
+import { bookingPageURL, inspectBookingPage } from './booking-page';
+import { inspectForm, submitForm, validFormURL, type FormSpec } from './request-form';
+import {
+  answerFields,
+  wasMobileNotice,
+  formSummary,
+  partyCount,
+  correction,
+  formCheckIn,
+  formPrompt,
+  missingField,
+  seedFields,
+  validSlot,
+  type FormDraft,
+} from './form-fields';
+
+const settings = z
+  .array(
+    z.strictObject({
+      label: z
+        .string()
+        .min(2)
+        .max(70)
+        .regex(/^[\p{L}\d][\p{L}\p{M}\d &'’.-]+$/u),
+      url: z.string().refine(validFormURL),
+      button: z.enum(['Join waitlist', 'Sign up', 'Book appointment', 'Reserve']),
+      timeZone: z
+        .string()
+        .max(64)
+        .refine((zone) => {
+          try {
+            new Intl.DateTimeFormat('en', { timeZone: zone });
+            return true;
+          } catch {
+            return false;
+          }
+        })
+        .default('America/Vancouver'),
+    }),
+  )
+  .max(50);
+function destinations(): FormDraft['spec'][] {
+  if (process.env.HUGO_WEB_ENABLED !== '1' || !process.env.HUGO_REQUEST_FORMS) return [];
+  try {
+    return settings.parse(JSON.parse(process.env.HUGO_REQUEST_FORMS));
+  } catch {
+    return [];
+  }
+}
+
+type Row = { id: string; payload: Buffer; sources: string[]; created_at: Date };
+type Reply = Omit<BotReply, 'quoteId'>;
+const requester = (sender: string) => 'form:' + sender;
+const binding = (t: Thread, id: string) => 'form:' + t.id + ':' + id;
+const remove = (c: PoolClient, id: string) =>
+  c.query("DELETE FROM bot_actions WHERE id=$1 AND state='draft' AND requester LIKE 'form:%'", [id]);
+const lookup = async (c: PoolClient, t: Thread, sender: string) =>
+  (
+    await c.query<Row>(
+      "SELECT id,payload,sources,created_at FROM bot_actions WHERE chat_id=$1 AND requester=$2 AND state='draft' ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+      [t.id, requester(sender)],
+    )
+  ).rows[0];
+const valid = (r: Row, t: Thread, d: FormDraft) =>
+  +r.created_at >= +t.started_at &&
+  Date.now() - +r.created_at < 600000 &&
+  (d.snappy
+    ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
+    : destinations().some(
+        (s) =>
+          s.label === d.spec.label &&
+          s.url === d.spec.url &&
+          s.button === d.spec.button &&
+          s.timeZone === d.spec.timeZone,
+      ));
+const needsPrivacy = (d: Pick<FormDraft, 'fields'>) =>
+  d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
+const cancel =
+  /^\/?(?:cancel(?: (?:my |the )?(?:request|draft|booking|booking request|waitlist|appointment))?|stop|never ?mind|nvm|forget it|no(?:pe)?|nah|don['’]?t(?: send(?: it)?)?)[. !?]*$/i;
+// A courtesy message can arrive in the same webhook batch as the last
+// answer. It cannot authorize anything, change the request or cancel it.
+const thanks = (text: string) =>
+  /^(?:thanks?(?: you)?|thank you|ty|thx|tysm|thanks so much|🙏|👍)[.! ]*$/i.test(text.trim());
+const safeReply = (text: string): Reply => ({ text, omitQuote: true });
+const requestLink = {
+  'Join waitlist': 'Can you send the waitlist link?',
+  'Sign up': 'Can you send the signup link?',
+  'Book appointment': 'Can you send the appointment link?',
+  Reserve: 'Can you send the reservation link?',
+};
+const choosePlace = 'Which place is the waitlist for?';
+const unsupported = 'I couldn’t verify that form. Finish on the site and keep your details there.';
+const expired = 'I closed that request and cleared the details. Send the request again to start over.';
+
+function intent(raw: string): FormSpec['button'] | undefined {
+  const s = actionInstruction(raw.replace(/https?:\/\/\S+/gi, ' '))
+    .trim()
+    .replace(/^(?:hey |yo )?(?:(?:can|could|will|would) (?:you|u) )?(?:pls |please )?/i, '');
+  if (
+    !/^(?:join|put|add|get|sign|book|schedule|make|reserve|wait ?list|i (?:want to|wanna|need to)|help me)\b/i.test(
+      s,
+    ) ||
+    /\b(?:do not|not|don['’]?t|cancel|never|already|remind|instead|either|or)\b/i.test(s)
+  )
+    return;
+  if (/\b(?:wait[ -]?list|queue|line[ -]?up)\b/i.test(s) || (/^join\b/i.test(s) && /https:\/\//i.test(raw)))
+    return 'Join waitlist';
+  if (/\bsign (?:me |us )?up\b/i.test(s)) return 'Sign up';
+  if (/\b(?:appointment|appt)\b/i.test(s)) return 'Book appointment';
+  if (/\b(?:book|reserve|reservation)\b/i.test(s)) return 'Reserve';
+}
+
+// An invitation to a chat only enables listening. A specific request
+// identifies the action and destination. A link, status check, condition
+// or question about availability alone must never perform a write.
+function wantsAction(raw: string) {
+  const s = actionInstruction(raw.replace(/https?:\/\/\S+/gi, ' '))
+    .trim()
+    .replace(/^(?:hey |yo )?(?:(?:can|could|will|would) (?:you|u) )?(?:pls |please )?/i, '');
+  return (
+    /^(?:(?:i (?:want to|wanna|need to)|help me) )?(?:join|book|reserve|schedule|make (?:me |us )?(?:an? )?(?:appointment|reservation)|sign (?:me |us )?up|get (?:on|onto) (?:the )?(?:wait ?list|queue)|(?:put|add|get) (?:me|us) (?:on|onto|in|to|a))\b/i.test(
+      s,
+    ) &&
+    !/\b(?:if|unless|maybe|might|would|should|check|show|look up|find|link|status|availability|available|how|whether|wait time|what|example|pretend|don't|don’t|not|never|cancel|hold off|instead|or|later|already|without|except)\b/i.test(
+      s,
+    )
+  );
+}
+
+function matchName(text: string, label: string) {
+  const clean = (v: string) =>
+    ' ' +
+    v
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim() +
+    ' ';
+  return clean(text).includes(clean(label));
+}
+
+// Save either a single question or a one-shot dispatch. An answer to the
+// final question is the trigger. A complete initial request needs no round trip.
+async function store(
+  c: PoolClient,
+  t: Thread,
+  m: Message,
+  d: FormDraft,
+  options: { previous?: Row; last?: Message; retry?: boolean; lead?: Message; prefix?: string } = {},
+): Promise<Reply> {
+  const { previous, last, lead, retry, prefix } = options;
+  const id = previous?.id ?? randomUUID();
+  const sources = [...(previous?.sources ?? (lead ? [lead.id] : [])), m.id];
+  const submit = !missingField(d);
+  if (submit) {
+    if (previous && (!last || !d.question || d.question !== last.text)) throw Error('Missing form question');
+    d.delivery = last ? { prompt: { id: last.id, text: last.text } } : {};
+    delete d.question;
+  } else {
+    d.question = chatVoice((prefix ?? '') + formPrompt(d, retry));
+  }
+  await c.query(
+    `INSERT INTO bot_actions(id,chat_id,requester,sources,payload,state) VALUES($1,$2,$3,$4,$5,'draft')
+    ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,payload=excluded.payload,updated_at=now()`,
+    [id, t.id, requester(m.senderId), sources, seal(binding(t, id), d)],
+  );
+  return {
+    text: d.question ?? 'I couldn’t verify that submission.',
+    form: { id, submit, sender: m.senderId },
+    omitQuote: true,
+  };
+}
+
+// This runs before transcription, model context, link search and conversation
+// history. Even a rejected answer stays inside the private intake boundary.
+export async function formTurn(
+  c: PoolClient,
+  t: Thread,
+  m: Message,
+  raw: string,
+  recent: Message[],
+  actor: string,
+  admit: () => Promise<boolean>,
+  transport?: FormTransport,
+  continuationOnly = false,
+): Promise<Reply | null | undefined> {
+  if (
+    scope() !== 'bot' ||
+    !t.bot_approved ||
+    !t.selected ||
+    t.muted ||
+    t.stopped ||
+    m.senderId === 'owner' ||
+    (!t.is_group && (!directMessages() || t.direct_peer !== m.senderId))
+  )
+    return;
+  const row = await lookup(c, t, m.senderId);
+  const text = raw.trim();
+  const last = recent.at(-1);
+  const age = Date.now() - Date.parse(m.at);
+  const fresh = age >= -5000 && age < 300000 && !recent.some((x) => x.at > m.at);
+  if (row) {
+    const close = async (message: string) => {
+      await remove(c, row.id);
+      return fresh ? safeReply(message) : null;
+    };
+    if (cancel.test(text)) return close('Got it, cancelled. I cleared your details.');
+    if (!fresh || !(await admit())) return null;
+    const d = open<FormDraft>(binding(t, row.id), row.payload);
+    if (!valid(row, t, d) || row.sources.length >= 14) return close(expired);
+    if (d.delivery && thanks(m.text)) return null;
+    if (d.delivery) return close('I stopped this request. Check with the site before trying again.');
+    const field = missingField(d);
+    if (!field || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
+    const checkIn = !m.voiceKey && ((!text && !!m.text.trim()) || formCheckIn(text));
+    // Never use an old review or an answer belonging to a different member.
+    const prompt = t.is_group && m.replyTo ? recent.find((h) => h.id === m.replyTo) : last;
+    if (!prompt || prompt.senderId !== 'owner' || prompt.replyTo !== row.sources.at(-1)) {
+      if (t.is_group) return null;
+      // A failed question or an intervening reminder can leave a valid
+      // private draft with no matching prompt. Never take this message as
+      // an answer. Ask again only when the previous send has settled.
+      const pending = await c.query(
+        "SELECT 1 FROM deliveries WHERE chat_id=$1 AND plan_id=$2 AND kind='reply' AND status IN ('pending','sending')",
+        [t.id, row.sources.at(-1)],
+      );
+      if (pending.rowCount) return null;
+      if (!d.snappy) delete d.question; // Repeat the destination disclosure too.
+      return store(c, t, m, d, { previous: row, prefix: checkIn ? 'I’m here. ' : '' });
+    }
+    if (!prompt.privateForm || d.question !== prompt.text) return close(expired);
+    if (m.replyTo && m.replyTo !== prompt.id)
+      return close('That reply was to an older message. I closed this request.');
+    const ask = (retry = false, prefix = '') =>
+      store(c, t, m, d, { previous: row, last: prompt, retry, prefix });
+    if (checkIn) return ask(false, 'I’m here. ');
+    if (
+      d.snappy &&
+      /^(?:show (?:me )?)?(?:terms(?: and privacy)?|privacy(?: policy)?|terms of service|links?)[?!. ]*$/i.test(
+        text,
+      )
+    )
+      return ask(
+        false,
+        'Big Way sends waitlist updates, offers and promotions. Frequency varies. Msg & data rates may apply. Opt out anytime. Snappy uses Google reCAPTCHA.\nhttps://gosnappy.io/terms-of-service.html\nhttps://gosnappy.io/privacy-policy.html\n\n',
+      );
+    if (
+      /^(?:why(?: do (?:u|you) need (?:that|it|my (?:email|phone|name|number)))?|is (?:that|it) required|do i have to|skip)[?!. ]*$/i.test(
+        text,
+      )
+    )
+      return ask(
+        false,
+        d.snappy && field === 'phone'
+          ? ''
+          : d.spec.label + ' requires it to finish this request. You can say “cancel”. ',
+      );
+    if (m.voiceKey || suspicious(text) || multipleBookings(text)) return ask(true);
+    const edit = correction(d, text);
+    if (edit) {
+      delete d.values[edit];
+      if (edit === 'phone') delete d.mobileProof;
+      return ask();
+    }
+    const needsNotice = d.snappy && !d.values.phone;
+    const disclosed = needsNotice && wasMobileNotice(d, prompt.text);
+    const ok = answerFields(d, text, m.at);
+    if (needsNotice && d.values.phone) {
+      if (!disclosed) {
+        delete d.values.phone;
+        return ask();
+      }
+      d.mobileProof = { id: prompt.id, text: prompt.text, source: m.id };
+    }
+    return ask(!ok);
+  }
+  if (continuationOnly) return m.replyTo ? null : undefined;
+  if (
+    !t.is_group &&
+    (last?.privateForm || (m.replyTo && recent.some((x) => x.id === m.replyTo && x.privateForm))) &&
+    (!intent(text) || privateDetails(text) || m.voiceKey)
+  ) {
+    return fresh && (await admit()) ? safeReply(expired) : null;
+  }
+  if (!fresh || m.voiceKey || suspicious(text) || multipleBookings(text) || privateDetails(text)) return;
+  const prior =
+    (!t.is_group || isBranchQuestion(last?.text)) &&
+    last?.senderId === 'owner' &&
+    (!m.replyTo || m.replyTo === last.id) &&
+    Date.parse(m.at) - Date.parse(last.at) < 300000
+      ? last.text
+      : undefined;
+  const previous = recent.at(-2);
+  const lead =
+    prior &&
+    previous?.senderId === m.senderId &&
+    previous.id === last?.replyTo &&
+    Date.parse(m.at) - Date.parse(previous.at) < 300000
+      ? previous
+      : undefined;
+  const link = /https?:\/\/|www\./i.test(text);
+  const priorKind = (Object.keys(requestLink) as FormSpec['button'][]).find((k) => requestLink[k] === prior);
+  const selecting = prior === choosePlace && /^[\p{L}\d &'’.-]{2,75}$/u.test(text);
+  const url = link ? bookingPageURL(text) : undefined;
+  const branchLead = isBranchQuestion(prior) && branchSelection(text) ? lead : undefined;
+  const join = !link || url ? joinRequest(text, branchLead, url) : undefined;
+  const kind = intent(text) ?? (link ? priorKind : selecting ? 'Join waitlist' : undefined);
+  const followUp = ((link && priorKind === kind) || selecting) && !intent(text);
+  const initialAction = lead && wantsAction(addressedText(lead.text, botHandle() ?? 'hugo') ?? lead.text);
+  const action = wantsAction(text) || (followUp && initialAction);
+  if (cancel.test(text)) return;
+  if (join && (kind || branchLead || action)) {
+    if (!(await admit())) return null;
+    if (!(branchLead ? initialAction : action) || !enabledBranch(join.spec.url))
+      return safeReply(join.handoff);
+    if (t.is_group) {
+      if (!directMessages()) return safeReply(join.handoff);
+      const size = partyCount(join.request);
+      const request = 'join ' + join.spec.label + ' waitlist' + (size ? ' for ' + size : '');
+      return safeReply(join.place + ', gotcha. Can you DM me “' + request + '”?');
+    }
+    const preview = branchLead && last ? takePreview(t.id, last.id, join.spec.url) : undefined;
+    if (!preview && !(await admitBrowser(c, t, actor))) return safeReply(join.handoff);
+    try {
+      const { fingerprint, waiting } = await (preview ??
+        (await waitlistBrowser(transport)).inspectSnappy(join.spec.url, join.street));
+      const d: FormDraft = {
+        spec: join.spec,
+        snappy: { street: join.street, place: join.place, engine: waitlistEngine()!, waiting },
+        fingerprint,
+        fields: ['partySize', 'name', 'phone'],
+        partySize: { min: 1, max: 10 },
+        values: {},
+      };
+      seedFields(d, join.request, m.at);
+      return store(c, t, m, d, { lead: branchLead });
+    } catch {
+      return safeReply(join.handoff);
+    }
+  }
+  if (!kind) return;
+  if (isBigWay(text) && !link) {
+    if (selecting && (await admit())) return safeReply(bigWayAnswer(text));
+    return;
+  }
+  const matches = destinations().filter(
+    (s) => s.button === kind && (link ? s.url === url?.href : matchName(text, s.label)),
+  );
+  if (!matches.length && !link && kind === 'Reserve') return; // Existing venue, flight and hotel tools.
+  if (!(await admit())) return null;
+  if (link && !url)
+    return safeReply('Can you send one public HTTPS booking link without any login or personal details?');
+  if (matches.length > 1) return safeReply(requestLink[kind]);
+  const spec = matches[0];
+  if (!spec && !url) {
+    if (
+      kind === 'Join waitlist' &&
+      !selecting &&
+      /^(?:(?:can|could) (?:you|u) )?(?:please )?(?:(?:join|put|add|get) (?:me |us )?(?:on |to )?(?:the |a )?)?wait ?list[.!?]*$/i.test(
+        text,
+      )
+    )
+      return { ...safeReply(choosePlace), awaitingSite: t.is_group ? undefined : true };
+    if (t.is_group)
+      return safeReply(
+        directMessages()
+          ? 'DM me the booking link so we can keep your details private.'
+          : 'Finish on the site so your details stay private.',
+      );
+    return { ...safeReply(requestLink[kind]), awaitingSite: true };
+  }
+  const privateHandoff = () =>
+    safeReply(
+      directMessages()
+        ? 'DM me that request so we can keep your details private.'
+        : 'Finish on the site so your details stay private.',
+    );
+  if (t.is_group && !spec) return privateHandoff();
+  if (spec && !action)
+    return safeReply('Here’s the page for ' + spec.label + '. I haven’t submitted anything.\n' + spec.url);
+  if (process.env.HUGO_WEB_ENABLED !== '1')
+    return safeReply('My browser isn’t connected right now. I haven’t opened anything.');
+  if (!(await admitBrowser(c, t, actor)))
+    return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
+  try {
+    if (!spec) return safeReply(await inspectBookingPage(url!, documentTransport(transport)));
+    const form = await inspectForm(spec, documentTransport(transport));
+    const d: FormDraft = { ...form, spec, values: {} };
+    if (t.is_group && needsPrivacy(d)) return privateHandoff();
+    const initial = followUp ? lead : undefined;
+    if (initial) seedFields(d, initial.text, initial.at);
+    seedFields(d, text, m.at);
+    return store(c, t, m, d, { lead: initial });
+  } catch {
+    return safeReply(unsupported + (spec ? '\n' + spec.url : ''));
+  }
+}
+
+async function metaDraft(c: PoolClient, t: Thread, source: string, marker: NonNullable<BotReply['form']>) {
+  if (
+    scope() !== 'bot' ||
+    metaMode() !== 'active' ||
+    !isMetaChat(t.id) ||
+    t.is_group ||
+    !t.meta_recipient ||
+    !t.bot_approved ||
+    !t.selected ||
+    t.muted ||
+    t.stopped ||
+    !marker.sender ||
+    t.direct_peer !== marker.sender
+  )
+    return;
+  const row = await lookup(c, t, marker.sender);
+  if (!row || marker.id !== row.id || row.sources.at(-1) !== source) return;
+  const d = open<FormDraft>(binding(t, row.id), row.payload);
+  if (marker.submit !== !!d.delivery) return;
+  // Each signed turn gets exactly one mark in this DM. Edits/deletions
+  // permanently clear its digest and invalidate the entire draft.
+  const marks = await c.query(
+    'SELECT 1 FROM message_marks WHERE chat_id=$1 AND message_id=ANY($2::text[]) AND digest IS NOT NULL AND recorded_at >= $3',
+    [t.id, row.sources, t.started_at],
+  );
+  if (!valid(row, t, d) || marks.rowCount !== row.sources.length) {
+    await remove(c, row.id);
+    return;
+  }
+  return d;
+}
+
+// After metaRecipient has verified the peer and message window, a signed
+// inbound DM is enough evidence to ask a question. Never use this path to
+// authorize a submission, which still requires a live read of the chat.
+export async function checkedMetaFormQuestion(
+  c: PoolClient,
+  t: Thread,
+  source: string,
+  marker: NonNullable<BotReply['form']>,
+  text: string,
+): Promise<boolean> {
+  if (marker.submit !== false) return false;
+  const d = await metaDraft(c, t, source, marker);
+  return !!d?.question && d.question === text && !!missingField(d);
+}
+
+// Only before a submission attempt. A failed history read must not retain
+// private answers or close a newer request that replaced the failed one.
+export async function clearMetaFormAttempt(
+  c: PoolClient,
+  t: Thread,
+  source: string,
+  marker: NonNullable<BotReply['form']>,
+): Promise<boolean> {
+  if (marker.submit !== true || !(await metaDraft(c, t, source, marker))) return false;
+  return (await remove(c, marker.id)).rowCount === 1;
+}
+
+// Only the durable delivery claim may submit. Recheck the exact request,
+// required answers and last delivered question against the live chat.
+export async function checkedFormReply(
+  c: PoolClient,
+  t: Thread,
+  source: string,
+  marker: NonNullable<BotReply['form']>,
+  recent: RemoteMessage[],
+  transport?: FormTransport,
+): Promise<boolean | string | { text: string; appointment: Appointment }> {
+  if (
+    !marker.sender ||
+    scope() !== 'bot' ||
+    (!t.is_group && (!directMessages() || t.direct_peer !== marker.sender))
+  )
+    return false;
+  const row = await lookup(c, t, marker.sender);
+  if (!row || marker.id !== row.id || row.sources.at(-1) !== source) return false;
+  const d = open<FormDraft>(binding(t, row.id), row.payload);
+  const clear = async (result: string | false) => {
+    await remove(c, row.id);
+    return result;
+  };
+  if (!valid(row, t, d) || marker.submit !== !!d.delivery || (t.is_group && needsPrivacy(d)))
+    return clear(false);
+  const marks = await c.query<{ message_id: string; digest: string | null }>(
+    'SELECT message_id,digest FROM message_marks WHERE chat_id=$1 AND message_id=ANY($2::text[])',
+    [t.id, row.sources],
+  );
+  const chat = recent.filter((m) => m.chatId === t.id && Date.parse(m.at) >= +t.started_at);
+  const unchanged = row.sources.every((id) => {
+    const matches = chat.filter((m) => m.id === id);
+    const [m] = matches;
+    return (
+      matches.length === 1 &&
+      !m.self &&
+      mac('participant', JSON.stringify([t.id, m.senderId])) === marker.sender &&
+      marks.rows.some((mark) => mark.message_id === id && mark.digest === mac('content', m.text))
+    );
+  });
+  if (!unchanged) return clear(false);
+  if (!marker.submit) return !!d.question && !!missingField(d);
+  const answer = chat.find((m) => m.id === source)!;
+  const prompt = d.delivery?.prompt;
+  const sent = prompt && chat.find((m) => m.self && m.id === prompt.id);
+  const cutoff = Date.parse(sent?.at ?? answer.at);
+  const latest = Date.parse(answer.at);
+  if (
+    (prompt && (!sent || sent.text !== prompt.text || (answer.replyTo && answer.replyTo !== sent.id))) ||
+    (!prompt && (needsPrivacy(d) || d.snappy)) ||
+    !Number.isFinite(cutoff) ||
+    cutoff > latest ||
+    latest > Date.now() + 5000 ||
+    chat.some(
+      (m) =>
+        m.id !== source &&
+        m.id !== sent?.id &&
+        Date.parse(m.at) > cutoff &&
+        !(Date.parse(m.at) >= latest && !m.self && thanks(m.text)) &&
+        (!t.is_group || (!m.self && m.senderId === answer.senderId)),
+    ) ||
+    Date.now() - latest > 90000 ||
+    missingField(d) ||
+    !validSlot(d, new Date().toISOString())
+  )
+    return clear('I couldn’t verify the latest details, so I didn’t submit anything.');
+  const beforeFill = async () =>
+    Date.now() - latest < 90000 &&
+    valid(row, t, d) &&
+    validSlot(d, new Date().toISOString()) &&
+    !(await c.query(pendingFor('$1') + ' LIMIT 1', [t.id])).rowCount;
+  if (d.snappy) {
+    // A number can arrive before the rest of the details. Bind it to
+    // the disclosure that actually preceded it, even after later questions.
+    const proof = d.mobileProof;
+    const notice = proof && chat.find((m) => m.self && m.id === proof.id);
+    const phone = proof && chat.find((m) => m.id === proof.source);
+    if (
+      !proof ||
+      !notice ||
+      !phone ||
+      !row.sources.includes(phone.id) ||
+      notice.text !== proof.text ||
+      !wasMobileNotice(d, notice.text) ||
+      (phone.replyTo && phone.replyTo !== notice.id) ||
+      !(Date.parse(notice.at) <= Date.parse(phone.at) && Date.parse(phone.at) <= latest) ||
+      chat.some(
+        (m) =>
+          m.id !== phone.id &&
+          Date.parse(m.at) > Date.parse(notice.at) &&
+          Date.parse(m.at) < Date.parse(phone.at),
+      )
+    )
+      return clear('I couldn’t verify the number request, so I didn’t join.');
+    const browser = await waitlistBrowser(transport);
+    const status = await browser.submitSnappy(
+      d.spec.url,
+      d.snappy.street,
+      d.fingerprint,
+      d.values,
+      { kind: 'mobile-after-notice', promptId: proof.id },
+      beforeFill,
+    );
+    if (status === 'unknown')
+      return clear(
+        'I couldn’t verify the result. Check your texts or ask ' + d.spec.label + ' before joining again.',
+      );
+    if (status === 'failed')
+      return clear('I stopped before joining. You can finish on Snappy.\n' + d.spec.url);
+    return clear(
+      'You’re on the waitlist at ' + d.spec.label + ' for ' + d.values.partySize + '. Watch for their text.',
+    );
+  }
+  const status = await submitForm(
+    d.spec,
+    d.fingerprint,
+    d.values,
+    row.id,
+    documentTransport(transport),
+    beforeFill,
+  );
+  if (status === 'unknown')
+    return clear('I didn’t get a clear receipt. Check with ' + d.spec.label + ' before trying again.');
+  if (status === 'failed') return clear('I couldn’t verify the form again. Nothing was sent.\n' + d.spec.url);
+  const text = formSummary(d);
+  await remove(c, row.id);
+  const { date, time } = d.values;
+  const { button, timeZone, label } = d.spec;
+  if (t.is_group && date && time && (button === 'Reserve' || button === 'Book appointment')) {
+    const startsAt = appointmentInstant(date, time, timeZone);
+    if (startsAt)
+      return {
+        text,
+        appointment: {
+          title: button === 'Reserve' ? 'Reservation' : 'Appointment',
+          startsAt,
+          timeZone,
+          location: label,
+          requester: marker.sender,
+          sources: row.sources,
+        },
+      };
+  }
+  return text;
+}

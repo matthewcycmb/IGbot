@@ -1,0 +1,66 @@
+[
+  {
+    "phase": "before_budget_change",
+    "elapsedMs": 60954,
+    "missed": 0,
+    "peak": 6,
+    "kimi": {
+      "started": 120,
+      "valid": 119,
+      "throttled": 0,
+      "quota": 0,
+      "failed": 1,
+      "wrong": 0,
+      "unknownCost": 0,
+      "usd": 0.014782,
+      "p50": 1015,
+      "p95": 1513,
+      "max": 2502
+    },
+    "astra": {
+      "started": 3,
+      "valid": 0,
+      "throttled": 3,
+      "quota": 0,
+      "failed": 3,
+      "wrong": 0,
+      "unknownCost": 0,
+      "usd": 0,
+      "p50": 1224,
+      "p95": 2043,
+      "max": 2043
+    }
+  },
+  {
+    "phase": "after_budget_change",
+    "elapsedMs": 60907,
+    "missed": 0,
+    "peak": 6,
+    "kimi": {
+      "started": 120,
+      "valid": 120,
+      "throttled": 0,
+      "quota": 0,
+      "failed": 0,
+      "wrong": 0,
+      "unknownCost": 0,
+      "usd": 0.014599,
+      "p50": 986,
+      "p95": 1164,
+      "max": 1671
+    },
+    "astra": {
+      "started": 60,
+      "valid": 60,
+      "throttled": 0,
+      "quota": 0,
+      "failed": 0,
+      "wrong": 0,
+      "unknownCost": 0,
+      "usd": 0.84624,
+      "p50": 1835,
+      "p95": 3468,
+      "max": 3741
+    }
+  }
+]

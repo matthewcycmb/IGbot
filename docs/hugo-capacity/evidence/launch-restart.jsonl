@@ -1,0 +1,5 @@
+{"run":"begin","n":120,"lanes":6,"aiMs":5,"graphMs":2,"freeMiB":427,"transport":"in-process signed POST, scratch PostgreSQL, injected AI and Graph"}
+{"restart":"immediate PostgreSQL shutdown","acknowledged":120,"recovered":120}
+{"usersVerified":120,"elapsedSeconds":2.485,"userRate":48.3,"freeMiB":421}
+{"usersVerified":120,"elapsedSeconds":2.515,"userRate":47.7,"freeMiB":422,"distinctPeers":120,"modelCalls":120,"providerReceipts":120,"replays":242,"peak":6,"latencyMs":{"p50":1366.4890830000004,"p95":1523.0004169999993,"p99":1535.0401249999995,"max":1543.151833}}
+{"cleanup":true,"freeMiB":470}

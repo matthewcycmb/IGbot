@@ -1,0 +1,5 @@
+{"run":"begin","n":1000,"lanes":6,"aiMs":5,"graphMs":2,"freeMiB":416,"transport":"in-process signed POST, scratch PostgreSQL, injected AI and Graph"}
+{"usersVerified":1000,"elapsedSeconds":9.97,"userRate":100.3,"freeMiB":390}
+{"relationGrowthBytes":{"events":860160,"threads":868352,"deliveries":778240,"message_marks":352256,"bot_meta_windows":253952,"bot_provider_calls":491520,"bot_request_budget":409600},"totalBytes":4014080,"walBytes":8990704}
+{"usersVerified":1000,"elapsedSeconds":10.074,"userRate":99.3,"freeMiB":392,"distinctPeers":1000,"modelCalls":1000,"providerReceipts":1000,"replays":10,"peak":6,"latencyMs":{"p50":49.124416999999994,"p95":122.10087500000009,"p99":259.0759170000001,"max":558.320040999999}}
+{"cleanup":true,"freeMiB":453}

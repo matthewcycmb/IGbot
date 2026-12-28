@@ -1,0 +1,2 @@
+{"case":"all due together, virtual elapsed time, one worker","n":1000,"service_ms":3721,"stats":[{"status":"sent","count":81},{"status":"unavailable","count":919}]}
+{"schema_removed":true,"freeMiB":1155}

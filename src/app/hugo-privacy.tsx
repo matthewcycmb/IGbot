@@ -1,0 +1,116 @@
+import type { ReactNode } from 'react';
+
+export type Guide = {
+  title: string;
+  intro: string;
+  sections: [string, ReactNode][];
+  related: string;
+};
+
+const contact = <a href="https://www.instagram.com/hugothedog.co/">@hugothedog.co</a>;
+const stop = (
+  <>
+    Send <strong>stop</strong> in your private chat or <strong>Hugo stop</strong> in an approved group. This
+    turns off Hugo for everyone in that conversation, clears its recent context, plans, tasks and unsubmitted
+    drafts, and cancels pending reminders. It leaves a record of the opt-out. It does not cancel a booking or
+    order already sent to a business.
+  </>
+);
+
+export const hugoGuides: Record<string, Guide> = {
+  'privacy-policy': {
+    title: 'Hugo privacy policy',
+    intro:
+      'Updated December 28, 2026. Hugo is an AI assistant on Instagram. This policy covers private messages to @hugothedog.co and groups where Hugo has been enabled.',
+    sections: [
+      [
+        'What Hugo can see',
+        <>
+          Messaging Hugo doesn’t connect your own inbox. Hugo receives messages sent to its account through
+          Meta’s Instagram API. Unipile connects to Hugo’s account for groups and may also receive inbox data.
+          In approved groups, Hugo can process new messages even when nobody mentions it. Other members can
+          see replies and reminders posted in the group. The operator of {contact} can read messages in the
+          account’s inbox and review requests.
+        </>,
+      ],
+      [
+        'What we use and why',
+        'We use message text, replies, reactions, edits, timestamps, Instagram account and conversation identifiers and message IDs to understand context, answer questions, coordinate plans and send reminders. Shared places, contact details and voice notes help us carry out requests. Delivery and usage records help us prevent duplicate replies, honor opt-outs, investigate errors and enforce limits.',
+      ],
+      [
+        'When AI processes messages',
+        <>
+          Hugo may send <a href="https://openai.com/policies/privacy-policy/">OpenAI</a> up to 20 messages
+          from the same chat over the previous 24 hours, voice transcripts and short audio clips for
+          transcription. For a quick answer, Hugo may send a standalone question or greeting through{' '}
+          <a href="https://openrouter.ai/docs/guides/privacy/data-collection">OpenRouter</a> to Moonshot AI’s
+          Kimi. This request excludes previous messages and account identifiers, but can include personal
+          details you type. Moonshot AI may retain the text.
+        </>,
+      ],
+      [
+        'Searches, bookings and reminders',
+        'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
+      ],
+      [
+        'Where information goes',
+        <>
+          Vercel hosts Hugo and Supabase provides its database in the United States. Providers may process
+          information outside your country. We use essential cookies for operator sign-in and account setup.
+          Instagram and <a href="https://www.unipile.com/privacy-policy/">Unipile</a> keep their own records.
+          We don’t sell chat data or use it for advertising.
+        </>,
+      ],
+      [
+        'How long Hugo keeps information',
+        <>
+          Recent chat context is encrypted and expires about 24 hours after its last update. Tasks expire
+          after a day. We keep plans for seven days after the event. Scheduled reminder text stays encrypted
+          until delivery, cancellation or expiry. Private form drafts expire after ten minutes and other
+          unsubmitted requests after a day. Submitted requests and receipts are kept for up to seven days
+          after their latest update.
+        </>,
+      ],
+      [
+        'What may stay longer',
+        'Delivery records can remain for 30 days after the scheduled time. We may keep conversation identifiers, routing settings and opt-out records longer to deliver messages correctly and respect your choices. Routine cleanup runs periodically. Instagram messages, calendar copies and third-party records have separate lifetimes.',
+      ],
+      ['How to stop Hugo', stop],
+      [
+        'Contact and deletion',
+        <>
+          For privacy questions, access, corrections or deletion, send a private Instagram message to the
+          operator of {contact}. See <a href="/data-deletion">how to request deletion</a> for the details to
+          include. We’ll post policy changes on this page with an updated date.
+        </>,
+      ],
+    ],
+    related: 'data-deletion',
+  },
+  'data-deletion': {
+    title: 'Delete your Hugo data',
+    intro:
+      'You can stop Hugo in a chat and ask the operator to delete information associated with your account.',
+    sections: [
+      ['Stop Hugo in a chat', stop],
+      [
+        'Request deletion privately',
+        <>
+          Send a private Instagram message to {contact} from the account you used with Hugo. Write “Privacy
+          request — delete my Hugo data.” Mention whether the request concerns a private chat or a group and,
+          if helpful, the approximate date. Keep other people’s messages, passwords, security codes and
+          payment details out of your request.
+        </>,
+      ],
+      [
+        'What happens next',
+        'The operator reviews requests manually and may ask you to verify the account before removing associated data. Ask for confirmation in the same conversation. An automated reply does not confirm deletion. A minimal record may remain to honor a stop request or meet legal obligations.',
+      ],
+      [
+        'Copies outside Hugo',
+        'Deleting Hugo’s records does not remove messages from Instagram, copies saved by other participants or reminders imported into a calendar. Manage those copies in the relevant app. Contact the business directly about data it received for a booking or order.',
+      ],
+    ],
+    related: 'privacy-policy',
+  },
+};

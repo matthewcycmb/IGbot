@@ -1,0 +1,335 @@
+import { z } from 'zod';
+import { retrySeconds } from '../provider';
+import { metaWindowMs } from './meta-config';
+
+// Only these static templates may reach the request ledger.
+export const metaRoutes = {
+  identity: 'GET /me',
+  assignments: 'GET /me/assigned_instagram_accounts',
+  subscriptions: 'GET /{account_id}/subscribed_apps',
+  subscribe: 'POST /{account_id}/subscribed_apps',
+  conversations: 'GET /{account_id}/conversations',
+  conversation: 'GET /{conversation_id}',
+  send: 'POST /{account_id}/messages',
+  typing: 'POST /{account_id}/messages (typing)',
+} as const;
+export type MetaRoute = (typeof metaRoutes)[keyof typeof metaRoutes];
+export const metaFields = ['messages', 'message_reactions'] as const;
+type Transport = (route: MetaRoute, dispatch: () => Promise<Response>) => Promise<Response>;
+
+export class MetaError extends Error {
+  constructor(
+    readonly kind:
+      'configuration' | 'auth' | 'restriction' | 'rate_limit' | 'window' | 'invalid' | 'unavailable',
+    readonly status?: number,
+    readonly code?: number,
+    readonly retryAfter?: number,
+    readonly subcode?: number,
+  ) {
+    super('Instagram Graph API ' + kind);
+  }
+}
+
+const graphError = z.object({
+  code: z.number().int().optional(),
+  error_subcode: z.number().int().optional(),
+});
+// Use only machine codes. Graph error messages and network exceptions may
+// include request content, credentials, account IDs or user information.
+export function graphFailure(response: Response, error: unknown) {
+  const { code, error_subcode: sub } = graphError.safeParse(error).data ?? {};
+  const status = response.status;
+  const fail = (kind: MetaError['kind']) =>
+    new MetaError(
+      kind,
+      status,
+      code,
+      kind === 'rate_limit' ? retrySeconds(response.headers) : undefined,
+      sub,
+    );
+  if (code === 10 && [2534022, 2018278, 2018065].includes(sub ?? 0)) return fail('window');
+  if (
+    code === 368 ||
+    (code === 190 && sub === 459) ||
+    (code === 10 && sub === 1893063) ||
+    (code === 100 && sub === 2534029) ||
+    (code === 613 && sub === 2018338)
+  )
+    return fail('restriction');
+  if (status === 429 || [4, 17, 32, 341, 613].includes(code ?? 0)) return fail('rate_limit');
+  if (code === 551 || (code === 200 && sub === 1545041) || (code === 10 && sub === 2018108))
+    return fail('invalid');
+  if (
+    status === 401 ||
+    status === 403 ||
+    [3, 10, 102, 190].includes(code ?? 0) ||
+    (code && code >= 200 && code <= 299)
+  )
+    return fail('auth');
+  return fail(status >= 400 && status < 500 && code !== 1 && code !== 2 ? 'invalid' : 'unavailable');
+}
+
+// Graph IDs can exceed the safe integer range. Never round a legacy numeric ID.
+const decimal = /^[1-9]\d{0,31}$/;
+const account = z.union([z.string().regex(decimal), z.number().int().positive().transform(String)]);
+const mid = z
+  .string()
+  .regex(/^[^\s\x00-\x1f]{1,512}$/)
+  .refine((v) => v !== '.' && v !== '..');
+const user = z.object({ user_id: account, username: z.string().regex(/^[a-z0-9_.]{1,30}$/i) });
+const field = z.string().regex(/^[a-z][a-z0-9_]{0,79}$/);
+const page = z.object({ paging: z.object({ next: z.never().optional() }).optional() });
+const assignments = page.extend({
+  data: z.array(z.object({ id: account, username: user.shape.username })),
+});
+const subscriptions = page.extend({
+  // Unified Login returns app_id on /subscribed_apps. Older Graph
+  // payloads use id. Never accept contradictory IDs on the same row.
+  data: z.array(
+    z
+      .object({ id: account.optional(), app_id: account.optional(), subscribed_fields: z.array(field) })
+      .refine(({ id, app_id }) => !!(id ?? app_id) && (!id || !app_id || id === app_id))
+      .transform((row) => ({ ...row, id: row.app_id ?? row.id })),
+  ),
+});
+const conversation = page.extend({ data: z.tuple([z.object({ id: mid })]) });
+const participant = z.object({ id: account });
+// Unified Login can ignore user_id. Read participant metadata only, then
+// expand the one conversation belonging to this exact pair. Never follow a
+// returned paging URL or select by list position, username or latest activity.
+const unifiedIndex = z.object({
+  data: z.array(z.object({ id: mid, participants: z.unknown().optional() })).max(100),
+});
+const pair = page.extend({ data: z.tuple([participant, participant]) });
+const item = z.object({
+  id: mid,
+  // The API returns timezone offsets such as +0000. Do not let Date.parse
+  // silently interpret a timezone-free or malformed value as local time.
+  created_time: z
+    .string()
+    .transform((v) => v.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'))
+    .pipe(z.iso.datetime({ offset: true })),
+  from: participant,
+  to: page.extend({ data: z.tuple([participant]) }),
+  message: z.string().nullish(),
+  reply_to: z.object({ mid }).nullish(),
+});
+// Unified Login can return more rows than the requested field limit. Check
+// both participants on the whole bounded page before keeping only the newest.
+const history = z.object({ id: mid, messages: z.object({ data: z.array(item).min(1).max(100) }) });
+const receipt = z.object({ recipient_id: account, message_id: mid });
+export function fitsMetaText(text: string) {
+  return text.trim().length > 0 && Buffer.byteLength(text, 'utf8') <= 1000;
+}
+
+export class MetaClient {
+  readonly accountId: string;
+  readonly #token: string;
+  readonly #version: string;
+  readonly #appId?: string;
+  readonly #origin: 'https://graph.instagram.com' | 'https://graph.facebook.com';
+  constructor(
+    private readonly transport: Transport = (_route, dispatch) => dispatch(),
+    accessToken = process.env.META_IG_ACCESS_TOKEN,
+  ) {
+    // Pin the token and its host together. Never infer a host from a token,
+    // follow paging URLs or try the other login type after a failed request.
+    const login = process.env.META_LOGIN ?? 'instagram';
+    if (login !== 'instagram' && login !== 'unified') throw new MetaError('configuration');
+    this.#origin = login === 'unified' ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
+    this.accountId = process.env.META_IG_ACCOUNT_ID ?? '';
+    this.#appId = process.env.META_IG_APP_ID;
+    this.#token = accessToken ?? '';
+    this.#version = process.env.META_GRAPH_VERSION || 'v27.0';
+    if (
+      !decimal.test(this.accountId) ||
+      !/^[\x21-\x7e]+$/.test(this.#token) ||
+      !/^v\d+\.\d+$/.test(this.#version)
+    )
+      throw new MetaError('configuration');
+  }
+
+  private async request(
+    route: MetaRoute,
+    path: string,
+    body?: object,
+    preflight?: () => void,
+  ): Promise<unknown> {
+    try {
+      const response = await this.transport(route, () => {
+        preflight?.();
+        return fetch(this.#origin + '/' + this.#version + '/' + path, {
+          method: route.startsWith('POST ') ? 'POST' : 'GET',
+          headers: {
+            Authorization: 'Bearer ' + this.#token,
+            Accept: 'application/json',
+            ...(body && { 'Content-Type': 'application/json' }),
+          },
+          ...(body && { body: JSON.stringify(body) }),
+          signal: AbortSignal.timeout(route === metaRoutes.typing ? 1800 : 10000),
+          redirect: 'error',
+          cache: 'no-store',
+        });
+      });
+      const payload: unknown = await response.json().catch(() => undefined);
+      const error = payload && typeof payload === 'object' && 'error' in payload ? payload.error : undefined;
+      if (!response.ok || error) throw graphFailure(response, error);
+      return payload;
+    } catch (error) {
+      // A lost send response is ambiguous. Never retry on a second transport.
+      throw error instanceof MetaError ? error : new MetaError('unavailable');
+    }
+  }
+
+  async identity() {
+    if (this.#origin === 'https://graph.facebook.com') {
+      // Unified Login's /me is a system user. Its token may cover several
+      // Instagram accounts. Hugo must match by both IG ID and username.
+      const data = await this.request(
+        metaRoutes.assignments,
+        'me/assigned_instagram_accounts?fields=id,username',
+      );
+      const matches = assignments
+        .safeParse(data)
+        .data?.data.filter(
+          (user) => user.id === this.accountId || user.username.toLowerCase() === 'hugothedog.co',
+        );
+      if (
+        matches?.length !== 1 ||
+        matches[0].id !== this.accountId ||
+        matches[0].username.toLowerCase() !== 'hugothedog.co'
+      )
+        throw new MetaError('auth');
+      return matches[0];
+    }
+    const data = await this.request(metaRoutes.identity, 'me?fields=user_id,username');
+    // /me can return the profile itself or a single item in data. The id
+    // field is app-scoped. Only user_id matches the webhook account.
+    const profile =
+      data && typeof data === 'object' && 'data' in data
+        ? z.tuple([user]).safeParse(data.data).data?.[0]
+        : user.safeParse(data).data;
+    if (!profile || profile.user_id !== this.accountId) throw new MetaError('auth');
+    return { id: profile.user_id, username: profile.username };
+  }
+
+  async subscriptions() {
+    if (!this.#appId || !decimal.test(this.#appId)) throw new MetaError('configuration');
+    const data = await this.request(metaRoutes.subscriptions, this.accountId + '/subscribed_apps');
+    const result = subscriptions.safeParse(data);
+    if (!result.success) throw new MetaError('unavailable');
+    const matching = result.data.data.filter((app) => app.id === this.#appId);
+    if (matching.length > 1) throw new MetaError('invalid');
+    return matching[0]?.subscribed_fields ?? [];
+  }
+
+  async subscribe(fields: readonly string[] = metaFields) {
+    if (!this.#appId || !decimal.test(this.#appId)) throw new MetaError('configuration');
+    if (!fields.length || !fields.every((f) => field.safeParse(f).success)) throw new MetaError('invalid');
+    const path = this.accountId + '/subscribed_apps?subscribed_fields=' + [...new Set(fields)].join(',');
+    const data = await this.request(metaRoutes.subscribe, path);
+    if (!z.object({ success: z.literal(true) }).safeParse(data).success) throw new MetaError('unavailable');
+    return true as const;
+  }
+
+  private checkPeer(id: string) {
+    if (!decimal.test(id) || id === this.accountId) throw new MetaError('invalid');
+  }
+
+  // The form preflight needs only the most recent messages from this
+  // specific peer. Expand fields in one call instead of fetching each ID.
+  async history(recipientId: string) {
+    this.checkPeer(recipientId);
+    const unified = this.#origin === 'https://graph.facebook.com';
+    const target = await this.request(
+      metaRoutes.conversations,
+      this.accountId +
+        '/conversations?user_id=' +
+        recipientId +
+        (unified ? '&platform=instagram&fields=id,participants&limit=50' : ''),
+    );
+    let id: string | undefined;
+    if (unified) {
+      const rows = unifiedIndex.safeParse(target).data?.data;
+      const matches = rows?.filter((r) => {
+        const ids = pair.safeParse(r.participants).data?.data.map((p) => p.id);
+        return ids?.includes(recipientId) && ids.includes(this.accountId);
+      });
+      if (matches?.length === 1 && rows?.filter((r) => r.id === matches[0].id).length === 1)
+        id = matches[0].id;
+    } else id = conversation.safeParse(target).data?.data[0].id;
+    if (!id) throw new MetaError('unavailable');
+    const fields = 'messages.limit(20){id,created_time,from,to,message}';
+    const data = await this.request(
+      metaRoutes.conversation,
+      encodeURIComponent(id) + '?fields=' + encodeURIComponent(fields),
+    );
+    const chat = history.safeParse(data).data;
+    if (!chat || chat.id !== id) throw new MetaError('unavailable');
+    const seen = new Set<string>();
+    return chat.messages.data
+      .map((m) => {
+        const self = m.from.id === this.accountId;
+        const at = Date.parse(m.created_time);
+        if (
+          (!self && m.from.id !== recipientId) ||
+          m.to.data[0].id !== (self ? recipientId : this.accountId) ||
+          seen.has(m.id) ||
+          !Number.isFinite(at)
+        )
+          throw new MetaError('unavailable');
+        seen.add(m.id);
+        return {
+          id: m.id,
+          at: new Date(at).toISOString(),
+          text: m.message ?? '',
+          self,
+          ...(m.reply_to && { replyTo: m.reply_to.mid }),
+        };
+      })
+      .reverse()
+      .sort((a, b) => a.at.localeCompare(b.at))
+      .slice(-20);
+  }
+
+  // A sender action carries no conversation text and returns no message ID.
+  async typing(recipientId: string, lastInboundAt: Date, active: boolean, current = () => true) {
+    this.checkPeer(recipientId);
+    const withinWindow = () => {
+      const age = Date.now() - lastInboundAt?.getTime();
+      if (!(age >= 0 && age < metaWindowMs) || !current()) throw new MetaError('window');
+    };
+    withinWindow();
+    await this.request(
+      metaRoutes.typing,
+      this.accountId + '/messages',
+      { recipient: { id: recipientId }, sender_action: active ? 'typing_on' : 'typing_off' },
+      withinWindow,
+    );
+  }
+
+  async send(recipientId: string, text: string, replyTo: string | undefined, lastInboundAt: Date) {
+    this.checkPeer(recipientId);
+    if (!fitsMetaText(text) || (replyTo !== undefined && !mid.safeParse(replyTo).success))
+      throw new MetaError('invalid');
+    const since = lastInboundAt?.getTime();
+    const withinWindow = () => {
+      const age = Date.now() - since;
+      if (!(age >= 0 && age < metaWindowMs)) throw new MetaError('window');
+    };
+    withinWindow();
+    const data = await this.request(
+      metaRoutes.send,
+      this.accountId + '/messages',
+      {
+        recipient: { id: recipientId },
+        message: { text },
+        ...(replyTo && { reply_to: { mid: replyTo } }),
+      },
+      withinWindow,
+    );
+    const result = receipt.safeParse(data).data;
+    if (!result || result.recipient_id !== recipientId) throw new MetaError('unavailable');
+    return { id: result.message_id };
+  }
+}

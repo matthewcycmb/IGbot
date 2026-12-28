@@ -1,0 +1,9 @@
+{"seed":{"chats":5000,"bytes":1024000},"seed_ms":64.08,"freeMiB":1162}
+{"kind":"actor_min","accepted":12,"firstExcess":false,"afterExpiry":true}
+{"kind":"actor_hr","accepted":40,"firstExcess":false,"afterExpiry":true}
+{"kind":"thread_min","accepted":30,"firstExcess":false,"afterExpiry":true}
+{"kind":"thread_hr","accepted":120,"firstExcess":false,"afterExpiry":true}
+{"kind":"operator_hr","accepted":300,"firstExcess":false,"afterExpiry":true}
+{"name":"exhausted_existing_dm","requests":10,"workers":2,"simulated_provider_time_scale":0,"events":10,"probes":0,"processed":10,"admitted":0,"sent":0,"receipts":0,"scheduled":0,"failed":0,"leftover":0,"calls":{"account":0,"chat":0,"chats":0,"messages":0,"send":0},"max_simultaneous_deliveries":0,"ingest_ms":17.34,"drain_ms":30.63,"reply_ms_from_burst":{"p50":null,"p95":null,"last":null}}
+{"name":"exhausted_new_dm","requests":10,"workers":2,"simulated_provider_time_scale":0,"events":0,"probes":10,"processed":10,"admitted":0,"sent":0,"receipts":0,"scheduled":0,"failed":0,"leftover":0,"calls":{"account":0,"chat":10,"chats":0,"messages":10,"send":0},"max_simultaneous_deliveries":0,"ingest_ms":6.37,"drain_ms":36.26,"reply_ms_from_burst":{"p50":null,"p95":null,"last":null}}
+{"schema_removed":true,"freeMiB":1163}

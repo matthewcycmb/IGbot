@@ -1,0 +1,16 @@
+{"run":"begin","n":10000,"lanes":12,"aiMs":5,"graphMs":2,"ordinaryLimit":90,"totalLimit":100,"typingEnabled":false,"freeMiB":353,"transport":"in-process signed POST, scratch PostgreSQL, injected AI and Graph"}
+{"phase":"simultaneous signed ingress","existingThreads":false,"launched":10000,"launchMs":256.58970899999986,"ingressMs":2045.5192920000002,"statuses":{"200":10000},"poolSize":6,"poolTimeoutMs":4000,"maxWaiting":1,"timeouts":0,"otherErrors":0,"responseMs":{"p50":1180.79,"p95":1701.15,"p99":1786.81,"max":1789.17},"acceptedMs":{"p50":1180.79,"p95":1701.15,"p99":1786.81,"max":1789.17},"refusedMs":null,"over5Seconds":0,"initial":{"pending":10000,"retried":0,"deliveries":0,"matched":0,"turns":0},"freeMiB":305,"peakRssMiB":396}
+{"phase":"persisted payload audit","verified":10000}
+{"phase":"draining full queue","workers":12,"instances":3,"replayedBefore":100,"freeMiB":302}
+{"completed":1000,"elapsedMs":14615,"modelCalls":1007,"providerCalls":1001,"freeMiB":306}
+{"completed":2000,"elapsedMs":30286,"modelCalls":2011,"providerCalls":2000,"freeMiB":268}
+{"completed":3000,"elapsedMs":46587,"modelCalls":3011,"providerCalls":3001,"freeMiB":262}
+{"completed":4000,"elapsedMs":80286,"modelCalls":4007,"providerCalls":4002,"freeMiB":287}
+{"completed":5000,"elapsedMs":94182,"modelCalls":5008,"providerCalls":5001,"freeMiB":271}
+{"completed":6000,"elapsedMs":108400,"modelCalls":6011,"providerCalls":6001,"freeMiB":256}
+{"completed":7000,"elapsedMs":121792,"modelCalls":7011,"providerCalls":7000,"freeMiB":247}
+{"completed":8000,"elapsedMs":133817,"modelCalls":8006,"providerCalls":8001,"freeMiB":260}
+{"completed":9000,"elapsedMs":152445,"modelCalls":9008,"providerCalls":9001,"freeMiB":217}
+{"completed":10000,"elapsedMs":164432,"modelCalls":10000,"providerCalls":10000,"freeMiB":229}
+{"phase":"full delivery audit","users":10000,"leased":12,"renewed":60,"idleClaims":346,"replayedBefore":100,"replayedAfter":100,"distinctMatchingReceipts":10000,"modelCalls":10000,"graphCalls":10000,"remaining":{"pending":0,"retried":0,"deliveries":10000,"matched":10000,"turns":10000},"leases":{"active_ai":0,"active_workers":0},"ledger":{"admitted":10000,"actors":10000,"chats":10000,"turns":10000},"rate":{"holds":0,"successes":10000,"failures":0,"peak":90},"arrivalToMockReceiptMs":{"p50":94036.83,"p95":158511.9,"p99":163064.65,"max":164174.18},"serviceMs":162090.032833,"elapsedMs":164433.73754200002,"repliesPerSecond":61.694108053534144,"peakRssMiB":419,"freeMiB":229}
+{"cleanup":true,"freeMiB":373}

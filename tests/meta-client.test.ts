@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict';
+import { beforeEach, test, type TestContext } from 'node:test';
+import {
+  MetaClient,
+  MetaError,
+  fitsMetaText,
+  metaFields,
+  metaRoutes,
+  type MetaRoute,
+} from '../src/server/meta-client';
+
+const account = '17841400123456789',
+  app = '11111111111111111',
+  peer = '230012341000123456789';
+const token = 'IG-secret'.repeat(9);
+const active = new Date(Date.now() - 60_000);
+const user = { user_id: account, id: '400', username: 'hugothedog.co' };
+const receipt = { recipient_id: peer, message_id: 'mid.123' };
+const chatId = 't_1234';
+const idRow = { data: [{ id: chatId }] };
+const match = { id: chatId, participants: { data: [{ id: peer }, { id: account }] } };
+const unrelated = { id: 'other', participants: { data: [{ id: '456' }, { id: account }] } };
+const multi = { data: [unrelated, match] };
+const incoming = {
+  id: 'm1',
+  created_time: '2026-01-02T03:04:05+0000',
+  message: 'hi',
+  from: { id: peer },
+  to: { data: [{ id: account }] },
+};
+const outgoing = {
+  id: 'm2',
+  created_time: '2026-01-02T03:04:06Z',
+  message: 'hey',
+  reply_to: { mid: 'm1' },
+  from: { id: account },
+  to: { data: [{ id: peer }] },
+};
+const error = (kind: MetaError['kind']) => (e: unknown) => e instanceof MetaError && e.kind === kind;
+beforeEach((t) => {
+  assert.ok('mock' in t);
+  const original = process.env;
+  process.env = {
+    NODE_ENV: 'test',
+    META_IG_ACCOUNT_ID: account,
+    META_IG_ACCESS_TOKEN: token,
+    META_IG_APP_ID: app,
+  };
+  t.after(() => {
+    process.env = original;
+  });
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('No live requests allowed'));
+});
+function fixture(t: TestContext, ...responses: unknown[]) {
+  const calls: Request[] = [];
+  const routes: MetaRoute[] = [];
+  const origin =
+    process.env.META_LOGIN === 'unified' ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
+  const client = new MetaClient((route, dispatch) => {
+    routes.push(route);
+    return dispatch();
+  });
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    calls.push(req);
+    const next = responses.shift();
+    if (next instanceof Error) throw next;
+    return next instanceof Response ? next : Response.json(next);
+  });
+  t.after(() => {
+    for (const request of calls) {
+      const url = new URL(request.url);
+      assert.equal(url.origin, origin);
+      assert(!request.url.includes(token));
+      assert.equal(request.headers.get('Authorization'), 'Bearer ' + token);
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.cache, 'no-store');
+    }
+    assert(!JSON.stringify(client).includes(token));
+    assert(
+      routes.every((r) => Object.values(metaRoutes).includes(r) && !r.includes(peer) && !r.includes(account)),
+    );
+  });
+  return { client, calls, routes };
+}
+
+test('Meta client requires an Instagram ID, bearer token and strict version', () => {
+  for (const [key, value] of [
+    ['META_IG_ACCOUNT_ID', '../me'],
+    ['META_IG_ACCOUNT_ID', '0'],
+    ['META_IG_ACCESS_TOKEN', ''],
+    ['META_IG_ACCESS_TOKEN', 'token\nbad'],
+    ['META_GRAPH_VERSION', 'v27.0?bad'],
+    ['META_LOGIN', 'facebook'],
+    ['META_LOGIN', 'https://example.org'],
+    ['META_LOGIN', ''],
+  ]) {
+    const env = process.env[key];
+    process.env[key] = value;
+    assert.throws(() => new MetaClient(), error('configuration'));
+    if (env === undefined) delete process.env[key];
+    else process.env[key] = env;
+  }
+});
+test('Unified Login pins the system token to Facebook Graph for assigned IG assets, subscriptions and DMs', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const hugo = { id: account, username: user.username };
+  const { client, calls, routes } = fixture(
+    t,
+    { data: [{ id: '88', username: 'someone_else' }, hugo], paging: { cursors: { after: 'cursor' } } },
+    { data: [{ id: app, subscribed_fields: metaFields }] },
+    { success: true },
+    multi,
+    { id: chatId, messages: { data: [incoming] } },
+    receipt,
+    new Error(token),
+  );
+  process.env.META_LOGIN = 'instagram';
+  process.env.META_IG_ACCESS_TOKEN = 'changed';
+  assert.deepEqual(await client.identity(), hugo);
+  assert.deepEqual(await client.subscriptions(), metaFields);
+  assert(await client.subscribe());
+  assert.equal((await client.history(peer))[0].id, incoming.id);
+  assert.deepEqual(await client.send(peer, 'hi', undefined, active), { id: 'mid.123' });
+  await assert.rejects(client.send(peer, 'hi', undefined, active), (e) => {
+    assert(e instanceof MetaError && e.kind === 'unavailable');
+    return !(JSON.stringify(e) + e.stack).includes(token);
+  });
+  const base = 'https://graph.facebook.com/v27.0/';
+  assert.equal(calls[0].url, base + 'me/assigned_instagram_accounts?fields=id,username');
+  assert.equal(calls[1].url, base + account + '/subscribed_apps');
+  assert.equal(
+    calls[2].url,
+    base + account + '/subscribed_apps?subscribed_fields=messages,message_reactions',
+  );
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(
+    calls[3].url,
+    base + account + '/conversations?user_id=' + peer + '&platform=instagram&fields=id,participants&limit=50',
+  );
+  assert.equal(new URL(calls[4].url).pathname, '/v27.0/' + chatId);
+  assert.equal(calls[5].url, base + account + '/messages');
+  assert.equal(calls[5].method, 'POST');
+  assert.deepEqual(await calls[5].json(), { recipient: { id: peer }, message: { text: 'hi' } });
+  assert.deepEqual(routes, [
+    metaRoutes.assignments,
+    metaRoutes.subscriptions,
+    metaRoutes.subscribe,
+    metaRoutes.conversations,
+    metaRoutes.conversation,
+    metaRoutes.send,
+    metaRoutes.send,
+  ]);
+});
+
+test('Unified Login rejects incomplete, unassigned, ambiguous or mismatched Hugo identities', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const hugo = { id: account, username: user.username };
+  const wrongName = { ...hugo, username: 'anotheraccount' };
+  const wrongId = { ...hugo, id: '88' };
+  const invalid = [
+    hugo,
+    { data: [user] },
+    { data: [] },
+    { data: [wrongName] },
+    { data: [wrongId] },
+    { data: [wrongId, wrongName] },
+    { data: [hugo, wrongName] },
+    { data: [hugo, wrongId] },
+    { data: [{ ...hugo, id: Number(account) }] },
+    { data: [hugo], paging: { next: 'https://graph.instagram.com/redirect' } },
+  ];
+  const { client, routes } = fixture(t, ...invalid);
+  for (const _ of invalid) await assert.rejects(client.identity(), error('auth'));
+  assert.deepEqual(routes, Array(invalid.length).fill(metaRoutes.assignments));
+});
+
+test('Instagram identity binds only the professional user_id, never an app-scoped or rounded id', async (t) => {
+  const { client, calls } = fixture(
+    t,
+    user,
+    { data: [user] },
+    { ...user, user_id: '999', id: account },
+    { id: account, username: user.username },
+    { data: [user, user] },
+    { ...user, user_id: Number(account) },
+  );
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await client.identity(), { id: account, username: user.username });
+  for (let i = 0; i < 4; i++) await assert.rejects(client.identity(), error('auth'));
+  assert.equal(calls[0].url, 'https://graph.instagram.com/v27.0/me?fields=user_id,username');
+});
+test('live Unified Login subscriptions use app_id and require one unambiguous match', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const matched = { app_id: app, subscribed_fields: ['messages', 'message_reactions'] };
+  const { client } = fixture(
+    t,
+    { data: [matched] },
+    { data: [{ ...matched, app_id: '33' }] },
+    { data: [{ ...matched, id: '33' }] },
+    { data: [{ subscribed_fields: ['messages'] }] },
+    { data: [matched, { id: app, subscribed_fields: ['messages'] }] },
+  );
+  assert.deepEqual(await client.subscriptions(), metaFields);
+  assert.deepEqual(await client.subscriptions(), []);
+  await assert.rejects(client.subscriptions(), error('unavailable'));
+  await assert.rejects(client.subscriptions(), error('unavailable'));
+  await assert.rejects(client.subscriptions(), error('invalid'));
+});
+test('subscription read checks exact app and registration posts only the requested fields', async (t) => {
+  process.env.META_GRAPH_VERSION = 'v26.0';
+  const other = { id: '34', subscribed_fields: ['comments'] };
+  const mine = { id: app, subscribed_fields: ['messages'] };
+  const { client, calls, routes } = fixture(
+    t,
+    { data: [other] },
+    { data: [other, mine] },
+    { success: true },
+    { success: false },
+    { data: [mine, mine] },
+    { data: [mine], paging: { next: 'https://private.example' } },
+  );
+  assert.deepEqual(await client.subscriptions(), []);
+  assert.deepEqual(await client.subscriptions(), ['messages']);
+  assert(await client.subscribe());
+  assert.deepEqual(metaFields, ['messages', 'message_reactions']);
+  assert.equal(
+    calls[2].url,
+    'https://graph.instagram.com/v26.0/' +
+      account +
+      '/subscribed_apps?subscribed_fields=messages,message_reactions',
+  );
+  assert.equal(calls[2].method, 'POST');
+  await assert.rejects(client.subscribe(), error('unavailable'));
+  await assert.rejects(client.subscriptions(), error('invalid'));
+  await assert.rejects(client.subscriptions(), error('unavailable'));
+  await assert.rejects(client.subscribe(['messages&token=bad']), error('invalid'));
+  assert.equal(routes.length, 6);
+  delete process.env.META_IG_APP_ID;
+  await assert.rejects(new MetaClient().subscribe(), error('configuration'));
+});
+test('send uses the exact IGSID, optional top-level reply and a matching response', async (t) => {
+  const { client, calls, routes } = fixture(
+    t,
+    receipt,
+    receipt,
+    { ...receipt, recipient_id: '888' },
+    { success: true },
+  );
+  assert.deepEqual(await client.send(peer, 'hello', 'source', active), { id: 'mid.123' });
+  await client.send(peer, 'hi', undefined, active);
+  assert.equal(calls[0].url, 'https://graph.instagram.com/v27.0/' + account + '/messages');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(await calls[0].json(), {
+    recipient: { id: peer },
+    message: { text: 'hello' },
+    reply_to: { mid: 'source' },
+  });
+  assert.deepEqual(await calls[1].json(), { recipient: { id: peer }, message: { text: 'hi' } });
+  for (let i = 0; i < 2; i++)
+    await assert.rejects(client.send(peer, 'hi', undefined, active), error('unavailable'));
+  assert.deepEqual(routes, Array(4).fill(metaRoutes.send));
+});
+test('rejects out-of-window, self, malformed and oversized sends before dispatch including delays', async (t) => {
+  const { client, calls, routes } = fixture(t);
+  assert(fitsMetaText('🦊'.repeat(250)));
+  assert(!fitsMetaText('🦊'.repeat(250) + 'a'));
+  for (const when of [new Date(Date.now() - 86400000), new Date(NaN), new Date(Date.now() + 60000)])
+    await assert.rejects(client.send(peer, 'hello', undefined, when), error('window'));
+  for (const id of [account, '', 'group:42', '../1'])
+    await assert.rejects(client.send(id, 'hi', undefined, active), error('invalid'));
+  for (const message of [' ', '汉'.repeat(334)])
+    await assert.rejects(client.send(peer, message, undefined, active), error('invalid'));
+  await assert.rejects(client.send(peer, 'hello', '', active), error('invalid'));
+  assert.equal(routes.length, 0);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const paused = new MetaClient((_r, dispatch) => {
+    now += 86400000;
+    return dispatch();
+  });
+  await assert.rejects(paused.send(peer, 'hi', undefined, new Date(start)), error('window'));
+  assert.equal(calls.length, 0);
+});
+test('bounded form preflight reads only the authorized conversation and verifies both sides', async (t) => {
+  const { client, calls, routes } = fixture(t, idRow, {
+    id: chatId,
+    messages: { data: [outgoing, incoming] },
+  });
+  const items = await client.history(peer);
+  assert.deepEqual(items, [
+    { id: 'm1', at: '2026-01-02T03:04:05.000Z', text: 'hi', self: false },
+    { id: 'm2', at: '2026-01-02T03:04:06.000Z', text: 'hey', self: true, replyTo: 'm1' },
+  ]);
+  assert.equal(
+    calls[0].url,
+    'https://graph.instagram.com/v27.0/' + account + '/conversations?user_id=' + peer,
+  );
+  assert.equal(
+    new URL(calls[1].url).searchParams.get('fields'),
+    'messages.limit(20){id,created_time,from,to,message}',
+  );
+  assert.deepEqual(routes, [metaRoutes.conversations, metaRoutes.conversation]);
+});
+test('Unified Login can overfill the requested page without extending context or hiding a foreign peer', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const rows = Array.from({ length: 21 }, (_, i) => ({
+    ...incoming,
+    id: 'm' + i,
+    created_time: new Date(active.getTime() - i * 1000).toISOString(),
+  }));
+  const { client } = fixture(t, multi, { id: chatId, messages: { data: rows } }, multi, {
+    id: chatId,
+    messages: { data: [...rows, { ...outgoing, from: { id: '444' } }] },
+  });
+  assert.deepEqual(
+    (await client.history(peer)).map((m) => m.id),
+    rows
+      .slice(0, 20)
+      .reverse()
+      .map((m) => m.id),
+  );
+  await assert.rejects(client.history(peer), error('unavailable'));
+});
+test('history fails closed on mismatched participants, ambiguous chat, group, missing fields and duplicates', async (t) => {
+  const invalidMessages = [
+    [incoming, incoming],
+    [{ ...incoming, from: { id: '333' } }],
+    [{ ...outgoing, to: { data: [{ id: '3' }] } }],
+    [{ ...incoming, to: { data: [{ id: account }, { id: '5' }] } }],
+    [{ ...incoming, to: { data: [{ id: account }], paging: { next: 'private' } } }],
+    [{ id: 'msg-only' }],
+    [{ ...incoming, created_time: '2026-01-01T13:00:00' }],
+    [],
+  ];
+  const { client, calls } = fixture(
+    t,
+    { data: [] },
+    { data: [{ id: '1' }, { id: '2' }] },
+    { ...idRow, paging: { next: 'bad' } },
+    idRow,
+    { id: 'other', messages: { data: [incoming] } },
+    ...invalidMessages.flatMap((data) => [idRow, { id: chatId, messages: { data } }]),
+  );
+  for (let i = 0; i < 4 + invalidMessages.length; i++)
+    await assert.rejects(client.history(peer), error('unavailable'));
+  assert.equal(calls.length, 5 + 2 * invalidMessages.length);
+});
+test('Graph errors classify policy and rate limits without leaking secrets or replaying ambiguous sends', async (t) => {
+  const cases: [number, number, number | undefined, MetaError['kind']][] = [
+    [401, 190, undefined, 'auth'],
+    [403, 10, undefined, 'auth'],
+    [400, 10, 2534022, 'window'],
+    [400, 10, 2018278, 'window'],
+    [400, 368, undefined, 'restriction'],
+    [400, 190, 459, 'restriction'],
+    [400, 10, 1893063, 'restriction'],
+    [400, 100, 2534029, 'restriction'],
+    [429, 613, 2018338, 'restriction'],
+    [429, 613, 2534040, 'rate_limit'],
+    [400, 4, undefined, 'rate_limit'],
+    [400, 551, undefined, 'invalid'],
+    [400, 200, 1545041, 'invalid'],
+    [500, 2, undefined, 'unavailable'],
+  ];
+  const { client, calls } = fixture(
+    t,
+    ...cases.map(([status, code, sub]) =>
+      Response.json(
+        { error: { message: token, code, error_subcode: sub } },
+        { status, headers: { 'Retry-After': '12' } },
+      ),
+    ),
+    new Error(token),
+    new Response(token),
+  );
+  for (const [status, code, sub, kind] of cases)
+    await assert.rejects(client.send(peer, 'hi', undefined, active), (e) => {
+      assert(e instanceof MetaError);
+      assert.equal(e.kind, kind);
+      assert.equal(e.status, status);
+      assert.equal(e.code, code);
+      assert.equal(e.subcode, sub);
+      assert.equal(e.retryAfter, kind === 'rate_limit' ? 12 : undefined);
+      assert(!(JSON.stringify(e) + e.stack).includes(token));
+      return true;
+    });
+  for (let i = 0; i < 2; i++)
+    await assert.rejects(client.send(peer, 'hi', undefined, active), error('unavailable'));
+  assert.equal(calls.length, cases.length + 2);
+});
+
+test('Unified Login never expands ambiguous or mismatched conversations', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const invalid = [
+    idRow,
+    { data: [unrelated] },
+    { data: [match, { ...match, id: 'second' }] },
+    { data: [match, { ...unrelated, id: chatId }] },
+    { data: [{ id: chatId, participants: { data: [{ id: peer }, { id: account }, { id: '456' }] } }] },
+  ];
+  const { client, routes } = fixture(t, ...invalid);
+  for (const _ of invalid) await assert.rejects(client.history(peer), error('unavailable'));
+  assert.deepEqual(
+    routes,
+    invalid.map(() => metaRoutes.conversations),
+  );
+});

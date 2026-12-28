@@ -1,0 +1,2 @@
+{"case":"same clock, distinct actors and chats, real admission SQL only","callers":100000,"admitted":300,"rejected":99700,"ledger":{"accepted":300,"actors":300,"threads":300},"ms":18217.12}
+{"schema_removed":true,"freeMiB":1145}

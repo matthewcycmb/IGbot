@@ -1,0 +1,6 @@
+{"run":"begin","n":10000,"lanes":6,"aiMs":2116,"graphMs":1414,"ordinaryLimit":90,"totalLimit":100,"typingEnabled":false,"freeMiB":503,"transport":"in-process signed POST, scratch PostgreSQL, injected AI and Graph"}
+{"phase":"simultaneous signed ingress","launched":10000,"launchMs":251.2442920000003,"ingressMs":1946.195459,"statuses":{"200":10000},"poolSize":6,"poolTimeoutMs":4000,"maxWaiting":1,"timeouts":0,"otherErrors":0,"responseMs":{"p50":1171.02,"p95":1570.24,"p99":1692.42,"max":1695.18},"acceptedMs":{"p50":1171.02,"p95":1570.24,"p99":1692.42,"max":1695.18},"refusedMs":null,"over5Seconds":0,"initial":{"pending":10000,"retried":0,"deliveries":0,"matched":0,"turns":0},"freeMiB":455,"peakRssMiB":397}
+{"phase":"persisted payload audit","verified":10000}
+{"phase":"bounded real-time service sample","activeLeases":6,"receipts":36,"serviceMs":21478.116834,"repliesPerSecond":1.6761246005986783,"arrivalToMockReceiptMs":{"p50":12945.46,"p95":23631.04,"p99":23631.71,"max":23631.71},"remaining":{"pending":9964,"retried":0,"deliveries":36,"matched":36,"turns":36},"projectedSecondsIfEveryTurnStayedEligible":5966.143565,"freeMiB":451}
+{"phase":"simulated age 301 seconds","additionalModelCalls":0,"late":{"pending":9963,"retried":0,"deliveries":36,"matched":36,"turns":36}}
+{"cleanup":true,"freeMiB":542}

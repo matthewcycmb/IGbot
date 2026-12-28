@@ -1,0 +1,4 @@
+{"text":"hugo remind me in 20 minutes to stretch","admissions":1,"scheduled":1,"stopped":false,"sends":1}
+{"text":"cancel reminder","admissions":300,"scheduled":1,"stopped":false,"sends":1}
+{"text":"hugo stop","admissions":300,"scheduled":0,"stopped":true,"sends":1}
+{"schema_removed":true,"freeMiB":1139}

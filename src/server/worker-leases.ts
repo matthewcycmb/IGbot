@@ -1,0 +1,57 @@
+import { randomUUID } from 'node:crypto';
+import { controlDb } from './db';
+
+// A lane can hold a job transaction while making a short independent
+// admission/receipt transaction. Leave headroom for webhooks and cron.
+export function workerLimit() {
+  const n = Number(process.env.HUGO_MAX_WORKERS);
+  return Number.isInteger(n) && n >= 1 && n <= 128 ? n : 6;
+}
+
+export type Lease = { slot: number; claim: string };
+export async function claimWorkers(free: number): Promise<Lease[]> {
+  if (!Number.isInteger(free) || free <= 0) return [];
+  const limit = workerLimit();
+  // Sample ready work only. A single busy chat never needs parallel model calls.
+  // One lane can also check discovery jobs and wait for a near-term reminder.
+  // Row claims are atomic across cold starts, webhook functions and cron.
+  return (
+    await controlDb().query<Lease>(
+      `WITH backlog AS (
+      (SELECT chat_id FROM events WHERE body IS NOT NULL AND run_at<=now()
+       ORDER BY run_at,occurred_at LIMIT 64)
+      UNION ALL
+      (SELECT chat_id FROM deliveries WHERE status='pending' AND greatest(due_at,defer_until)<=now()
+       ORDER BY greatest(due_at,defer_until) LIMIT 64)
+      UNION ALL
+      (SELECT chat_id FROM bot_direct_probes WHERE run_at<=now() LIMIT 64)
+    ), available AS (
+      SELECT slot FROM bot_worker_leases WHERE slot <= $1 AND expires_at<=now()
+        ORDER BY slot LIMIT (SELECT least($2::int,greatest(1,count(DISTINCT chat_id))) FROM backlog)
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE bot_worker_leases l SET claim=$3, expires_at=clock_timestamp()+interval '75 seconds'
+    FROM available a WHERE l.slot=a.slot RETURNING l.slot,l.claim`,
+      [limit, Math.min(limit, free), randomUUID()],
+    )
+  ).rows;
+}
+
+// Expiry recovers a terminated function. A stale worker cannot extend or
+// release another invocation's slot. Thread locks still protect in-flight work.
+export async function refreshWorker(lease: Lease) {
+  return (
+    (
+      await controlDb().query(
+        "UPDATE bot_worker_leases SET expires_at=clock_timestamp()+interval '75 seconds' WHERE slot=$1 AND claim=$2 AND expires_at>now()",
+        [lease.slot, lease.claim],
+      )
+    ).rowCount === 1
+  );
+}
+export async function releaseWorker(lease: Lease) {
+  await controlDb().query("UPDATE bot_worker_leases SET expires_at='-infinity' WHERE slot=$1 AND claim=$2", [
+    lease.slot,
+    lease.claim,
+  ]);
+}
