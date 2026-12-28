@@ -55,3 +55,17 @@ export async function releaseWorker(lease: Lease) {
     lease.claim,
   ]);
 }
+
+// Four lanes leave headroom for ingress even if every task holds a client.
+// Higher density is opt-in for a provisioned, predominantly private-DM
+// workload. It does not increase pool sizes or the shared lease ceiling.
+export function instanceWorkerLimit() {
+  const value = Number(process.env.HUGO_INSTANCE_WORKERS);
+  return Number.isInteger(value) && value >= 1 && value <= 48 ? value : 4;
+}
+
+// Phase in extra cold-start slots instead of firing a full wave of model
+// and Graph requests together. Existing small deployments start immediately.
+export function workerStartDelay(slot: number) {
+  return instanceWorkerLimit() > 4 ? Math.max(0, slot - 4) * 24 : 0;
+}

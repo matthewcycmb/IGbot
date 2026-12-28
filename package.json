@@ -28,6 +28,7 @@
     "qa:watch": "node scripts/qa-watch.mjs install",
     "qa:unwatch": "node scripts/qa-watch.mjs remove",
     "typecheck": "tsc --noEmit",
+    "test:dm-races": "IGBOT_REPEAT_RACES=1 tsx --env-file-if-exists=.env.local --test --test-name-pattern='#\\d+$' tests/meta-routing.db.ts",
     "test:db": "tsx --env-file-if-exists=.env.local --test tests/*.db.ts",
     "format": "prettier --write src tests scripts/*.ts next.config.ts playwright.config.ts",
     "test:web": "playwright test",

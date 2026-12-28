@@ -2,10 +2,17 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
+import { drainCloud } from '../src/server/cloud.ts';
 import { db, controlDb } from '../src/server/db.ts';
 import { metaChatId } from '../src/server/meta-config.ts';
 import { metaTextLimit } from '../src/server/meta-transport.ts';
-import { claimWorkers, refreshWorker, releaseWorker } from '../src/server/worker-leases.ts';
+import {
+  claimWorkers,
+  instanceWorkerLimit,
+  workerStartDelay,
+  refreshWorker,
+  releaseWorker,
+} from '../src/server/worker-leases.ts';
 
 // Simulate separate warm instances in one process. Each gets the application's
 // own six-connection data pool and three-connection independent control pool.
@@ -59,6 +66,8 @@ function pacedDispatch(limit) {
 
 export async function drainEveryMessage({
   overload,
+  sustained,
+  workerLoop,
   db: pool,
   numbers,
   account,
@@ -88,7 +97,8 @@ export async function drainEveryMessage({
   await replaySample();
   assert.equal((await backlog()).pending, n);
   const workers = Math.min(n, lanes);
-  const instances = Math.ceil(workers / 4);
+  const width = instanceWorkerLimit();
+  const instances = Math.ceil(workers / width);
   const dispatch = pacedDispatch(metaTextLimit(false));
   const scans = () =>
     query(`
@@ -133,63 +143,120 @@ export async function drainEveryMessage({
     freeMiB: free(),
   });
   await withPools(instances, async (inInstance) => {
-    const groups = await Promise.all(
-      Array.from({ length: instances }, (_, i) =>
-        inInstance(i, () => claimWorkers(Math.min(4, workers - 4 * i))),
-      ),
-    );
-    assert.equal(new Set(groups.flat().map((lease) => lease.slot)).size, workers);
-    const jobs = groups.flatMap((leases, i) =>
-      leases.map((lease) =>
-        inInstance(i, async () => {
-          leased++;
-          let heartbeat = performance.now();
-          try {
-            while (!aborted && performance.now() < deadline && next++ < n) {
-              check();
-              if (performance.now() - heartbeat >= 30000) {
-                assert(await refreshWorker(lease), 'Worker lease expired');
-                heartbeat = performance.now();
-                renewed++;
+    // Pools are already bound to the scratch cluster. Use only fake flags
+    // during the drain to exercise the real periodic cloud readiness check.
+    const before = process.env;
+    if (workerLoop) {
+      await pool.query('UPDATE bot_cloud_control SET enabled=true');
+      process.env = {
+        ...before,
+        HUGO_CLOUD: '1',
+        HUGO_ACCOUNT_ID: 'uni',
+        BOT_EXCLUDED_USER: 'excluded',
+        OPENAI_API_KEY: 'fake',
+        UNIPILE_API_KEY: 'fake',
+        UNIPILE_WEBHOOK_SECRET: 'fake',
+      };
+    }
+    try {
+      const groups = await Promise.all(
+        Array.from({ length: instances }, (_, i) =>
+          inInstance(i, () => claimWorkers(Math.min(width, workers - width * i))),
+        ),
+      );
+      assert.equal(new Set(groups.flat().map((lease) => lease.slot)).size, workers);
+      const jobs = groups.flatMap((leases, i) =>
+        leases.map((lease) =>
+          inInstance(i, async () => {
+            leased++;
+            let heartbeat = performance.now();
+            try {
+              const delay = workerStartDelay(lease.slot);
+              if (delay) await wait(delay);
+              if (workerLoop) {
+                // Give the overload measurement extra time to account for
+                // expired messages without changing the five-minute cutoff.
+                const keep = async () => {
+                  if (aborted) return false;
+                  check();
+                  if (performance.now() - heartbeat >= 30000) {
+                    assert(await refreshWorker(lease), 'Worker lease expired');
+                    heartbeat = performance.now();
+                    renewed++;
+                  }
+                  if (performance.now() >= nextReport) {
+                    nextReport += 30000;
+                    out({
+                      phase: 'worker sample',
+                      elapsedMs: Math.round(performance.now() - start),
+                      modelCalls: routed.size,
+                      providerCalls: answered.size,
+                      freeMiB: free(),
+                      counts: await ageBreakdown(),
+                    });
+                  }
+                  return true;
+                };
+                await drainCloud(
+                  workerLoop.api,
+                  Date.now() + (overload ? Math.max(0, deadline - performance.now()) : 305000),
+                  undefined,
+                  undefined,
+                  keep,
+                  false,
+                  workerLoop.ai,
+                );
+                return;
               }
-              await claimOne(processOne);
-              if (overload) {
-                // Late questions produce no delivery. Keep servicing other queued work.
-                if (!(await deliverOne())) idleClaims++;
-                if (performance.now() >= nextReport) {
-                  nextReport += 30000;
+              while (!aborted && performance.now() < deadline && next++ < n) {
+                check();
+                if (performance.now() - heartbeat >= 30000) {
+                  assert(await refreshWorker(lease), 'Worker lease expired');
+                  heartbeat = performance.now();
+                  renewed++;
+                }
+                await claimOne(processOne);
+                if (overload) {
+                  // Late questions produce no delivery. Keep servicing other queued work.
+                  if (!(await deliverOne())) idleClaims++;
+                  if (performance.now() >= nextReport) {
+                    nextReport += 30000;
+                    out({
+                      phase: 'overload sample',
+                      elapsedMs: Math.round(performance.now() - start),
+                      modelCalls: routed.size,
+                      providerCalls: answered.size,
+                      freeMiB: free(),
+                      counts: await ageBreakdown(),
+                    });
+                  }
+                } else if (sustained) await claimOne(deliverOne);
+                else await dispatch(() => claimOne(deliverOne));
+                completed++;
+                if (!overload && completed % 1000 === 0)
                   out({
-                    phase: 'overload sample',
+                    completed,
                     elapsedMs: Math.round(performance.now() - start),
                     modelCalls: routed.size,
                     providerCalls: answered.size,
                     freeMiB: free(),
-                    counts: await ageBreakdown(),
+                    eventScans: await scans(),
                   });
-                }
-              } else await dispatch(() => claimOne(deliverOne));
-              completed++;
-              if (!overload && completed % 1000 === 0)
-                out({
-                  completed,
-                  elapsedMs: Math.round(performance.now() - start),
-                  modelCalls: routed.size,
-                  providerCalls: answered.size,
-                  freeMiB: free(),
-                  eventScans: await scans(),
-                });
+              }
+            } catch (error) {
+              aborted ??= error;
+            } finally {
+              await releaseWorker(lease);
             }
-          } catch (error) {
-            aborted ??= error;
-          } finally {
-            await releaseWorker(lease);
-          }
-        }),
-      ),
-    );
-    const outcomes = await Promise.allSettled(jobs);
-    if (aborted) throw aborted;
-    for (const result of outcomes) if (result.status === 'rejected') throw result.reason;
+          }),
+        ),
+      );
+      const outcomes = await Promise.allSettled(jobs);
+      if (aborted) throw aborted;
+      for (const result of outcomes) if (result.status === 'rejected') throw result.reason;
+    } finally {
+      process.env = before;
+    }
   });
   const end = performance.now();
   check();
@@ -204,14 +271,16 @@ export async function drainEveryMessage({
     FROM bot_request_budget`);
   const rate = await query(`
     WITH requests AS (
-      SELECT started_at,status,held,reminder,completed_at
+      SELECT started_at,status,held,reminder,completed_at,route LIKE '%(typing)' AS typing
       FROM bot_provider_calls WHERE route LIKE 'Meta POST%'
     ), windows AS (
       SELECT count(*) OVER (ORDER BY started_at RANGE BETWEEN INTERVAL '999999 microseconds' PRECEDING AND CURRENT ROW) AS used
       FROM requests WHERE NOT held
     )
-    SELECT count(*) FILTER(WHERE held)::int AS holds,
-           count(*) FILTER(WHERE NOT held AND status=200 AND completed_at IS NOT NULL AND NOT reminder)::int AS successes,
+    SELECT count(*) FILTER(WHERE held AND NOT typing)::int AS holds,
+           count(*) FILTER(WHERE typing AND held)::int AS typingShed,
+           count(*) FILTER(WHERE typing AND NOT held)::int AS typingSent,
+           count(*) FILTER(WHERE NOT held AND status=200 AND completed_at IS NOT NULL AND NOT reminder AND NOT typing)::int AS successes,
            count(*) FILTER(WHERE NOT held AND status IS DISTINCT FROM 200)::int AS failures,
            (SELECT max(used)::int FROM windows) AS peak
     FROM requests`);
@@ -228,12 +297,18 @@ export async function drainEveryMessage({
     recipients.add(i);
   }
   const counts = overload ? await ageBreakdown() : undefined;
+  const expiry =
+    overload && workerLoop
+      ? await query(`SELECT count(*) FILTER (WHERE stage='inbox_expired')::int AS inbox,
+      count(*) FILTER (WHERE stage='inference_expired')::int AS inference FROM bot_latency`)
+      : undefined;
   out({
     phase: overload ? 'overload outcomes' : 'full delivery audit',
     counts,
+    unanswered: n - recipients.size,
     ...(overload && {
-      unanswered: n - recipients.size,
-      processed: completed,
+      processed: workerLoop ? n - remaining.pending : completed,
+      expiry,
       reachedDeadline: end >= deadline,
     }),
     users: n,
@@ -267,13 +342,19 @@ export async function drainEveryMessage({
     assert.equal(counts.sent, rate.successes);
     assert.equal(counts.sent, timings.length);
     assert.equal(counts.pending, remaining.pending);
+    if (workerLoop) {
+      assert.equal(leased, workers);
+      assert.equal(answered.size, recipients.size);
+      assert.equal(rate.failures, 0);
+      assert.equal(leases.active_ai, 0);
+    }
     assert.equal(leases.active_workers, 0);
     assert.equal(ledger.turns, ledger.admitted);
     assert.equal(ledger.actors, ledger.admitted);
     assert(rate.peak <= 90);
     return;
   }
-  assert.equal(completed, n);
+  if (!workerLoop) assert.equal(completed, n);
   assert.equal(leased, workers);
   assert.equal(recipients.size, n);
   assert.equal(routed.size, n);
@@ -282,7 +363,7 @@ export async function drainEveryMessage({
   assert.deepEqual(leases, { active_ai: 0, active_workers: 0 });
   assert.deepEqual(remaining, { pending: 0, retried: 0, deliveries: n, matched: n, turns: n });
   assert.deepEqual(ledger, { admitted: n, actors: n, chats: n, turns: n });
-  assert.equal(rate.holds, 0);
+  if (!sustained) assert.equal(rate.holds, 0);
   assert.equal(rate.failures, 0);
   assert.equal(rate.successes, n);
   assert(rate.peak <= 90);

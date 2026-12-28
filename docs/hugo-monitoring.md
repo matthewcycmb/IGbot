@@ -35,6 +35,8 @@ The command does not load local environment files. It prints readiness and the w
 | `spend_incomplete`                               | Usage recording is off or some calls have unknown prices                                                                                                 |
 | `delivery_failures`                              | At least two unavailable deliveries in the past hour, accounting for at least `HUGO_FAILURE_WARN_PERCENT` of sent plus unavailable attempts, default 20% |
 | `delivery_backlog`                               | A pending or sending delivery is more than 90 seconds past both its due date and any deferral                                                            |
+| `inbox_expired` | An addressed question passed the five-minute limit before preparation in the past hour. Check the queue, leases and upstream delay. |
+| `inference_expired` | A question reached the cutoff while the model was answering in the past hour. Check dispatch age and model latency. |
 | `slow_replies`                                   | At least five reply samples in the past 15 minutes, with p95 at or above `HUGO_REPLY_WARN_MS`, default 8000 ms                                           |
 | `metrics_unavailable`                            | The private aggregate query failed                                                                                                                       |
 | `notification_failed`                            | The optional HTTPS notification endpoint is misconfigured or failed                                                                                      |

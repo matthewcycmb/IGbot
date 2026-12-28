@@ -9,12 +9,13 @@ import type { RemoteMessage } from '../src/provider';
 import { hugoReady, monitorSnapshot } from '../src/server/hugo-monitor';
 import { resetAfterGap, status as dashboard } from '../src/server/account';
 import { createBotAI, type BotAI, type BotInput } from '../src/server/bot-ai';
-import { CloudWake, wakeCloud } from '../src/server/cloud';
+import { CloudWake, drainCloud, wakeCloud } from '../src/server/cloud';
 import { mac } from '../src/server/config';
 import { clearData, configureDirectMessages, controlDb, db, owner, transaction } from '../src/server/db';
 import { deliverNext } from '../src/server/deliver';
 import { ingest } from '../src/server/inbox';
 import { metaChatId, metaReady } from '../src/server/meta-config';
+import { MetaError } from '../src/server/meta-client';
 import { checkMetaRoute, metaStatus } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
 
@@ -37,6 +38,7 @@ const uniCalls: string[] = [],
 const graphSends: { recipient: { id: string }; message: { text: string }; reply_to?: { mid: string } }[] = [];
 const actions: unknown[] = [];
 let actionResult: (() => Promise<Response>) | undefined;
+let sendGate: (() => Promise<void>) | undefined;
 let created = false,
   username = handle,
   subscription = app;
@@ -99,6 +101,7 @@ async function graphFetch(input: string | URL, init: RequestInit = {}) {
       return actionResult?.() ?? Response.json({ recipient_id: sent.recipient.id });
     }
     graphSends.push(sent);
+    await sendGate?.();
     return Response.json({ recipient_id: sent.recipient.id, message_id: 'graph-' + graphSends.length });
   }
   assert.fail('Unexpected request');
@@ -203,6 +206,7 @@ describe('official private inbox and Unipile groups', () => {
     }
   });
   beforeEach(async () => {
+    sendGate = undefined;
     actionResult = undefined;
     actions.length = 0;
     process.env.META_LOGIN = 'instagram';
@@ -331,6 +335,185 @@ describe('official private inbox and Unipile groups', () => {
     assert.deepEqual(actions, []);
     assert.equal(graphSends.length, 1);
   });
+  // Each iteration gets the same isolated beforeEach reset and a new pair
+  // of promises. Opt in to repeated races without slowing down ordinary QA.
+  const race = (name: string, run: () => Promise<void>) => {
+    const count = process.env.IGBOT_REPEAT_RACES === '1' ? 100 : 1;
+    for (let i = 0; i < count; i++) test(count === 1 ? name : name + ' #' + (i + 1), run);
+  };
+  race('an independent answer can start before another chat gets its receipt', async () => {
+    await activate();
+    await webhook([entry('earlier', 'what can we play?')]);
+    await drain();
+    const modelStarted = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<void>();
+    const sendStarted = Promise.withResolvers<void>();
+    sendGate = () => {
+      sendStarted.resolve();
+      return receipt.promise;
+    };
+    await webhook([entry('other', 'what do pandas eat?', '332')]);
+    const model = {
+      ...ai,
+      async decide(input: BotInput) {
+        modelStarted.resolve();
+        await receipt.promise;
+        return ai.decide(input);
+      },
+    };
+    const work = drainCloud(api, Date.now() + 5000, undefined, undefined, undefined, false, model);
+    try {
+      const both = Promise.all([modelStarted.promise, sendStarted.promise]);
+      const timeout = new Promise((resolve) => setTimeout(resolve, 2000).unref());
+      assert(Array.isArray(await Promise.race([both, timeout])), 'both stages must start');
+      assert.equal(graphSends.length, 1);
+    } finally {
+      receipt.resolve();
+      await work;
+    }
+    assert.deepEqual(
+      graphSends.map((s) => s.recipient.id),
+      [peer, '332'],
+    );
+  });
+  race('a lost Meta receipt never causes a repeat send or a synthetic confirmation', async () => {
+    await activate();
+    await webhook([entry('lost', 'what can we play?')]);
+    await drain();
+    sendGate = async () => {
+      throw Error('lost response');
+    };
+    assert(await deliverNext(api));
+    await webhook([entry('lost', 'what can we play?')]);
+    await drain();
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 1);
+    const row = (await db().query('SELECT status,provider_id,reply_body FROM deliveries')).rows[0];
+    assert.deepEqual(row, { status: 'unavailable', provider_id: null, reply_body: null });
+  });
+  test('a dispatch followed by a failed database commit still records a restriction', async (t) => {
+    await activate();
+    await webhook([entry('late-restriction', 'what can we play?')]);
+    await drain();
+    const pool = db();
+    let failCommit = false;
+    // Fail only the preflight transaction, after the HTTP request starts.
+    const acquire = (client: import('pg').PoolClient) => {
+      const query = client.query.bind(client);
+      t.mock.method(client, 'query', (sql: string, ...args: unknown[]) => {
+        if (sql === 'COMMIT' && failCommit) {
+          failCommit = false;
+          return Promise.reject(Error('commit interrupted'));
+        }
+        return Reflect.apply(query, client, [sql, ...args]);
+      });
+    };
+    pool.once('acquire', acquire);
+    sendGate = async () => {
+      failCommit = true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      throw new MetaError('restriction');
+    };
+    await assert.rejects(deliverNext(api), /commit interrupted/);
+    assert.equal((await owner()).enforced, true);
+    assert.equal(graphSends.length, 1);
+  });
+  test('consecutive local holds drain without another webhook or cron', async () => {
+    await activate();
+    process.env.META_TEXT_SEND_RPS = '2';
+    try {
+      await webhook([entry('one', 'what can we play?')]);
+      await drain();
+      await deliver();
+      await webhook([entry('two', 'what can we play?', '333')]);
+      await drain();
+      await db().query(`INSERT INTO bot_provider_calls(account_key,route,started_at,status,reminder)
+        SELECT account_key,route,clock_timestamp(),200,true FROM bot_provider_calls WHERE status=200 AND route LIKE 'Meta POST%/messages' LIMIT 1`);
+      await db().query(
+        "UPDATE bot_provider_calls SET started_at=clock_timestamp()-interval '550 milliseconds' WHERE NOT reminder",
+      );
+      await drainCloud(api, Date.now() + 5000, undefined, undefined, undefined, false, ai);
+      assert.equal(graphSends.length, 2);
+      assert((await db().query('SELECT 1 FROM bot_provider_calls WHERE held')).rows.length >= 2);
+    } finally {
+      delete process.env.META_TEXT_SEND_RPS;
+    }
+  });
+  test('local send contention leaves replies queued without history reads and respects STOP', async () => {
+    await activate();
+    process.env.META_TEXT_SEND_RPS = '2';
+    try {
+      for (const sender of ['331', '332', '333']) {
+        await webhook([entry('held-' + sender, 'what can we play?', sender)]);
+        await drain();
+        if (sender === '331') assert(await deliverNext(api));
+        else {
+          await db().query('UPDATE bot_provider_calls SET started_at=clock_timestamp() WHERE NOT held');
+          assert.equal(await deliverNext(api), false);
+        }
+      }
+      assert.equal(graphSends.length, 1);
+      assert.equal(
+        (await db().query("SELECT 1 FROM deliveries WHERE status='pending' AND defer_until IS NULL"))
+          .rowCount,
+        2,
+      );
+      await webhook([entry('held-stop', 'stop', '332')]);
+      await drain();
+      await db().query("UPDATE bot_provider_calls SET started_at=now()-interval '2 seconds'");
+      await deliver();
+      assert.deepEqual(
+        graphSends.map((s) => s.recipient.id),
+        ['331', '333'],
+      );
+      assert(!graphCalls.some((c) => c.includes('/conversations')));
+    } finally {
+      delete process.env.META_TEXT_SEND_RPS;
+    }
+  });
+  for (const stop of [false, true]) {
+    race(
+      'a slow Meta receipt frees the data connection and ' +
+        (stop ? 'cannot undo STOP' : 'keeps follow-ups in order'),
+      async () => {
+        await activate();
+        await webhook([entry('first', 'what can we play?')]);
+        await drain();
+        const dispatched = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        sendGate = () => {
+          dispatched.resolve();
+          return resume.promise;
+        };
+        const sending = deliverNext(api);
+        try {
+          await dispatched.promise;
+          for (let i = 0; i < 50 && db().idleCount < db().totalCount; i++)
+            await new Promise((r) => setTimeout(r, 5));
+          assert.equal(db().idleCount, db().totalCount, 'Graph is waiting with a database connection');
+          await webhook([entry('next', stop ? 'stop' : 'how do we play that?')]);
+          if (!stop) {
+            assert.equal(await processNext(api, ai), false);
+            assert.equal(await deliverNext(api), false);
+          } else await drain();
+        } finally {
+          resume.resolve();
+          await sending;
+        }
+        const {
+          rows: [row],
+        } = await db().query('SELECT stopped,history FROM threads');
+        assert.equal(graphSends.length, 1);
+        assert.equal(row.stopped, stop);
+        if (stop) assert.equal(row.history, null);
+        else {
+          await drain();
+          assert(seen.at(-1)?.history.some((m) => m.senderId === 'owner' && /charades/i.test(m.text)));
+        }
+        assert.equal((await db().query("SELECT 1 FROM deliveries WHERE status='sending'")).rowCount, 0);
+      },
+    );
+  }
   test('simultaneous serverless wakes scale a signed batch and release their slots', async () => {
     await activate();
     await webhook(Array.from({ length: 8 }, (_, i) => entry('wake-' + i, 'hugo', String(300 + i))));

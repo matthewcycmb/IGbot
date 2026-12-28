@@ -1,5 +1,7 @@
 # Hugo launch review, December 28, 2026
 
+> **Later verification** · [Read the repeated delivery tests and launch limits](readiness.md). The live group connection was healthy at the latest check. Earlier availability and performance figures below describe their original samples.
+
 > **Current release** · See [launch capacity and costs](launch.md), [100,000 simulated users](evidence/launch-method.md) and [group controls](controls.md). The interactive assessment, PDF and original tests below describe an earlier pilot with a shared 300-turn hourly cap. That cap has been removed.
 
 Open [the interactive assessment](index.html) offline or read [the four-page PDF](Hugo-launch-review.pdf). The default scenario uses 100,000 returning users each creating one daily reminder. Adjust the activity and reminder shares to estimate other workloads.

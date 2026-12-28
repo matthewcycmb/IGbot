@@ -196,6 +196,26 @@ test('only current account limits, local-day estimates and eligible deliveries a
   assert.equal(expired.historyRetryAt, undefined);
 });
 
+test('expiry alerts use one hour, separate from the 15-minute successful reply percentile', async () => {
+  await db().query(`
+    INSERT INTO bot_latency(stage,duration_ms) SELECT 'reply',1200 FROM generate_series(1,4);
+    INSERT INTO bot_latency(stage,duration_ms,recorded_at) VALUES
+      ('inbox_expired',310000,now()), ('inbox_expired',301000,now()-interval '40 minutes'),
+      ('inference_expired',302000,now()-interval '61 minutes'), ('inference_expired',303000,now());
+  `);
+  const state = await monitorSnapshot();
+  assert.deepEqual(state.expiredLastHour, { beforeProcessing: 2, duringInference: 1 });
+  assert.deepEqual(state.alerts, ['inbox_expired', 'inference_expired']);
+  assert.equal(state.replyP95Ms, null);
+  assert.deepEqual(state.deliveries, { sent: 0, failed: 0, overdue: 0 });
+  await db().query("INSERT INTO bot_latency(stage,duration_ms) VALUES ('reply',1200)");
+  assert.equal((await monitorSnapshot()).replyP95Ms, 1200);
+  await db().query("UPDATE bot_latency SET recorded_at=now()-interval '61 minutes'");
+  const quiet = await monitorSnapshot();
+  assert.deepEqual(quiet.expiredLastHour, { beforeProcessing: 0, duringInference: 0 });
+  assert.deepEqual(quiet.alerts, []);
+});
+
 test('concurrent workers atomically deduplicate logs and an optional signed-in notification', async (t) => {
   const warnings: string[] = [];
   t.mock.method(console, 'warn', (text: string) => warnings.push(text));

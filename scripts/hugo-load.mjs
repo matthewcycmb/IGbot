@@ -1,4 +1,4 @@
-// node --import tsx scripts/hugo-load.mjs [users] [concurrency] [AI ms] [Graph ms] [--restart|--storage|--peak|--simultaneous|--returning|--full|--overload]
+// node --import tsx scripts/hugo-load.mjs [users] [concurrency] [AI ms] [Graph ms] [--restart|--storage|--peak|--simultaneous|--returning|--full|--overload|--sustained|--worker-loop|--worker-overload]
 // This creates a private PostgreSQL instance, never opens TCP, and removes it on exit.
 // No credential files, Instagram calls or AI provider access.
 import assert from 'node:assert/strict';
@@ -14,24 +14,32 @@ const restart = process.argv[6] === '--restart';
 const storage = process.argv[6] === '--storage';
 const burst = process.argv[6] === '--peak';
 const returning = process.argv[6] === '--returning';
-const overload = process.argv[6] === '--overload';
-const full = process.argv[6] === '--full' || overload;
+const workerOverload = process.argv[6] === '--worker-overload';
+const overload = process.argv[6] === '--overload' || workerOverload;
+const workerLoop = process.argv[6] === '--worker-loop' || workerOverload;
+const sustained = process.argv[6] === '--sustained' || workerLoop;
+const full = process.argv[6] === '--full' || overload || sustained;
+const perInstance = sustained ? Math.max(4, Math.ceil(lanes / 3)) : 4;
 const simultaneous = process.argv[6] === '--simultaneous' || returning || full;
 assert(!process.argv[6] || restart || storage || burst || simultaneous);
-if (simultaneous) assert(n <= 10000 && lanes <= (full ? 12 : 6) && aiMs + graphMs <= 5000);
-if (full && !overload)
+if (simultaneous) assert(n <= 10000 && lanes <= (sustained ? 128 : full ? 12 : 6) && aiMs + graphMs <= 5000);
+if (full && !overload && !sustained)
   assert((n * (aiMs + graphMs)) / lanes < 275000, 'Provider waits alone exceed the test window');
 if (overload) assert(aiMs + graphMs >= 1000, 'Overload simulation requires slow provider fixtures');
 if (burst) assert(n <= 240, 'Peak traffic covers at most twenty seconds');
 if (restart) assert(n <= 200, 'Keep crash recovery below the single-account rate limit');
 if (storage) assert(n <= 1000, 'Measure a single batch before fixture cleanup');
 assert([n, lanes, aiMs, graphMs].every(Number.isSafeInteger));
-assert(n > 0 && n <= 100000 && lanes >= 1 && lanes <= 12 && aiMs >= 0 && graphMs >= 0);
+assert(n > 0 && n <= 100000 && lanes >= 1 && lanes <= (sustained ? 128 : 12) && aiMs >= 0 && graphMs >= 0);
 const free = () => {
   const d = statfsSync('/tmp');
   return Math.floor((d.bavail * d.bsize) / 1048576);
 };
-assert(free() > (simultaneous && n > 1000 ? 305 : 255), 'Insufficient space for scratch database');
+// The low-concurrency overload probe writes slowly. Use smaller WAL
+// segments and a 40 MiB smaller checkpoint target for its scratch cluster.
+const compactWal = workerOverload && lanes <= 12;
+const reserveMiB = simultaneous && n > 1000 ? (compactWal ? 265 : 305) : 255;
+assert(free() > reserveMiB, 'Insufficient space for scratch database');
 const out = (v) => console.log(JSON.stringify(v));
 const tmp = mkdtempSync('/tmp/hugo-load-');
 const data = tmp + '/pg';
@@ -112,6 +120,7 @@ scenario: try {
     '--encoding=UTF8',
     '--auth-local=trust',
     '--auth-host=reject',
+    ...(compactWal ? ['--wal-segsize=4'] : []),
     '-U',
     'runner',
   );
@@ -127,7 +136,10 @@ scenario: try {
         tmp +
         ' -p ' +
         port +
-        ' -c max_wal_size=64MB -c min_wal_size=32MB -c shared_buffers=32MB -c max_connections=35',
+        (compactWal
+          ? ' -c max_wal_size=24MB -c min_wal_size=8MB'
+          : ' -c max_wal_size=64MB -c min_wal_size=32MB') +
+        ' -c shared_buffers=32MB -c max_connections=35',
       '-w',
       'start',
     );
@@ -152,7 +164,8 @@ scenario: try {
     META_APP_SECRET: secret,
     META_VERIFY_TOKEN: rand(),
     META_GRAPH_VERSION: 'v27.0',
-    META_TYPING_ENABLED: '0',
+    META_TYPING_ENABLED: sustained ? '1' : '0',
+    HUGO_INSTANCE_WORKERS: String(perInstance),
     META_TEXT_SEND_RPS: burst || simultaneous ? '100' : '300',
     ...(full && { HUGO_MAX_WORKERS: String(lanes) }),
   };
@@ -173,6 +186,11 @@ scenario: try {
       const id = request.recipient.id;
       const i = Number(BigInt(id) - 9007199254740993n);
       assert.equal(id, numbers[i]);
+      if (sustained && request.sender_action) {
+        assert(['typing_on', 'typing_off'].includes(request.sender_action));
+        if (graphMs) await wait(graphMs);
+        return Response.json({ recipient_id: id });
+      }
       assert.equal(request.message.text.toLowerCase().replace(/[.!]$/, ''), queries[i % queries.length][1]);
       assert(!answered.has(id), 'duplicate delivery');
       answered.add(id);
@@ -254,7 +272,9 @@ scenario: try {
     graphMs,
     ordinaryLimit: metaTextLimit(false),
     totalLimit: metaTextLimit(true),
-    typingEnabled: false,
+    typingEnabled: sustained,
+    perInstance,
+    workerLoop,
     freeMiB: free(),
     transport: 'in-process signed POST, scratch PostgreSQL, injected AI and Graph',
   });
@@ -266,6 +286,8 @@ scenario: try {
       returning,
       full,
       overload,
+      sustained,
+      workerLoop: workerLoop && { api, ai },
       account,
       numbers,
       lanes,

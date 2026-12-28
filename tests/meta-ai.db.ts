@@ -11,6 +11,7 @@ import { metaBinding } from '../src/server/meta-config';
 import { ingestMeta } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
 import { draftAssistant } from '../src/server/group-bot';
+import { botActivity } from '../src/server/hugo-monitor';
 import { pendingFor } from '../src/server/reconcile';
 import { reminderCalendar } from '../src/server/reminder-calendar';
 
@@ -139,7 +140,7 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     }
   });
   beforeEach(async () => {
-    await db().query(`TRUNCATE threads,events,bot_request_budget,bot_meta_invalid CASCADE;
+    await db().query(`TRUNCATE threads,events,bot_request_budget,bot_meta_invalid,bot_latency CASCADE;
     UPDATE organizer SET active=true,paused=false,unipile_offline=false,interrupted=false,account_id='a',self_id='b',bot_handle='hugothedog.co',
     bot_direct_since=now()-interval '30 seconds',enabled_at=now()-interval '30 seconds',meta_dm_since=now()-interval '10 seconds'`);
     await db().query('UPDATE organizer SET meta_dm_key=$1,meta_checked_at=now(),meta_credential=$2', [
@@ -328,6 +329,70 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     assert.deepEqual(await replies(), ['fresh answer']);
     assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 1);
     assert.equal((await db().query('SELECT 1 FROM message_marks')).rowCount, 1);
+  });
+  test('expired private questions stay visible after draining, without counting replays or opt-outs', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    assert(await send());
+    const gate = blocked();
+    try {
+      await gate.started;
+      assert(await send(2));
+      assert(await send(3, 'halt', 'stop'));
+      t.mock.timers.tick(301_000);
+    } finally {
+      gate.release();
+      await gate.work;
+    }
+    assert(await processNext(api, model));
+    assert(await processNext(api, model));
+    assert.equal(await send(2), false);
+    assert.equal(await processNext(api, model), false);
+    assert.deepEqual(await replies(), []);
+    assert.equal((await db().query('SELECT 1 FROM events WHERE body IS NOT NULL')).rowCount, 0);
+    assert.equal((await db().query('SELECT 1 FROM threads WHERE stopped')).rowCount, 1);
+    assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 1);
+    const state = await botActivity();
+    assert.deepEqual(state.expiredLastHour, { beforeProcessing: 1, duringInference: 1 });
+    assert(state.alerts.includes('inbox_expired'));
+    assert(state.alerts.includes('inference_expired'));
+    assert.doesNotMatch(JSON.stringify(state), /charades|event-new|meta:/);
+    assert.deepEqual((await db().query('SELECT stage,duration_ms FROM bot_latency ORDER BY stage')).rows, [
+      { stage: 'inbox_expired', duration_ms: 301_000 },
+      { stage: 'inference_expired', duration_ms: 301_000 },
+    ]);
+  });
+  test('a missing optional latency table cannot strand old questions', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    await send();
+    t.mock.timers.tick(301_000);
+    await db().query('ALTER TABLE bot_latency RENAME TO offline_latency');
+    try {
+      assert(await processNext(api, model));
+      assert.equal(
+        (await db().query('SELECT 1 FROM events WHERE body IS NOT NULL OR retries>0')).rowCount,
+        0,
+      );
+      assert.deepEqual(await replies(), []);
+      assert.equal((await botActivity()).expiredLastHour, undefined);
+    } finally {
+      await db().query('ALTER TABLE offline_latency RENAME TO bot_latency');
+    }
+  });
+  test('a withdrawal during inference still wins when the answer is also late', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    await send();
+    const gate = blocked();
+    try {
+      await gate.started;
+      await send(1, 'first', '', 'delete');
+      t.mock.timers.tick(301_000);
+    } finally {
+      gate.release();
+      await gate.work;
+    }
+    assert(await processNext(api, model));
+    assert.deepEqual(await replies(), []);
+    assert.deepEqual((await botActivity()).expiredLastHour, { beforeProcessing: 0, duringInference: 0 });
   });
   for (const reason of [
     'queued stop',

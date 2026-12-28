@@ -1,0 +1,31 @@
+{
+  "elapsedMs": 61082,
+  "missed": 0,
+  "peak": 6,
+  "kimi": {
+    "started": 120,
+    "valid": 120,
+    "throttled": 0,
+    "quota": 0,
+    "failed": 0,
+    "wrong": 0,
+    "unknownCost": 0,
+    "usd": 0.016835,
+    "p50": 996,
+    "p95": 1199,
+    "max": 1622
+  },
+  "astra": {
+    "started": 60,
+    "valid": 60,
+    "throttled": 0,
+    "quota": 0,
+    "failed": 0,
+    "wrong": 0,
+    "unknownCost": 0,
+    "usd": 0.87312,
+    "p50": 1673,
+    "p95": 2139,
+    "max": 3631
+  }
+}

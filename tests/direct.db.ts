@@ -1451,6 +1451,46 @@ describe('dedicated private bot', () => {
     });
   });
 
+  for (const [message, response] of [
+    ['hiii!', 'Hey! What’s up?'],
+    ['Hugo, yo 👋', 'Hey! What’s up?'],
+    ['what’s up?', 'Not much. What’s up with you?'],
+  ]) {
+    test('a fresh DM and a thank you skip both models and deliver once: ' + message, async () => {
+      const first = event(send('opening', message));
+      await drain(first, first);
+      assert.equal((await reply()).text, response);
+      // A real question still gets the conversation, including the local greeting.
+      await drain(event(send('question', 'hey, what can we play?')));
+      assert.equal((await reply()).text, 'Try charades');
+      await drain(event(send('thanks', 'tysm!')));
+      assert.equal((await reply()).text, 'Anytime!');
+      assert.equal(seen.length, 1);
+      assert.deepEqual(
+        seen[0].history.map((m) => m.id),
+        ['opening', 'sent-0', 'question'],
+      );
+      assert.equal(await deliverNext(api), false);
+    });
+  }
+
+  test('short DMs in context and quoted replies keep the conversation path', async () => {
+    decision = { kind: 'answer', text: 'Which word should I translate?' };
+    await drain(event(send('start', 'translate a word for me')));
+    await reply();
+    for (const text of ['hi', 'thanks', 'what’s up?', 'thanks, what about for two?']) {
+      await drain(event(send(text, text)));
+      assert.equal((await reply()).text, decision.text);
+    }
+    decision = { kind: 'answer', text: 'Try hola.' };
+    await drain(event(send('translate', 'translate hello into Spanish')));
+    const prompt = await reply();
+    decision = { kind: 'answer', text: 'Gracias.' };
+    await drain(event(send('quoted', 'thanks', { replyTo: prompt.id })));
+    assert.equal((await reply()).text, decision.text);
+    assert.equal(seen.length, 7);
+  });
+
   test('first human DM requires a live private match. It works without any groups, mention or prior sync', async () => {
     send('old', 'private history', { at: new Date(Date.now() - 900000).toISOString() });
     const first = send('first', 'what game works for three?');
@@ -1539,7 +1579,7 @@ describe('dedicated private bot', () => {
 
   test('only proven, due messages from the same peer and webhook route join the first DM batch', async () => {
     api.chat = async () => chat(dm);
-    const first = send('first', 'hi');
+    const first = send('first', 'we have three people');
     const valid = send('valid', 'what can we play?');
     const changed = send('changed', 'original');
     const shifted = send('shifted', 'different timestamp');
@@ -1587,7 +1627,7 @@ describe('dedicated private bot', () => {
   });
 
   test('a verified webhook alias routes a follow-up and opt-out to the original direct thread only', async () => {
-    const first = send('first', 'hi');
+    const first = send('first', 'suggest a game');
     api.chat = async (_, id) => chat(id === 'alias' ? dm : id);
     await drain(event(first, 'alias'));
     assert.equal((await reply()).chat, dm);
@@ -2028,7 +2068,7 @@ describe('dedicated private bot', () => {
   });
 
   test('turning private mode off clears pending sends and prevents new direct replies', async () => {
-    await drain(event(send('first', 'what’s up?')));
+    await drain(event(send('first', 'what’s a quick game?')));
     process.env.IGBOT_DIRECT_MESSAGES = '0';
     await transaction(configureDirectMessages);
     assert(!(await thread()));

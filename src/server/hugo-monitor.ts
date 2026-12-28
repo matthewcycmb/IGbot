@@ -20,6 +20,7 @@ type Activity = {
   unknownPriceCalls: number | null;
   deliveries: { sent: number; failed: number; overdue: number } | null;
   replyP95Ms: number | null;
+  expiredLastHour?: { beforeProcessing: number; duringInference: number };
 };
 export type MonitorSnapshot = Health & Activity;
 type Service = { health: Health; accountId?: string; dmReady?: boolean };
@@ -129,6 +130,8 @@ function threshold(name: string, fallback: number, max: number) {
 // limits. The ledger uses Vancouver calendar days and USD estimates.
 export function monitorWarnings(s: Activity) {
   const warnings = [...s.alerts];
+  if (s.expiredLastHour?.beforeProcessing) warnings.push('inbox_expired');
+  if (s.expiredLastHour?.duringInference) warnings.push('inference_expired');
   if (s.historyRetryAt || s.history?.remaining === 0) warnings.push('history_blocked');
   else if (
     s.history &&
@@ -221,11 +224,19 @@ export async function botActivity(accountId?: string): Promise<Activity> {
     if (r.latency) {
       const latencyQuery = {
         query_timeout: 2000,
-        text: `SELECT CASE WHEN count(*)>=5 THEN percentile_disc(0.95)
-        WITHIN GROUP (ORDER BY duration_ms) END AS ms FROM bot_latency
-        WHERE stage='reply' AND recorded_at>now()-interval '15 minutes'`,
+        text: `SELECT CASE WHEN count(*) FILTER (WHERE stage='reply')>=5 THEN percentile_disc(0.95)
+          WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE stage='reply') END AS ms,
+          count(*) FILTER (WHERE stage='inbox_expired')::int AS inbox,
+          count(*) FILTER (WHERE stage='inference_expired')::int AS inference
+        FROM bot_latency
+        WHERE (stage='reply' AND recorded_at>now()-interval '15 minutes')
+           OR (stage IN ('inbox_expired','inference_expired') AND recorded_at>now()-interval '1 hour')`,
       };
-      state.replyP95Ms = (await db().query<{ ms: number | null }>(latencyQuery)).rows[0].ms;
+      const {
+        rows: [latency],
+      } = await db().query<{ ms: number | null; inbox: number; inference: number }>(latencyQuery);
+      state.replyP95Ms = latency.ms;
+      state.expiredLastHour = { beforeProcessing: latency.inbox, duringInference: latency.inference };
     }
   } catch {
     state.alerts.push('metrics_unavailable');

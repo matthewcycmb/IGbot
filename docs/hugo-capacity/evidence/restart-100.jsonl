@@ -1,0 +1,5 @@
+{"run":"begin","n":100,"lanes":6,"aiMs":5,"graphMs":2,"ordinaryLimit":270,"totalLimit":300,"typingEnabled":false,"perInstance":4,"workerLoop":false,"freeMiB":306,"transport":"in-process signed POST, scratch PostgreSQL, injected AI and Graph"}
+{"restart":"immediate PostgreSQL shutdown","acknowledged":100,"recovered":100}
+{"usersVerified":100,"elapsedSeconds":1.812,"userRate":55.2,"freeMiB":301}
+{"usersVerified":100,"elapsedSeconds":1.834,"userRate":54.5,"freeMiB":301,"distinctPeers":100,"modelCalls":100,"providerReceipts":100,"ledger":{"admitted":100,"actors":100,"chats":100,"turns":100},"replays":201,"peak":6,"latencyMs":{"p50":1001.6118329999999,"p95":1322.2910000000002,"p99":1347.4292500000001,"max":1349.396667}}
+{"cleanup":true,"freeMiB":349}

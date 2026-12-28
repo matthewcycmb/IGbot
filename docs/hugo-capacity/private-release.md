@@ -1,5 +1,7 @@
 # Hugo private DM and capacity verification
 
+> **Later verification** · [Read the repeated delivery tests and launch limits](readiness.md). The live group connection was healthy at the latest check. Earlier availability and performance figures below describe their original samples.
+
 December 28, 2026, 21:56 UTC
 
 **Keep the rollout limited.** The official private DM route worked in Chrome. The Unipile group account reported disconnected. The [10,000-message test](evidence/full-delivery.md) exposed a five-minute response deadline that the deployed worker count cannot meet under a simultaneous burst.

@@ -20,7 +20,7 @@ export function metaTextLimit(reminder: boolean) {
       : 100;
   return reminder ? total : Math.floor(total * 0.9);
 }
-export function graph(o: Owner, reminder = false) {
+export function graph(o: Owner, reminder = false, onSend?: () => void) {
   if (!o.account_id) throw new MetaError('configuration');
   return new MetaClient(async (route, dispatch) => {
     const lookup = route === metaRoutes.conversations || route === metaRoutes.conversation;
@@ -43,6 +43,7 @@ export function graph(o: Owner, reminder = false) {
         rows: [counts],
       } = await c.query(
         `SELECT count(*)::int AS used,
+        ceil(extract(epoch FROM min(started_at)+interval '1 second'-clock_timestamp())*1000)::int AS refill_ms,
         (SELECT ceil(extract(epoch FROM max(retry_at)-clock_timestamp()))::int
            FROM bot_provider_calls WHERE account_key=$1 AND retry_at IS NOT NULL) AS wait
         FROM bot_provider_calls WHERE account_key=$1 AND started_at>statement_timestamp()-interval '1 second' AND NOT held`,
@@ -57,12 +58,23 @@ export function graph(o: Owner, reminder = false) {
         [key, metaRouteName(route), reminder, wait > 0],
       );
       if (!row) throw new MetaError('unavailable');
-      return { id: row.id, wait };
+      return {
+        id: row.id,
+        wait,
+        // Only local contention may retry at the next slot. An upstream
+        // Retry-After must follow the normal cooldown and revalidation path.
+        refillMs:
+          route === metaRoutes.send && !(counts.wait > 0) && wait
+            ? Math.max(20, Math.min(1000, counts.refill_ms + 5))
+            : undefined,
+      };
     }, controlDb());
-    if (result.wait) throw new MetaAdmissionHold(result.wait);
+    if (result.wait) throw new MetaAdmissionHold(result.wait, result.refillMs);
     let response: Response | undefined;
     try {
-      response = await dispatch();
+      const request = dispatch();
+      if (route === metaRoutes.send) onSend?.();
+      response = await request;
       return response;
     } finally {
       // Graph can signal application throttling with an HTTP 400.
@@ -96,7 +108,10 @@ export function graph(o: Owner, reminder = false) {
   });
 }
 export class MetaAdmissionHold extends MetaError {
-  constructor(seconds: number) {
+  constructor(
+    seconds: number,
+    readonly refillMs?: number,
+  ) {
     super('rate_limit', 429, undefined, seconds);
   }
 }

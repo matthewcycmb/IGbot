@@ -26,6 +26,27 @@ export { addressedText } from './bot-address';
 
 const greetingReply = 'Yeah? What’s up?';
 
+// Only a standalone opening or a clear thank-you can skip the model.
+// A short reply like "hi" can be the word Hugo just asked to translate.
+function privateSmallTalk(history: Message[], text: string) {
+  const latest = history.at(-1)!;
+  if (latest.replyTo || latest.voiceKey || latest.privateForm || text.length > 48) return;
+  const prior = history.at(-2);
+  const fresh = !prior || Date.parse(latest.at) - Date.parse(prior.at) >= 15 * 60_000;
+  if (fresh) {
+    if (/^(?:hi+|hey+|hello+|yo+)(?: there)?[?!. ]*(?:👋\p{Emoji_Modifier}?)?$/iu.test(text))
+      return 'Hey! What’s up?';
+    if (/^(?:what['’]?s up|sup|wsp)[?!. ]*$/i.test(text)) return 'Not much. What’s up with you?';
+  } else if (
+    prior.senderId === 'owner' &&
+    !prior.reminderTimePrompt &&
+    !/[?？؟]/u.test(prior.text) &&
+    /^(?:thank(?:s+| you)(?: so much)?|ty|tysm|thx)[!. ]*$/i.test(text)
+  ) {
+    return 'Anytime!';
+  }
+}
+
 // Allow one conversational question after a bare call. Do not treat it as
 // a swipe, a tool command, or permission to answer general group chatter.
 export function followsGreeting(history: Message[], handle: string, now: string) {
@@ -95,14 +116,15 @@ export async function handleTool(
   }
   // A direct check-in should still work during a model outage. An active
   // booking gets first chance to repeat its outstanding question in formTurn.
-  if (
-    !thread.is_group &&
-    /^(?:(?:hey|hi|yo|hello)[,!. ]+)?(?:(?:are|r) )?(?:you|u) (?:still )?(?:there|here|around|online)[?!. ]*$/i.test(
-      (stripped ?? latest.text).trim(),
-    )
-  ) {
-    await queueReply(c, thread, latest, { text: 'I’m here. What’s up?' });
-    return true;
+  if (!thread.is_group) {
+    const message = (stripped ?? latest.text).trim();
+    const checkIn =
+      /^(?:(?:hey|hi|yo|hello)[,!. ]+)?(?:(?:are|r) )?(?:you|u) (?:still )?(?:there|here|around|online)[?!. ]*$/i;
+    const answer = checkIn.test(message) ? 'I’m here. What’s up?' : privateSmallTalk(history, message);
+    if (answer) {
+      await queueReply(c, thread, latest, { text: answer });
+      return true;
+    }
   }
   const text = actionInstruction(stripped ?? latest.text);
   if (!thread.is_group || stripped !== undefined || latest.replyTo || /^\/(?:un)?pin\b/i.test(text.trim())) {

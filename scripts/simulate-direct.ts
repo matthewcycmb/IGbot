@@ -116,6 +116,11 @@ async function scenario(id: number, family: number) {
     intro = intros[Math.floor(i / 32) % intros.length];
   const targetDate = iso(start + (4 + (i % 112)) * 86400000).slice(0, 10);
   const clock = (9 + (Math.floor(i / 112) % 12)).toString().padStart(2, '0') + ':00';
+  // Deliberately keep the original dates as the sender clock advances.
+  // Vancouver is UTC-7 throughout this 2027 fixture. Calculate the expected
+  // instant independently of the scheduler, including already elapsed slots.
+  const target = Date.parse(targetDate + 'T' + clock + '-07:00');
+  const upcoming = target > Date.parse(now);
   const request: Message = {
     text: intro + ', any easy games for ' + (2 + (i % 8)) + ' tonight?',
     senderId: peer,
@@ -125,17 +130,35 @@ async function scenario(id: number, family: number) {
   const history: Message[] = [request];
   const plans: Plan[] = [];
   const replies: BotReply[] = [];
+  const ledger: string[] = [];
+  let actionId: unknown;
   const db = {
     query: async (sql: string, values: unknown[]) => {
       // Each independent DM case starts with an empty attempt ledger.
       if (family === 6) {
-        if (sql === 'SELECT singleton FROM organizer WHERE singleton FOR UPDATE') return { rowCount: 1 };
-        if (sql.includes('FROM bot_booking_attempts b LEFT JOIN bot_actions')) return { rows: [] };
-        if (sql.startsWith('INSERT INTO bot_booking_attempts')) {
-          assert.equal(values[4], 'request');
-          return { rowCount: 1 };
-        }
-        if (sql.startsWith('UPDATE bot_booking_attempts SET manual=true')) return { rowCount: 1 };
+        if (sql === 'SELECT singleton FROM organizer WHERE singleton FOR SHARE') ledger.push('organizer');
+        else if (sql === 'SELECT pg_advisory_xact_lock(723340,3)') ledger.push('lock');
+        else if (sql.includes('FROM bot_booking_attempts b LEFT JOIN bot_actions')) ledger.push('read');
+        else if (sql.startsWith('INSERT INTO bot_booking_attempts')) {
+          actionId = values[0];
+          assert.equal(typeof actionId, 'string');
+          assert.deepEqual(values.slice(1), [
+            mac('reservation-actor', peer),
+            mac('reservation-chat', t.id),
+            mac('reservation-source', JSON.stringify([t.id, request.id])),
+            'request',
+            null,
+          ]);
+          ledger.push('request');
+        } else if (sql.startsWith("UPDATE bot_booking_attempts SET manual=true WHERE phase='request'")) {
+          assert.deepEqual(values, [actionId]);
+          ledger.push('handoff');
+        } else if (sql.startsWith('INSERT INTO bot_actions(') && sql.includes("'draft'")) {
+          assert.deepEqual(values.slice(0, 4), [actionId, t.id, peer, [request.id]]);
+          assert(Buffer.isBuffer(values[4]));
+          ledger.push('draft');
+        } else throw Error('Unexpected booking query');
+        return { rowCount: ledger.at(-1) === 'read' ? 0 : 1, rows: [] };
       }
       if (!sql.startsWith('INSERT INTO deliveries')) throw Error('Unexpected write or query');
       // queueReply uses clock_timestamp() for due_at. Only the chat,
@@ -194,12 +217,13 @@ async function scenario(id: number, family: number) {
     request.text = 'did you get my order for ' + ((i % 12) + 1) + ' ' + food + ' bowls?';
     decision = { kind: 'answer', text: 'your order is confirmed' };
   } else if (family === 6) {
-    request.text = 'reserve a table for ' + ((i % 10) + 1) + ' at Example in ' + area;
+    const count = (i % 10) + 1;
+    request.text = `reserve a table for ${count} at Example in ${area} on ${targetDate} at ${clock}`;
     const handoff = await requestAction(db, t, request, request.text, undefined, now, async () => ({
       kind: 'restaurant',
       area,
       subject: 'Example',
-      count: (i % 10) + 1,
+      count,
       date: targetDate,
       end: null,
       roundTrip: false,
@@ -208,9 +232,31 @@ async function scenario(id: number, family: number) {
       from: null,
       to: null,
     }));
-    if ((i % 10) + 1 > 8) assert.match(handoff!, /up to eight/);
-    else assert.match(handoff!, /https:\/\/www.opentable.ca/);
-    assert.doesNotMatch(handoff!, /private dashboard|booked|confirmed/i);
+    const expected = ['organizer', 'lock', 'read', 'request'];
+    assert(handoff);
+    if (count > 8) {
+      assert.equal(handoff, 'I can help with tables for up to eight people.');
+    } else if (!upcoming) {
+      expected.push('draft');
+      const today = iso(Date.parse(now) - 7 * 3600000).slice(0, 10);
+      assert.equal(
+        handoff,
+        today === targetDate ? 'what time should I look for?' : 'what day are we looking at?',
+      );
+    } else {
+      expected.push('handoff');
+      const [message, link, extra] = handoff.split('\n');
+      assert.equal(message, 'I can’t book this spot directly. Check availability and finish booking here.');
+      assert.equal(extra, undefined);
+      const params = new URLSearchParams({
+        term: 'Example, ' + area,
+        covers: String(count),
+        dateTime: targetDate + 'T' + clock + ':00',
+      });
+      assert.equal(link, 'https://www.opentable.ca/s?' + params);
+    }
+    assert.deepEqual(ledger, expected);
+    assert.doesNotMatch(handoff, /private dashboard|booked|confirmed/i);
     return;
   } else if (family === 7) {
     request.senderId = 'owner';
@@ -256,14 +302,21 @@ async function scenario(id: number, family: number) {
   await assistGroup(db, t, plans, history, 'America/Vancouver', now, 'igbot', ai);
   assert.equal(modelCalls, family === 7 ? 0 : 1);
   assert.equal(restaurantCalls, family === 1 ? 1 : 0);
-  assert.equal(plans.length, family === 3 ? 1 : 0);
-  assert.equal(replies.length, [3, 4, 7].includes(family) ? 0 : 1);
-  if (family === 3) {
+  const scheduled = family === 3 && upcoming;
+  assert.equal(plans.length, scheduled ? 1 : 0);
+  assert.equal(replies.length, scheduled || family === 7 ? 0 : 1);
+  if (scheduled) {
     const p = plans[0];
+    assert.equal(p.startsAt, iso(target));
+    assert.equal(p.title, title);
     assert.equal(p.group, false);
     assert.equal(p.openInvite, false);
     assert.deepEqual(p.participants, [peer]);
-    assert(p.reminderAt && p.secondReminderAt);
+    const due = [target - 24 * 3600000, target - 2 * 3600000].filter((ms) => ms > Date.parse(now));
+    assert.deepEqual(
+      [p.reminderAt, p.secondReminderAt],
+      [due[0] ? iso(due[0]) : null, due[1] ? iso(due[1]) : null],
+    );
     assert(!applyReaction(p, 'another person', { at: now, text: '❤️' }));
     assert(!allHearts(p));
     assert(applyReaction(p, peer, { at: now, text: '❤️' }));
@@ -277,6 +330,7 @@ async function scenario(id: number, family: number) {
     assert.equal(replies[0].quoteId, request.id);
     assert.doesNotMatch(replies[0].text, /[\u2014]|order is confirmed/i);
     if (family === 2) assert.match(replies[0].text, /city|neighbou?rhood/i);
+    if (family === 3 || family === 4) assert.equal(replies[0].text, 'what can i help with?');
     if ([0, 8, 11].includes(family)) assert.match(replies[0].text, /charades/);
   }
 }

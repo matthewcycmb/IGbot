@@ -182,11 +182,38 @@ async function claim() {
   });
 }
 
+async function rememberSend(
+  c: PoolClient,
+  row: Thread,
+  receiptId: string,
+  sentAt: string,
+  text: string,
+  reply?: BotReply,
+) {
+  const recent = history(row)
+    .filter((m) => Date.parse(m.at) > Date.now() - 86400000)
+    .slice(-19);
+  recent.push({
+    senderId: 'owner',
+    id: receiptId,
+    at: sentAt,
+    text: text.replace(/\nhttps:\/\/[^\s/]+\/reminder#[\w-]+/g, ''),
+    replyTo: reply?.quoteId,
+    ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
+    ...(reply?.form && !reply.form.submit && { privateForm: true as const }),
+  });
+  await c.query("UPDATE threads SET history=$1,history_until=now()+interval '24 hours' WHERE id=$2", [
+    seal(row.id, recent),
+    row.id,
+  ]);
+}
+
 export async function deliverNext(
   api: Client,
   injected?: BotAI,
   transport?: FormTransport,
   onQuestion?: (target: FollowUpTarget) => void,
+  signals?: { waitingForReceipt: () => void; waitedForCapacity: () => void },
 ) {
   let question: FollowUpTarget | undefined;
   const d = await claim();
@@ -195,6 +222,8 @@ export async function deliverNext(
   const scheduled = scope() === 'bot' && ['chat_reminder', 'remind', 'second'].includes(d.kind);
   const timings: Record<string, number> = {};
   let sourceTime: Date | undefined;
+  let refillMs: number | undefined;
+  let complete: (() => Promise<void>) | undefined;
   const hint = d.cue ? await suggestNudge(d.cue, injected) : undefined;
   const send = () =>
     transaction(async (c) => {
@@ -202,8 +231,8 @@ export async function deliverNext(
       const row = (await c.query<Thread>('SELECT * FROM threads WHERE id=$1 FOR UPDATE', [d.chat_id]))
         .rows[0];
       const p = row?.plans.find((p) => p.id === d.plan_id);
-      const finish = async (status: string, providerId?: string, digest?: string) => {
-        await c.query(
+      const finish = async (status: string, providerId?: string, digest?: string, writer = c) => {
+        await writer.query(
           `UPDATE deliveries SET status=$5,provider_id=$6,digest=$7,reply_body=CASE WHEN $5='pending' THEN reply_body END WHERE ${whereKey} AND status='sending'`,
           [...keys(d), status, providerId, digest],
         );
@@ -309,7 +338,19 @@ export async function deliverNext(
             return result;
           };
         const recipient = meta ? await metaRecipient(c, o, row) : undefined;
-        const client = recipient ? graph(o, scheduled) : undefined;
+        // Keep the chat locked through the actual dispatch (including the
+        // shared quota check). Only a plain Meta reply can finish separately.
+        const outgoing =
+          recipient &&
+          d.kind === 'reply' &&
+          reply &&
+          !reply.form &&
+          !reply.pin &&
+          !reply.reminderDueAt &&
+          !d.defer_until
+            ? Promise.withResolvers<void>()
+            : undefined;
+        const client = recipient ? graph(o, scheduled, outgoing?.resolve) : undefined;
         let recent: RemoteMessage[] = [];
         let unverifiableForm = false;
         if (recipient && client) {
@@ -485,32 +526,89 @@ export async function deliverNext(
         // Live Instagram rejects reply_to with 100/2534002 even for a valid
         // webhook MID. Keep the ID locally for context and deduplication, but
         // send one ordinary DM. Group quotes still use the separate provider.
+        const measureSend = () => {
+          if (
+            scope() === 'bot' &&
+            process.env.IGBOT_RECORD_USAGE === '1' &&
+            d.kind === 'reply' &&
+            reply &&
+            reply.quoteId === d.plan_id
+          ) {
+            const sent = Date.now();
+            const sourceAt =
+              reply.sourceAt ??
+              history(row).find((m) => m.id === reply.quoteId && m.senderId !== 'owner')?.at;
+            if (sourceAt) {
+              const at = Date.parse(sourceAt);
+              if (at <= sent && sent - at < 300000) {
+                sourceTime = new Date(at);
+                timings.reply = sent - at;
+                timings.preparation = Math.max(0, +d.due_at - at);
+                timings.queue = Math.max(0, checksStarted - +d.due_at);
+                timings.verification = sendStarted - checksStarted;
+                timings.send = sent - sendStarted;
+              }
+            }
+          }
+        };
+        if (outgoing && recipient && client) {
+          // Handle a pre-dispatch rejection here, where deferral is still safe.
+          // Once HTTP has started, never retry even if the receipt is lost.
+          const result = client.send(recipient.id, text, undefined, recipient.last).then(
+            (sent) => ({ sent }),
+            (error: unknown) => ({ error }),
+          );
+          const first = await Promise.race([outgoing.promise, result]);
+          if (first && 'error' in first) {
+            if (first.error instanceof MetaAdmissionHold && first.error.refillMs) {
+              // No HTTP request started. Leave the original due time and age
+              // intact and repeat the full preflight on the next claim.
+              refillMs = first.error.refillMs;
+              await c.query(
+                `UPDATE deliveries SET status='pending',attempted_at=NULL WHERE ${whereKey} AND status='sending'`,
+                keys(d),
+              );
+              return;
+            }
+            throw first.error;
+          }
+          complete = async () => {
+            const outcome = await result;
+            if ('error' in outcome) await recordGraphFailure(o, outcome.error);
+            else measureSend();
+            await transaction(async (writer) => {
+              const {
+                rows: [fresh],
+              } = await writer.query<Thread>('SELECT * FROM threads WHERE id=$1 FOR UPDATE', [row.id]);
+              // STOP, account removal and cleanup win over a delayed receipt.
+              if (
+                !fresh ||
+                !(
+                  await writer.query(
+                    `SELECT 1 FROM deliveries WHERE ${whereKey} AND status='sending' AND attempted_at IS NOT NULL AND reply_body=$5 FOR UPDATE`,
+                    [...keys(d), reservation.reply_body],
+                  )
+                ).rowCount
+              )
+                return;
+              if ('error' in outcome) return finish('unavailable', undefined, digest, writer);
+              if (
+                !fresh.stopped &&
+                !fresh.muted &&
+                fresh.direct_peer === row.direct_peer &&
+                fresh.bot_approved
+              )
+                await rememberSend(writer, fresh, outcome.sent.id, sentAt, text, reply);
+              await finish('sent', outcome.sent.id, digest, writer);
+            });
+          };
+          return;
+        }
         receipt =
           recipient && client
             ? await client.send(recipient.id, text, undefined, recipient.last)
             : await api.send(o.account_id, d.chat_id, text, reply?.omitQuote ? undefined : reply?.quoteId);
-        if (
-          scope() === 'bot' &&
-          process.env.IGBOT_RECORD_USAGE === '1' &&
-          d.kind === 'reply' &&
-          reply &&
-          reply.quoteId === d.plan_id
-        ) {
-          const sent = Date.now();
-          const sourceAt =
-            reply.sourceAt ?? history(row).find((m) => m.id === reply.quoteId && m.senderId !== 'owner')?.at;
-          if (sourceAt) {
-            const at = Date.parse(sourceAt);
-            if (at <= sent && sent - at < 300000) {
-              sourceTime = new Date(at);
-              timings.reply = sent - at;
-              timings.preparation = Math.max(0, +d.due_at - at);
-              timings.queue = Math.max(0, checksStarted - +d.due_at);
-              timings.verification = sendStarted - checksStarted;
-              timings.send = sent - sendStarted;
-            }
-          }
-        }
+        measureSend();
       } catch (error) {
         // A local quota hold occurs before HTTP dispatch. Never retry an
         // ambiguous send, form submission, or pin with side effects.
@@ -568,22 +666,7 @@ export async function deliverNext(
         await save(c, row, withAppointment(row.plans, booking));
       }
       if (row.bot_approved) {
-        const recent = history(row)
-          .filter((m) => Date.parse(m.at) > Date.now() - 86400000)
-          .slice(-19);
-        recent.push({
-          senderId: 'owner',
-          id: receipt.id,
-          at: sentAt,
-          text: text.replace(/\nhttps:\/\/[^\s/]+\/reminder#[\w-]+/g, ''),
-          replyTo: reply?.quoteId,
-          ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
-          ...(reply?.form && !reply.form.submit && { privateForm: true as const }),
-        });
-        await c.query("UPDATE threads SET history=$1,history_until=now()+interval '24 hours' WHERE id=$2", [
-          seal(row.id, recent),
-          row.id,
-        ]);
+        await rememberSend(c, row, receipt.id, sentAt, text, reply);
       }
       if (
         !meta &&
@@ -626,8 +709,22 @@ export async function deliverNext(
       ]);
       await finish('sent', receipt.id, digest);
     });
-  if (scheduled) await withReminderCapacity(send);
-  else await send();
+  // A request can outlive a failed preflight COMMIT. The original send
+  // claim is already durable. Always settle the receipt and any enforcement
+  // response, including on rollback, without ever dispatching again.
+  try {
+    if (scheduled) await withReminderCapacity(send);
+    else await send();
+    if (complete) signals?.waitingForReceipt();
+  } finally {
+    if (complete) await complete();
+  }
+  if (refillMs) {
+    // Free the connection and chat while another message or STOP arrives.
+    await new Promise((resolve) => setTimeout(resolve, refillMs));
+    signals?.waitedForCapacity();
+    return false;
+  }
   if (question) onQuestion?.(question);
   // After commit, split preparation at the earliest receipt and the start of
   // the processing transaction. A delayed duplicate can arrive after recovery.

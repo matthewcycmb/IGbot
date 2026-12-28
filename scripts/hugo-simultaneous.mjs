@@ -50,6 +50,8 @@ export async function simultaneousDMs({
   returning,
   full,
   overload,
+  sustained,
+  workerLoop,
   account,
   numbers,
   lanes,
@@ -170,6 +172,8 @@ export async function simultaneousDMs({
     const { drainEveryMessage } = await import('./hugo-full-delivery.mjs');
     return drainEveryMessage({
       overload,
+      sustained,
+      workerLoop,
       db,
       numbers,
       account,

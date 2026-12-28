@@ -280,6 +280,24 @@ type DeferredTurn = {
   plans: Plan[];
 };
 
+const replyAgeLimit = 300_000;
+type ExpiryStage = 'inbox_expired' | 'inference_expired';
+
+// Record the age, never an identifier or the message. Commit with the
+// consumed event so a retry cannot double-count it. Older installations
+// may lack the optional latency table. Keep that failure isolated.
+async function recordExpiry(c: PoolClient, stage: ExpiryStage, age: number) {
+  await c.query('SAVEPOINT expiry_metric');
+  try {
+    await c.query('INSERT INTO bot_latency(stage,duration_ms) VALUES ($1,$2)', [
+      stage,
+      Math.min(age, 2_147_483_647),
+    ]);
+  } catch {
+    await c.query('ROLLBACK TO SAVEPOINT expiry_metric');
+  }
+}
+
 async function processMessage(
   c: PoolClient,
   org: Owner,
@@ -444,7 +462,8 @@ async function processMessage(
   }
   const next = normalize(m);
   if (handle && t.is_group) await advanceNudge(c, t.id, next);
-  const behind = recent.some((h) => h.at > next.at) || Date.parse(now) - Date.parse(m.at) > 300000;
+  const age = Date.parse(now) - Date.parse(m.at);
+  const behind = recent.some((h) => h.at > next.at) || age > replyAgeLimit;
   recent = [...recent, next].sort((a, b) => a.at.localeCompare(b.at));
   // Late negatives still matter, but delayed agreements never send new DMs.
   const activeHistory = recent.filter((h) => h.at <= next.at).slice(-20);
@@ -522,6 +541,14 @@ async function processMessage(
   // to a model, even if there is no active reminder or request to cancel.
   const cancelPlan = /^\/?cancel[.!? ]*$/i.test(command);
   const cancellation = cancelPlan || dropDraft;
+  if (
+    age > replyAgeLimit &&
+    t.bot_approved &&
+    called &&
+    !cancellation &&
+    !isChatReminderCancellation(command)
+  )
+    await recordExpiry(c, 'inbox_expired', age);
   if (explicit && !cancelPlan && !(await admit())) {
     // Reuse the planner's participant, quote and exact-object checks for
     // named withdrawals. Discard every other inference at the limit.
@@ -795,7 +822,14 @@ async function discoverInbox(c: PoolClient, api: Client, org: Owner, job: Job) {
 // Every input still needs the same authorized conversation and credentials.
 // A later edit of any quoted or contextual message invalidates this answer.
 // Other ordinary messages stay queued in order for the next worker.
-async function currentTurn(c: PoolClient, org: Owner, t: Thread, job: Job, turn: DeferredTurn) {
+async function currentTurn(
+  c: PoolClient,
+  org: Owner,
+  t: Thread,
+  job: Job,
+  turn: DeferredTurn,
+  stage: ExpiryStage,
+) {
   const at = Date.parse(turn.latest.at);
   if (
     !allowed(org, t) ||
@@ -806,7 +840,6 @@ async function currentTurn(c: PoolClient, org: Owner, t: Thread, job: Job, turn:
     t.is_group === turn.input.direct ||
     turn.latest.senderId === 'owner' ||
     at < +activeStart(org, t) ||
-    Date.now() - at >= 300000 ||
     org.timezone !== turn.input.timeZone ||
     botHandle(org.bot_handle) !== turn.input.handle
   )
@@ -850,8 +883,14 @@ async function currentTurn(c: PoolClient, org: Owner, t: Thread, job: Job, turn:
         return false;
       cursor = e.id;
     }
-    if (pending.rows.length < 64) return true;
+    if (pending.rows.length < 64) break;
   }
+  // Only an otherwise-current, addressed turn counts. A revoked, edited,
+  // stopped or superseded request should not inflate expiration counts.
+  const age = Date.now() - at;
+  if (age < replyAgeLimit) return true;
+  if (turn.input.addressed) await recordExpiry(c, stage, age);
+  return false;
 }
 
 export async function processNext(api: Client, ai?: BotAI, transport?: FormTransport) {
@@ -901,7 +940,7 @@ export async function processNext(api: Client, ai?: BotAI, transport?: FormTrans
       fresh.self_id !== org.self_id ||
       (!t.is_group &&
         (fresh.meta_dm_key !== org.meta_dm_key || fresh.meta_credential !== org.meta_credential)) ||
-      !(await currentTurn(c, fresh, t, job, turn))
+      !(await currentTurn(c, fresh, t, job, turn, 'inference_expired'))
     )
       return;
     const mark = await c.query(
@@ -937,6 +976,10 @@ async function prepareNext(api: Client, ai?: BotAI, transport?: FormTransport) {
         NOT EXISTS (SELECT 1 FROM events possible WHERE possible.body IS NOT NULL
           AND possible.stop_candidate='' AND possible.received_at>now()-interval '15 seconds') OR
         EXISTS (SELECT 1 FROM chat_routes r WHERE r.chat_id=t.id AND r.verified))
+      -- A normal Meta text send releases its connection while awaiting
+      -- the receipt. Preserve thread order, but let a STOP run immediately.
+      AND (e.stop_candidate IS NOT NULL OR e.chat_id NOT LIKE 'meta:%' OR NOT EXISTS (
+        SELECT 1 FROM deliveries d WHERE d.chat_id=e.chat_id AND d.status='sending'))
       AND (e.stop_candidate IS NOT NULL OR NOT EXISTS (
         SELECT 1 FROM events busy WHERE busy.chat_id=e.chat_id AND busy.body IS NOT NULL
           AND busy.ai_claim IS NOT NULL AND busy.run_at>now()))
@@ -986,7 +1029,7 @@ async function prepareNext(api: Client, ai?: BotAI, transport?: FormTransport) {
             // call: a replacement worker must still be able to prepare it.
             // The separately committed per-message admission is idempotent.
             await c.query('ROLLBACK TO SAVEPOINT prepare_inbox');
-            if (await currentTurn(c, org, t, job, turn)) {
+            if (await currentTurn(c, org, t, job, turn, 'inbox_expired')) {
               const claim = randomUUID();
               const reserved = await c.query(
                 `UPDATE events SET ai_claim=$2,run_at=clock_timestamp()+interval '75 seconds',

@@ -1,5 +1,7 @@
 # Hugo launch capacity · December 28, 2026
 
+> **Later verification** · [Read the repeated delivery tests and launch limits](readiness.md). The live group connection was healthy at the latest check. Earlier availability and performance figures below describe their original samples.
+
 > **December 28, 21:56 UTC.** [Private DM fix and live throughput](private-release.md) and [10,000 delivery results](evidence/full-delivery.md). Twelve workers delivered 990 of 10,000 messages at simulated provider delays of 2.116 and 1.414 seconds. Unipile group delivery is offline. Keep the public rollout limited.
 >
 > **Earlier check, 17:48 UTC.** See [10,000 simultaneous arrivals](evidence/simultaneous-method.md) and [live release verification](../hugo-verification.md#private-typing-and-concurrent-arrivals). Both fresh and returning users reached the local queue. The six-worker service could answer only about 500 ordinary questions before the five-minute age limit at the tested pace. Keep the rollout small. Figures below describe the earlier capacity release.

@@ -17,10 +17,19 @@ import {
 import type { parseChatUpdate, parseReadHint } from '../provider';
 import { maintain } from './maintenance';
 import { runMonitor } from './hugo-monitor';
-import { discoverNext, processNext } from './process';
+import type { BotAI } from './bot-ai';
+import { discoverNext, processNext, type Client } from './process';
 import { checkMetaRoute } from './meta-routing';
 import { recoverConnection } from './recover';
-import { claimWorkers, refreshWorker, releaseWorker, workerLimit, type Lease } from './worker-leases';
+import {
+  claimWorkers,
+  instanceWorkerLimit,
+  workerStartDelay,
+  refreshWorker,
+  releaseWorker,
+  workerLimit,
+  type Lease,
+} from './worker-leases';
 
 // One interruptible wait per queue worker. A new webhook can arrive
 // before the timer starts, while it is sleeping, or on a different instance.
@@ -44,8 +53,6 @@ export class CloudWake {
   }
 }
 const lanes = new Map<CloudWake, Promise<void>>();
-// Leave two of the six application connections available for ingress.
-const maxLanes = 4;
 const canWork = async () => (await cloudActive()) && !(await enforcementActive());
 
 export async function queuedWork() {
@@ -69,22 +76,41 @@ export async function queuedWork() {
 // The same persisted queue powers both post-response work and scheduled
 // recovery. Existing row locks and committed send claims enforce exclusivity.
 export async function drainCloud(
-  api: Instagram,
+  api: Client,
   deadline: number,
   onQuestion?: (target: FollowUpTarget) => void,
   wake = new CloudWake(),
   keepLease?: (waitMs?: number) => Promise<boolean>,
   waitForTimers = true,
+  model?: BotAI,
 ) {
   let rechecked = false;
   for (let n = 0; Date.now() < deadline; n++) {
     if (keepLease && !(await keepLease())) return;
     if (n && n % 40 === 0 && !(await canWork())) return;
-    const processed = await processNext(api);
+    // Only overlap a send after it has released its DB client. Forms,
+    // group checks and other long transactions remain serial per lease.
+    const released = Promise.withResolvers<void>();
+    let refilled = false;
+    const send = deliverNext(api, undefined, undefined, onQuestion, {
+      waitingForReceipt: released.resolve,
+      waitedForCapacity: () => {
+        refilled = true;
+      },
+    });
+    const prepare = async () => {
+      await Promise.race([send, released.promise]);
+      if (Date.now() >= deadline || (keepLease && !(await keepLease()))) return false;
+      return processNext(api, model);
+    };
+    // Always settle both before releasing the lease, even on a failure.
+    const [outgoing, incoming] = await Promise.allSettled([send, prepare()]);
+    if (outgoing.status === 'rejected') throw outgoing.reason;
+    if (incoming.status === 'rejected') throw incoming.reason;
+    const delivered = outgoing.value;
+    const processed = incoming.value;
     if (Date.now() >= deadline || (keepLease && !(await keepLease()))) return;
-    const delivered = await deliverNext(api, undefined, undefined, onQuestion);
-    if (Date.now() >= deadline || (keepLease && !(await keepLease()))) return;
-    if (processed || delivered || (await discoverNext(api))) {
+    if (processed || delivered || refilled || (await discoverNext(api))) {
       rechecked = false;
       continue;
     }
@@ -127,7 +153,7 @@ async function followQuestion(api: Instagram, target: FollowUpTarget, deadline: 
 // leases cap the aggregate number of lanes, including cron recovery work.
 let allocating: Promise<Promise<void>[]> | undefined;
 async function allocate(deadline: number) {
-  const free = maxLanes - lanes.size;
+  const free = instanceWorkerLimit() - lanes.size;
   if (!free || Date.now() >= deadline || !(await canWork())) return [];
   const leases = await claimWorkers(free);
   return leases.map((lease) => runLane(deadline, lease));
@@ -135,7 +161,7 @@ async function allocate(deadline: number) {
 
 export async function wakeCloud(deadline = Date.now() + 100000) {
   for (const lane of lanes.keys()) lane.signal();
-  if (lanes.size >= maxLanes) return;
+  if (lanes.size >= instanceWorkerLimit()) return;
   const started = await (allocating ??= allocate(deadline).finally(() => {
     allocating = undefined;
   }));
@@ -158,6 +184,8 @@ async function runLane(deadline: number, lease: Lease) {
     return owned;
   }
   const active = (async () => {
+    const delay = workerStartDelay(lease.slot);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     do {
       wake.pending = false;
       await drainCloud(api, deadline, (q) => questions.set(q.chatId, q), wake, keepLease, lease.slot === 1);
