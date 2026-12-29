@@ -1,12 +1,36 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
-import { inspectSnappy, submitSnappy } from '../src/server/snappy-browser';
+import { confirmedSnappyReceipt, inspectSnappy, submitSnappy } from '../src/server/snappy-browser';
 
 const url = 'https://gosnappy.io/lineup/?force=true&storeId=5065';
 const street = '2929 Barnet Hwy';
 const values = { partySize: '1', name: 'Jamie Test', phone: '604-555-0100' };
 const notice = { kind: 'mobile-after-notice', promptId: 'offline-disclosure-id' } as const;
+const active = { status: 'ACTIVE', myUuId: 'fixture-123', myLineupCode: 'A1', numberOfGuests: 1 };
+
+test('Snappy requires unambiguous identifiers and a matching party and branch when echoed', () => {
+  const verify = (result: unknown) => confirmedSnappyReceipt(result, '5065', '1');
+  assert(verify(active));
+  assert(verify({ ...active, numberOfGuests: '1', storeId: 5065, success: true }));
+  assert(verify({ ...active, storeId: '5065' }));
+  for (const key of ['myUuId', 'myLineupCode']) {
+    for (const value of ['', ' ', 'pending', 'null', 'unknown', '0', 'A1\n', 1, ['A1'], null, undefined])
+      assert.equal(verify({ ...active, [key]: value }), false);
+  }
+  for (const patch of [
+    { status: 'WAITING' },
+    { storeId: 2979 },
+    { storeId: [5065] },
+    { storeId: null },
+    { numberOfGuests: 2 },
+    { numberOfGuests: [1] },
+    { numberOfGuests: true },
+    { success: false },
+    { error: 'conflicting result' },
+  ])
+    assert.equal(verify({ ...active, ...patch }), false);
+});
 const fixture = `<!doctype html><html><body>
 <iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?fixture"></iframe>
 <app-main><h2>Join the waitlist</h2><p>A text notification will be sent when your table is ready.</p>
@@ -72,8 +96,7 @@ test(
           /offline-disclosure-id|mobile-after-notice/,
         );
         posts.push(target);
-        if (posts.length > 1) return Response.json({ status: 'ACTIVE' });
-        return Response.json({ status: 'ACTIVE', myUuId: 'fake', myLineupCode: 'A1', numberOfGuests: 1 });
+        return Response.json(posts.length === 1 ? active : { ...active, storeId: 2979 });
       }
       throw Error('offline');
     });

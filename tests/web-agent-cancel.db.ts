@@ -336,6 +336,7 @@ test('an approved private DM can cancel only its own verified booking, once even
       });
       const transcript: ReturnType<typeof message>[] = [];
       const replies: string[] = [];
+      const photos: string[] = [];
       let bookings = 0,
         checks = 0,
         cancellations = 0,
@@ -357,6 +358,14 @@ test('an approved private DM can cancel only its own verified booking, once even
         const body = JSON.parse(String(init.body));
         assert.equal(body.recipient.id, peer);
         if (body.sender_action) return Response.json({ recipient_id: peer });
+        if (body.message.attachment?.type === 'image') {
+          const url = body.message.attachment.payload.url;
+          assert.match(url, /^https:\/\/bot\.example\/api\/hugo-confirmation\/[\w-]{43}\.png$/);
+          photos.push(url);
+          const id = 'photo-' + photos.length;
+          transcript.push(message(id, '', true));
+          return Response.json({ recipient_id: peer, message_id: id });
+        }
         replies.push(body.message.text);
         const id = 'out-' + replies.length;
         transcript.push(message(id, body.message.text, true));
@@ -420,6 +429,7 @@ test('an approved private DM can cancel only its own verified booking, once even
         /Sample Studio.*3pm.*Lee.*Works for u/i,
       );
       assert.match(await turn('yea'), /Booked! Yoga.*Lee.*STU-19/);
+      assert.equal(photos.length, 1);
       assert.deepEqual([bookings, checks, reads, cancellations], [1, 1, 0, 0]);
       // Move the quote approval into the previous rate-limit window. Its
       // two Graph reads would otherwise exhaust the one-second bucket.
@@ -432,6 +442,7 @@ test('an approved private DM can cancel only its own verified booking, once even
       assert.deepEqual([reads, cancellations], [0, 0]);
       assert.match(await turn('cancel my yoga class'), /Cancel Yoga at Sample Studio.*3pm.*yes, cancel/);
       assert.match(await turn('yes, cancel'), /Cancelled your booking at Sample Studio/);
+      assert.equal(photos.length, 1, 'cancellation cannot trigger another booking photo');
       assert.deepEqual([bookings, checks, reads, cancellations], [1, 2, 1, 1]);
       assert.equal(
         (await db().query('SELECT 1 FROM bot_actions WHERE chat_id=$1', [metaChatId(account, peer)]))

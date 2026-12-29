@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { GET as getPhoto } from '../src/app/api/hugo-confirmation/[file]/route';
 import { POST } from '../src/app/api/meta/route';
+import { deliverConfirmation, queueConfirmation, recoverConfirmations } from '../src/server/booking-receipts';
 import { mac, open, seal } from '../src/server/config';
 import { controlDb, db, owner, transaction, type Thread } from '../src/server/db';
 import { deliverNext } from '../src/server/deliver';
@@ -79,6 +81,12 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   const transcript: ReturnType<typeof message>[] = [];
   let haveHistory = false;
   const submissions: unknown[] = [];
+  const photos: string[] = [];
+  let failPhoto = false;
+  function fetchPhoto(link: string) {
+    const file = new URL(link).pathname.split('/').at(-1)!;
+    return getPhoto(new Request(link), { params: Promise.resolve({ file }) });
+  }
   t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
     const dest = new URL(input);
     assert.equal(dest.origin, 'https://graph.facebook.com');
@@ -102,6 +110,18 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     assert.equal(body.recipient.id, peer);
     assert.equal(body.reply_to, undefined);
     if (body.sender_action) return Response.json({ recipient_id: peer });
+    if (body.message.attachment?.type === 'image') {
+      const link = body.message.attachment.payload.url;
+      photos.push(link);
+      assert.deepEqual(body.message, { attachment: { type: 'image', payload: { url: link } } });
+      assert.equal(new URL(link).origin, process.env.APP_ORIGIN);
+      assert.match(link, /^https:\/\/[\w.-]+\/api\/hugo-confirmation\/[\w-]{43}\.png$/);
+      // Instagram can fetch the image before acknowledging the POST. Its
+      // short-lived token must already be committed and the file accessible.
+      assert.equal((await fetchPhoto(link)).status, 200);
+      if (failPhoto) throw Error('Lost photo acknowledgement');
+      return Response.json({ recipient_id: peer, message_id: 'photo-' + photos.length });
+    }
     replies.push(body.message.text);
     transcript.push(message('out-' + replies.length, body.message.text, true));
     return Response.json({ recipient_id: peer, message_id: 'out-' + replies.length });
@@ -188,6 +208,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   assert.match(replies[5], /I.m here.*Coquitlam.*name.*mobile number.*party size\?/);
   assert.equal(reads.length, 0);
   assert.equal(submissions.length, 0);
+  process.env.APP_ORIGIN = 'https://bot.example';
   await receive('details', 'Casey Vale, +16045550123, 3');
   await transaction(async (c) => {
     const thread = (await c.query<Thread>('SELECT * FROM threads')).rows[0];
@@ -204,6 +225,8 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   assert.match(replies[6], /couldn’t verify.*didn’t submit/i);
   assert.equal((await db().query('SELECT 1 FROM bot_actions')).rowCount, 0);
   assert.doesNotMatch(replies.join(' '), /Casey Vale|16045550123|you.re on the waitlist/i);
+  assert.equal((await db().query('SELECT 1 FROM bot_booking_receipts')).rowCount, 0);
+  delete process.env.APP_ORIGIN;
 
   // Another peer. Unified Login may ignore user_id and return several chats.
   await db().query('DELETE FROM bot_provider_calls');
@@ -214,16 +237,148 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   await deliver();
   assert.match(replies[0], /Coquitlam.*name.*mobile number\?/);
   assert.equal(reads.length, 0);
-  await receive('new-details', 'Casey Vale, +16045550123');
-  await deliver();
-  assert.equal(reads.length, 2);
-  assert.equal(reads[0].searchParams.get('user_id'), peer);
-  assert.equal(reads[0].searchParams.get('platform'), 'instagram');
-  assert.equal(reads[0].searchParams.get('fields'), 'id,participants');
-  assert.equal(reads[1].pathname, '/v27.0/correct');
-  assert.deepEqual(submissions, [{ name: 'Casey Vale', phone: '+16045550123', partySize: '2' }]);
-  assert.match(replies[1], /on the waitlist.*Coquitlam.*for 2/i);
-  assert.doesNotMatch(replies.join(' '), /Casey Vale|16045550123/);
+  await t.test('signed waitlist submission sends its private photo and opted-in email once', async (tc) => {
+    const env = { ...process.env };
+    tc.after(() => {
+      process.env = env;
+      failPhoto = false;
+    });
+    const email = 'customer@example.org';
+    const actor = mac('reservation-actor', peer);
+    const chat = metaChatId(account, peer);
+    const graph = globalThis.fetch;
+    const mails: Request[] = [];
+    let failMail = false;
+    tc.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+      if (String(input) !== 'https://api.resend.com/emails') return graph(input, init);
+      mails.push(new Request(input, init));
+      if (failMail) throw Error('Lost email acknowledgement');
+      return Response.json({ id: randomUUID() });
+    });
+    Object.assign(process.env, {
+      APP_ORIGIN: 'https://bot.example',
+      HUGO_PERSONAL_SETUP: '1',
+      HUGO_RECEIPT_EMAIL: 'resend',
+      HUGO_RECEIPT_FROM: 'receipts@hugo.example.org',
+      HUGO_RESEND_API_KEY: 're_' + 'a'.repeat(32),
+    });
+    const optIn = () =>
+      transaction((c) =>
+        savePreferences(c, actor, {
+          email,
+          emailReceiptOptIn: { address: email, verifiedAt: new Date().toISOString() },
+        }),
+      );
+    await optIn();
+    await receive('new-details', 'Casey Vale, +16045550123');
+    await deliver();
+    assert.equal(reads.length, 2);
+    assert.equal(reads[0].searchParams.get('user_id'), peer);
+    assert.equal(reads[0].searchParams.get('platform'), 'instagram');
+    assert.equal(reads[0].searchParams.get('fields'), 'id,participants');
+    assert.equal(reads[1].pathname, '/v27.0/correct');
+    assert.deepEqual(submissions, [{ name: 'Casey Vale', phone: '+16045550123', partySize: '2' }]);
+    assert.match(replies[1], /on the waitlist.*Coquitlam.*for 2/i);
+    assert.doesNotMatch(replies.join(' '), /Casey Vale|16045550123|customer@/);
+    const jobs = await db().query(
+      'SELECT id, photo, mail, image_key, image FROM bot_booking_receipts WHERE chat_id=$1',
+      [chat],
+    );
+    assert.equal(jobs.rowCount, 1);
+    const first = jobs.rows[0];
+    assert.equal(first.photo, 'sent');
+    assert.equal(first.mail, 'sent');
+    assert.equal(photos.length, 1);
+    assert.equal(mails.length, 1);
+    const file = await fetchPhoto(photos[0]);
+    assert.equal(file.status, 200);
+    assert.equal(file.headers.get('content-type'), 'image/png');
+    assert.match(file.headers.get('cache-control')!, /no-store/);
+    const bytes = Buffer.from(await file.arrayBuffer());
+    assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert(!first.image.equals(bytes));
+    assert(!photos[0].includes(first.image_key));
+    assert.equal(mails[0].headers.get('idempotency-key'), 'hugo-confirmation/' + first.id);
+    const mail = await mails[0].json();
+    assert.deepEqual(mail.to, [email]);
+    assert.match(mail.subject, /Big Way.*waitlist confirmation/i);
+    assert.match(mail.text, /Coquitlam[\s\S]+Party of 2/i);
+    assert.doesNotMatch(mail.subject + mail.text, /Casey|16045550123|customer@|practice/i);
+    assert.deepEqual(mail.attachments, [
+      { filename: 'hugo-confirmation.png', content: bytes.toString('base64') },
+    ]);
+    assert.equal(
+      (await fetchPhoto(photos[0].replace(/[\w-]{43}\.png$/, 'x'.repeat(43) + '.png'))).status,
+      404,
+    );
+    await db().query("UPDATE bot_booking_receipts SET image_until=now()-interval '1 second' WHERE id=$1", [
+      first.id,
+    ]);
+    assert.equal((await fetchPhoto(photos[0])).status, 404);
+    await deliverConfirmation(first.id);
+    assert.equal(photos.length, 1);
+    assert.equal(mails.length, 1);
+
+    const enqueue = (source: string) =>
+      transaction((c) =>
+        queueConfirmation(c, chat, peer, source, {
+          kind: 'snappy',
+          storeId: 5065,
+          partySize: 2,
+          practice: false,
+        }),
+      );
+    const states = async (id: string) =>
+      (await db().query('SELECT photo,mail FROM bot_booking_receipts WHERE id=$1', [id])).rows[0];
+    const recovery = await enqueue('recovered');
+    assert(recovery);
+    assert.equal(await enqueue('recovered'), undefined);
+    // Age the *fixture* and its thread together so recovery can pick it up.
+    await db().query("UPDATE threads SET started_at=now()-interval '1 minute' WHERE id=$1", [chat]);
+    await db().query("UPDATE bot_booking_receipts SET created_at=now()-interval '15 seconds' WHERE id=$1", [
+      recovery,
+    ]);
+    await Promise.all([recoverConfirmations(), recoverConfirmations(), deliverConfirmation(recovery)]);
+    assert.deepEqual(await states(recovery), { photo: 'sent', mail: 'sent' });
+    assert.equal(photos.length, 2);
+    assert.equal(mails.length, 2);
+    assert.notEqual(photos[1], photos[0]);
+
+    // An ambiguous network failure does not retry the merchant or either transport.
+    const failed = await enqueue('failed');
+    assert(failed);
+    const warnings: string[] = [];
+    const warn = tc.mock.method(console, 'warn', (...args: unknown[]) => warnings.push(args.join(' ')));
+    failPhoto = failMail = true;
+    await deliverConfirmation(failed);
+    warn.mock.restore();
+    failPhoto = failMail = false;
+    await deliverConfirmation(failed);
+    assert.doesNotMatch(warnings.join(' '), /Casey|16045550123|customer@|https:|acknowledgement/);
+    assert.deepEqual(await states(failed), { photo: 'unavailable', mail: 'unavailable' });
+    assert.equal(photos.length, 3);
+    assert.equal(mails.length, 3);
+    assert.equal((await fetchPhoto(photos[2])).status, 404);
+
+    const revoked = await enqueue('revoked');
+    assert(revoked);
+    await transaction((c) => savePreferences(c, actor, { email }));
+    await deliverConfirmation(revoked);
+    assert.deepEqual(await states(revoked), { photo: 'sent', mail: 'skipped' });
+    assert.equal(photos.length, 4);
+    assert.equal(mails.length, 3);
+    await optIn();
+    const stopped = await enqueue('stopped');
+    assert(stopped);
+    assert.deepEqual(await states(stopped), { photo: 'pending', mail: 'pending' });
+    await receive('receipt-stop', 'stop');
+    await deliverConfirmation(stopped);
+    assert.deepEqual(await states(stopped), { photo: 'skipped', mail: 'skipped' });
+    assert.equal((await fetchPhoto(photos[3])).status, 404);
+    assert.equal(photos.length, 4);
+    assert.equal(mails.length, 3);
+    assert.equal(submissions.length, 1);
+  });
 
   const shop = {
     id: 'one',
@@ -302,6 +457,89 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
     assert.doesNotMatch(JSON.stringify(history(thread)), /Casey|5550123/);
   }
+  await t.test(
+    'operator preview inspects Coquitlam only and emails the practice image exclusively to the connected operator',
+    async (tc) => {
+      const env = { ...process.env };
+      const previous = browser;
+      tc.after(() => {
+        process.env = env;
+        browser = previous;
+      });
+      await reset();
+      const before = photos.length;
+      const graph = globalThis.fetch;
+      const raw: string[] = [];
+      let checked = 0;
+      let attempted = 0;
+      browser = {
+        async inspectSnappy(url, street) {
+          assert.match(url, /storeId=5065$/);
+          assert.equal(street, '2929 Barnet Hwy');
+          checked++;
+          return { fingerprint: 'only-read' };
+        },
+        async submitSnappy() {
+          attempted++;
+          throw Error('no practice submission');
+        },
+      };
+      tc.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+        if (String(input) === 'https://api.resend.com/emails') {
+          raw.push(String(init.body));
+          return Response.json({ id: randomUUID() });
+        }
+        const endpoint = new URL(input);
+        if (endpoint.origin !== 'https://backend.composio.dev') return graph(input, init);
+        if (endpoint.pathname.endsWith('/connected_accounts/ca_operator'))
+          return Response.json({
+            id: 'ca_operator',
+            user_id: 'operator',
+            toolkit: { slug: 'gmail' },
+            status: 'ACTIVE',
+            is_disabled: false,
+          });
+        const call = JSON.parse(String(init.body));
+        if (call.endpoint.endsWith('/profile'))
+          return Response.json({ status: 200, data: { emailAddress: 'owner@example.org' } });
+        return assert.fail('Practice must never write to Gmail');
+      });
+      Object.assign(process.env, {
+        HUGO_RECEIPT_EMAIL: 'resend',
+        HUGO_RECEIPT_FROM: 'receipts@hugo.example.org',
+        HUGO_RESEND_API_KEY: 're_' + 'a'.repeat(32),
+        HUGO_WEB_AGENT: '1',
+        HUGO_CONCIERGE: '1',
+        HUGO_CHECKOUT_TEST_CHAT: metaChatId(account, peer),
+        APP_ORIGIN: 'https://bot.example',
+        COMPOSIO_API_KEY: 'test-private',
+        IGBOT_COMPOSIO_USER_ID: 'operator',
+        IGBOT_GMAIL_ACCOUNT_ID: 'ca_operator',
+      });
+      assert.match(await turn('hugo test big way receipt for 4'), /party of 4.*test only.*no one joined/i);
+      assert.equal(photos.length, before + 1);
+      assert.equal(checked, 1);
+      assert.equal(attempted, 0);
+      assert.equal(raw.length, 1);
+      assert.deepEqual(JSON.parse(raw[0]).to, ['owner@example.org']);
+      assert.equal(JSON.parse(raw[0]).from, 'receipts@hugo.example.org');
+      assert.match(JSON.parse(raw[0]).subject, /Hugo practice/);
+      assert.match(raw[0], /hugo-confirmation.png/);
+      await noDraft();
+      const chat = metaChatId(account, peer);
+      const details = { kind: 'snappy' as const, practice: true, storeId: 5065, partySize: 4 };
+      await transaction(async (c) => {
+        assert.equal(
+          await queueConfirmation(c, chat, peer, 'preview-wrong-party', { ...details, partySize: 10 }),
+          undefined,
+        );
+        assert.equal(
+          await queueConfirmation(c, metaChatId(account, '2345'), '2345', 'preview-wrong-peer', details),
+          undefined,
+        );
+      });
+    },
+  );
   const profile = {
     name: 'Casey Vale',
     phone: '+16045550123',

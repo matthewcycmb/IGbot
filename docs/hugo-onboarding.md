@@ -7,6 +7,12 @@ Someone who says hello in a new private chat sees **Set up Hugo** and **Maybe la
 3. Save a booking name, email, US or Canadian phone number and city in any combination. Use the browser’s contact Autofill or select a [1Password Identity](https://support.1password.com/credit-card-address-filling/) if available. Review the fields before saving. Hugo reads only the named fields and the calendar preference. It has no access to a vault or other saved logins.
 4. Optionally connect Google Calendar from the same page. When details have changed, **Save & connect Google Calendar** saves them before opening the provider. Free/busy checks run on request. Automatic event creation for confirmed haircuts starts off. A profile is separate from authorization to share details with a particular business.
 
+### Email receipts
+
+Saving an email for a booking leaves receipt delivery off. When **Email receipts** is available, choose **Save & send a code**. Enter the six digits from your email on the setup page within ten minutes and tap **Verify & turn on receipts**. Keep this email code out of Instagram. Only the browser pairing message goes in your private DM.
+
+Hugo can then email a summary image for future supported bookings and waitlist entries after verification. DM Hugo **setup link**, pair your browser and select **Turn off email receipts** to opt out. Changing the saved email also turns off receipts. Verify the new address to resume. Existing bookings stay unchanged.
+
 ## Website sign-ins
 
 Hugo’s setup does not connect every website account. The contact form supports ordinary browser Autofill. Delegated sign-in via [1Password Agentic Autofill for Browserbase](https://docs.browserbase.com/integrations/1password/agentic-autofill) would separately require an OAuth app registered in a 1Password Business account, eligible US-region Individual or Families accounts and desktop approvals. This deployment has no registered client for that flow. Customers should never send a password or a website’s verification code to Hugo. Complete sign-in on the destination site when necessary.
@@ -18,6 +24,26 @@ Hugo’s setup does not connect every website account. The contact form supports
 3. For Calendar, configure the separate [requester project](hugo-salon-calendar.md). Use a distinct linking key. The callback is `/api/hugo-connect` on that origin. The worker rechecks the private account and pinned ID before calendar access. Keep links and OAuth values out of logs.
 4. Configure [haircut partners](hugo-salon.md) and [approved restaurant links](hugo-concierge.md#restaurant-links-in-private-dms) separately. A saved profile or a pasted URL cannot authorize checkout. Hugo asks for missing details, shows the offer for these restaurant and Setmore bookings and waits for a direct yes. Unsupported pages, payments, verification and sensitive changes stay with the user.
 5. To reuse contact details on an approved [request form](hugo-computer-use.md), add `savedDetailsFor` with value `restaurant`, `fitness` or `personal-care` to its entry in `HUGO_REQUEST_FORMS`. Use this only for a fixed-service, fee-free reservation or appointment without extra terms. Hugo reviews what it can request and checks the submission receipt. Generic forms have no verified service duration, so they do not create calendar events.
+
+### Confirmation delivery
+
+Apply the receipt tables from `scripts/schema.sql` on the same database used by the web service and workers. Keep `bot_booking_receipts`, `bot_receipt_mail_limits` and `bot_live_handoffs` private. In eligible private Meta DMs, Hugo can send a generated PNG after a verified result even when email is off. The image includes only the supported venue and booking facts. Meta can fetch the image through an unguessable link for five minutes. Exclude that route’s token from logs. Routine cleanup removes the encrypted summary and delivery record after about an hour. Email limits use hourly counters and hashed recipient keys.
+
+For optional customer delivery, set the following server-side values on both the setup service and the workers. Leave the mode off until the sender is ready.
+
+| Variable              | Value                                                        |
+| --------------------- | ------------------------------------------------------------ |
+| `HUGO_RECEIPT_EMAIL`  | `resend` to enable the opt-in flow, `off` to disable sending |
+| `HUGO_RECEIPT_FROM`   | A bare email address on your verified sending domain         |
+| `HUGO_RESEND_API_KEY` | A dedicated Resend sending key restricted to that domain     |
+
+Hugo checks the same verified address and opt-in again before dispatch. A late opt-in cannot send earlier confirmations. The email code expires after ten minutes or five wrong attempts. Code requests are limited to one per minute and five per hour for each user and address. Provider acceptance does not guarantee inbox delivery. A missing image or email is never a reason to resubmit the booking.
+
+### Operator practice preview
+
+Use only a supervised private Meta DM designated by `HUGO_CHECKOUT_TEST_CHAT` with [link checkout](hugo-checkout.md) enabled. For an email preview, use the operator’s own active Gmail connection through Composio (`COMPOSIO_API_KEY`, `IGBOT_COMPOSIO_USER_ID`, `IGBOT_GMAIL_ACCOUNT_ID`). Hugo reads only the connected mailbox address and sends the labeled preview there via the dedicated Resend sender. It cannot target a customer or use their saved contact details.
+
+From that DM, send **hugo test big way receipt for 4** once. Check for a clearly labeled Coquitlam waitlist preview in the private chat and, if configured, in the operator mailbox. It uses a fixed party of four and never joins the waitlist. This exercises both transports without a real merchant submission. Customer authorization and final receipt verification are tested separately with fixtures. Keep live previews out of automated QA.
 
 ## Privacy and recovery
 

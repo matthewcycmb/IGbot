@@ -1,4 +1,5 @@
-import { conciergeReady, findConciergeSlots, bookConciergeSlot } from './concierge-browser';
+import { conciergeReady, findConciergeSlots, bookConciergeSlot, practiceVenue } from './concierge-browser';
+import { recordVerifiedBooking, type ReceiptRecorder } from './confirmation-image';
 import {
   merchants,
   merchantTurn,
@@ -623,6 +624,7 @@ export async function finishSalonBooking(
   thread: Thread,
   stillCurrent: () => Promise<boolean>,
   injected?: SalonTools,
+  recordReceipt?: ReceiptRecorder,
 ) {
   const tools = bookingTools(d, injected);
   const offer = d.offer;
@@ -694,6 +696,13 @@ export async function finishSalonBooking(
         ? ' Added to your calendar.'
         : ' I couldn’t verify the calendar entry.'
       : '';
+    const service = browserVenue(venue) ? venue.service : 'haircut';
+    const party = d.browserPlan?.party;
+    const live = browserVenue(venue)
+      ? !practiceVenue(venue)
+      : !venue.square || process.env.HUGO_SALON_SQUARE_ENV === 'production';
+    if (live && dining(service) === (party !== undefined))
+      await recordVerifiedBooking(recordReceipt, venue, service, slot.start, party);
     return (
       'Booked! ' +
       serviceName(d.browserPlan) +

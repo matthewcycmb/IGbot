@@ -1,3 +1,4 @@
+import { recoverConfirmations } from './booking-receipts';
 import { checkFollowUp, followUpDelays, type FollowUpTarget } from './late-reply';
 import { inspectWhileChoosing } from './waitlist-preview';
 import { checkPendingAction } from './action-status';
@@ -366,6 +367,7 @@ export async function cloudTick() {
     await checkMetaRoute().catch(() => console.warn('Meta route check unavailable'));
     await Promise.all([
       recoverWorkers(deadline, true),
+      recoverConfirmations().catch(() => console.warn('Hugo confirmation recovery unavailable')),
       processCall().then(async (done) => {
         if (done) await wakeCloud(deadline);
       }),

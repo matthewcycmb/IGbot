@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowRight, CalendarDays, Check, ChevronRight, Copy, LoaderCircle } from 'lucide-react';
+import { ArrowRight, CalendarDays, Check, ChevronRight, Copy, LoaderCircle, Mail } from 'lucide-react';
 import s from './connect.module.css';
 
 const chat = 'https://ig.me/m/hugothedog.co';
@@ -11,12 +11,17 @@ type Profile = Details & {
   tag: string;
   calendarAvailable: boolean;
   calendarConnected: boolean;
+  receiptEmailAvailable: boolean;
+  receipts: 'off' | 'pending' | 'enabled';
 };
 type Session = Profile | { state: 'pending'; code: string; tag: string } | { state: 'expired' | 'forgotten' };
 type Screen = Session | { state: 'browser' | 'opening' | 'saved' | 'skipped' };
 type Request =
   | { action: 'begin'; token: string }
   | { action: 'status'; tag?: string }
+  | { action: 'sendReceiptCode'; tag: string; email: string }
+  | { action: 'verifyReceiptCode'; tag: string; email: string; code: string }
+  | { action: 'disableReceipts'; tag: string }
   | { action: 'connectCalendar' | 'disconnectCalendar' | 'forget' | 'finish'; tag: string }
   | ({ action: 'save'; tag: string } & Details);
 
@@ -127,9 +132,14 @@ function Preferences({
   busy: boolean;
 }) {
   const form = useRef<HTMLFormElement>(null);
+  const emailField = useRef<HTMLInputElement>(null);
+  const codeField = useRef<HTMLInputElement>(null);
+  const [address, setAddress] = useState(profile.email ?? '');
   const [changed, setChanged] = useState(false);
   const [forget, setForget] = useState(false);
   const { tag, calendarConnected: connected } = profile;
+  const sameEmail = address.trim() === profile.email;
+  const verifying = sameEmail && profile.receipts === 'pending' && profile.receiptEmailAvailable;
 
   // Native contact autofill and password-manager extensions can populate
   // several controls together without firing a separate React change event.
@@ -153,11 +163,40 @@ function Preferences({
     )
       return details;
   }
-  function submit(next: 'finish' | 'connectCalendar') {
+  function submit(next: 'finish' | 'connectCalendar' | 'sendReceiptCode') {
     if (!form.current?.reportValidity()) return;
     const details = changes(form.current);
     const save: Request[] = details ? [{ action: 'save', tag, ...details }] : [];
+    if (next === 'sendReceiptCode') {
+      const email = emailField.current?.value.trim();
+      if (!email) {
+        emailField.current?.setCustomValidity('Add your email to receive a code.');
+        emailField.current?.reportValidity();
+        emailField.current?.setCustomValidity('');
+        return;
+      }
+      setAddress(email);
+      void run([...save, { action: next, tag, email }]);
+      return;
+    }
     void run([...save, { action: next, tag }], 'saved');
+  }
+  function verify() {
+    const email = emailField.current?.value.trim();
+    const input = codeField.current;
+    if (!input || !email || email !== profile.email) {
+      emailField.current?.focus();
+      return;
+    }
+    const code = input.value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      input.setCustomValidity('Enter all six digits.');
+      input.reportValidity();
+      input.setCustomValidity('');
+      return;
+    }
+    input.value = '';
+    void run([{ action: 'verifyReceiptCode', tag, email, code }]);
   }
   return (
     <form
@@ -188,7 +227,9 @@ function Preferences({
         <label>
           Email{' '}
           <input
+            ref={emailField}
             name="email"
+            onChange={(e) => setAddress(e.currentTarget.value)}
             type="email"
             maxLength={254}
             autoComplete="email"
@@ -226,6 +267,80 @@ function Preferences({
             details before saving. Hugo never sees your vault or passwords.
           </p>
         </details>
+        {(profile.receiptEmailAvailable || profile.receipts === 'enabled') && (
+          <section className={s.calendar} aria-label="Email receipts">
+            <h2>
+              <Mail aria-hidden /> Email receipts
+              {profile.receipts === 'enabled' && sameEmail && (
+                <span>
+                  <Check />
+                  Verified
+                </span>
+              )}
+            </h2>
+            {profile.receipts === 'enabled' && (
+              <>
+                <p role="status">
+                  {!sameEmail
+                    ? 'Saving a different email turns receipts off. Verify the new address to turn them back on.'
+                    : profile.receiptEmailAvailable
+                      ? 'Hugo will email confirmations for supported bookings.'
+                      : 'Email delivery is temporarily unavailable.'}
+                </p>
+                <button
+                  type="button"
+                  className={s.text}
+                  onClick={() => void run([{ action: 'disableReceipts', tag }])}
+                >
+                  Turn off email receipts
+                </button>
+              </>
+            )}
+            {verifying && (
+              <>
+                <p role="status">
+                  Check {profile.email} for a code. Enter it here within 10 minutes to get future
+                  confirmations by email.
+                </p>
+                <label className={s.pin}>
+                  Email code
+                  <input
+                    ref={codeField}
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoComplete="one-time-code"
+                    placeholder="6 digits"
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        verify();
+                      }
+                    }}
+                  />
+                </label>
+                <button type="button" className={s.text} onClick={verify}>
+                  Verify &amp; turn on receipts
+                </button>
+                <button type="button" className={s.resend} onClick={() => submit('sendReceiptCode')}>
+                  Send again
+                </button>
+              </>
+            )}
+            {profile.receiptEmailAvailable &&
+              !verifying &&
+              (profile.receipts !== 'enabled' || !sameEmail) && (
+                <>
+                  {profile.receipts !== 'enabled' && (
+                    <p>Want a copy of future booking confirmations? Verify the email above first.</p>
+                  )}
+                  <button type="button" className={s.text} onClick={() => submit('sendReceiptCode')}>
+                    Save &amp; send a code <ChevronRight />
+                  </button>
+                </>
+              )}
+          </section>
+        )}
         <section className={s.calendar}>
           <h2>
             <CalendarDays aria-hidden /> Google Calendar{' '}
@@ -266,7 +381,7 @@ function Preferences({
           )}
         </section>
         <button type="submit" className={s.primary}>
-          Save and finish <ArrowRight />
+          {verifying ? 'Finish without email receipts' : 'Save and finish'} <ArrowRight />
         </button>
         {forget ? (
           <div className={s.confirm}>

@@ -14,6 +14,8 @@ const ready = {
   calendar: false,
   calendarAvailable: true,
   calendarConnected: false,
+  receiptEmailAvailable: false,
+  receipts: 'off',
 };
 const finished = { state: 'expired' };
 type Body = { action: string; [name: string]: unknown };
@@ -204,6 +206,64 @@ test.describe('Private setup', () => {
     await expect(page.getByRole('main').getByRole('alert')).toHaveText('Check your number.');
     await expect(page.getByLabel('Phone number')).toHaveValue('555');
     expect(calls.map((c) => c.action)).toEqual(['status', 'save']);
+  });
+
+  test('receipts require a saved address and an explicit email verification, and can be switched off', async ({
+    page,
+  }) => {
+    const email = 'rae@example.org';
+    let current = { ...ready, receiptEmailAvailable: true };
+    const calls = await mock(page, ({ action, code }) => {
+      if (action === 'save') current = { ...current, email };
+      if (action === 'sendReceiptCode') current = { ...current, receipts: 'pending' };
+      if (action === 'verifyReceiptCode') {
+        if (code !== '012345') return { error: 'That code didn’t work.' };
+        current = { ...current, receipts: 'enabled' };
+      }
+      if (action === 'disableReceipts') current = { ...current, receipts: 'off' };
+      return current;
+    });
+    await page.goto('/connect');
+    const receipt = page.getByRole('region', { name: 'Email receipts' });
+    await receipt.getByRole('button', { name: 'Save & send a code' }).click();
+    await expect(page.getByLabel('Email', { exact: true })).toBeFocused();
+    await page.getByLabel('Email', { exact: true }).fill(email);
+    expect(calls).toEqual([{ action: 'status' }]);
+    await receipt.getByRole('button', { name: 'Save & send a code' }).click();
+    await expect(receipt.getByText(/Check rae@example.org/)).toBeVisible();
+    expect(calls.at(-2)).toMatchObject({ action: 'save', tag, email });
+    expect(calls.at(-1)).toEqual({ action: 'sendReceiptCode', tag, email });
+    const pin = page.getByLabel('Email code');
+    await expect(pin).toHaveAttribute('autocomplete', 'one-time-code');
+    await pin.fill('111111');
+    await pin.press('Enter');
+    await expect(page.getByRole('main').getByRole('alert')).toContainText('didn’t work');
+    await expect(pin).toHaveValue('');
+    await pin.fill('012345');
+    await page.getByRole('button', { name: 'Verify & turn on receipts' }).click();
+    await expect(receipt.getByText('Verified')).toBeVisible();
+    expect(calls.at(-1)).toEqual({ action: 'verifyReceiptCode', tag, email, code: '012345' });
+    await expect(pin).toHaveCount(0);
+    await expect(page).toHaveURL(/\/connect$/);
+    await page.getByLabel('Email', { exact: true }).fill('new@example.org');
+    await expect(receipt.getByText('Verified')).toHaveCount(0);
+    await expect(receipt.getByText(/turns receipts off/)).toBeVisible();
+    await expect(receipt.getByRole('button', { name: 'Save & send a code' })).toBeVisible();
+    await receipt.getByRole('button', { name: 'Turn off email receipts' }).click();
+    await expect(receipt.getByRole('button', { name: 'Save & send a code' })).toBeVisible();
+    expect(calls.at(-1)).toEqual({ action: 'disableReceipts', tag });
+    await fits(page);
+  });
+
+  test('saving an email never sends a code automatically', async ({ page }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'finish' ? finished : { ...ready, receiptEmailAvailable: true },
+    );
+    await page.goto('/connect');
+    await page.getByLabel('Email', { exact: true }).fill('new@example.org');
+    await page.getByRole('button', { name: 'Save and finish' }).click();
+    await expect(page.getByRole('heading', { name: 'You’re all set!' })).toBeVisible();
+    expect(calls.map((c) => c.action)).toEqual(['status', 'save', 'finish']);
   });
 
   test('a confirmed calendar is opt-in and server state overrides callback text', async ({ page }) => {

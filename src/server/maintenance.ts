@@ -6,6 +6,13 @@ export async function maintain() {
     await db().query(`DELETE FROM bot_concierge_calls WHERE created_at<now()-interval '24 hours';
       DELETE FROM bot_setup_sessions WHERE expires_at<=now();
       DELETE FROM bot_live_handoffs WHERE expires_at<=now();
+      DELETE FROM bot_receipt_mail_limits WHERE last_sent<=now()-interval '1 hour';
+      DELETE FROM bot_booking_receipts WHERE created_at<=now()-interval '1 hour';
+      UPDATE bot_booking_receipts SET image_key=NULL,image=NULL,image_until=NULL WHERE image_until<=now();
+      UPDATE bot_booking_receipts SET
+        photo=CASE WHEN photo IN ('pending','sending') THEN 'unavailable' ELSE photo END,
+        mail=CASE WHEN mail IN ('pending','sending') THEN 'unavailable' ELSE mail END
+        WHERE created_at<=now()-interval '6 minutes' AND (photo IN ('pending','sending') OR mail IN ('pending','sending'));
       DELETE FROM bot_meta_grants WHERE expires_at<=now();
       DELETE FROM bot_provider_calls WHERE started_at<now()-interval '26 hours';
     DELETE FROM bot_latency WHERE recorded_at<now()-interval '7 days';

@@ -22,6 +22,7 @@ import { suspicious, multipleBookings } from './hugo-safety';
 import { validFormValue } from './request-form';
 import { addSalonEvent } from './salon-calendar';
 import { bookingTimeKey, claimBooking } from './booking-claim';
+import { recordVerifiedBooking, type ReceiptRecorder } from './confirmation-image';
 import type { PoolClient } from 'pg';
 import { enforcementActive } from './enforcement';
 
@@ -498,6 +499,7 @@ export async function finishLinked(
   chat: string,
   stillCurrent: () => Promise<boolean>,
   api = tools,
+  recordReceipt?: ReceiptRecorder,
 ) {
   const t = d.target;
   const stopped = 'I stopped before submitting. Check the time or start again.\n' + direct(t);
@@ -561,8 +563,11 @@ export async function finishLinked(
             receipt.reference +
             '. No real booking or calendar change.'
         : uncertain;
+    // Cal.com describes a host and meeting, not a public business location.
     if (t.kind === 'cal') return 'Booked! ' + label(d) + '. Check your email for the Cal.com invite.';
     const added = d.calendar && (await api.add(actor, t.venue, t.offer!, id, current).catch(() => false));
+    if (dining(t.venue.service) === (t.party !== undefined))
+      await recordVerifiedBooking(recordReceipt, t.venue, t.venue.service, slot.start, t.party);
     return (
       'Booked! ' +
       label(d) +

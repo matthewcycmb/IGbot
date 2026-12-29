@@ -270,6 +270,13 @@
 .calendar button {
   text-align: left;
 }
+.calendar .pin {
+  margin: 12px 0 0;
+}
+.panel .resend {
+  color: var(--sub);
+  margin-left: 14px;
+}
 .calendar .check {
   display: flex;
   align-items: center;

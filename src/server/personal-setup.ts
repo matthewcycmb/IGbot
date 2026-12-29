@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { z } from 'zod';
 import { directMessages, mac, open, origin, seal, token } from './config';
 import { isMetaChat, metaMode } from './meta-config';
 import { metaWelcome } from './meta-client';
@@ -8,12 +9,27 @@ import type { BotReply } from './group-bot';
 export type Preferences = {
   name?: string;
   email?: string;
+  emailReceiptOptIn?: { address: string; verifiedAt: string };
   phone?: string;
   area?: string;
   calendar?: boolean;
   revision: string;
   connection?: { ownerKey: string; id: string };
 };
+const receiptAddress = z.email().max(254);
+// A booking contact alone never authorizes receipts. Changing the address
+// requires a fresh opt-in, including after changing it back to an old one.
+export function verifiedReceiptEmail(profile?: Preferences): string | undefined {
+  const grant = profile?.emailReceiptOptIn;
+  if (
+    grant &&
+    grant.address === profile?.email &&
+    receiptAddress.safeParse(grant.address).success &&
+    z.iso.datetime().safeParse(grant.verifiedAt).success &&
+    Date.parse(grant.verifiedAt) <= Date.now()
+  )
+    return grant.address;
+}
 export function setupEnabled() {
   return (
     process.env.HUGO_PERSONAL_SETUP === '1' &&
@@ -32,6 +48,7 @@ export async function readPreferences(
 }
 export async function savePreferences(c: PoolClient, actor: string, value: Omit<Preferences, 'revision'>) {
   const profile = { ...value, revision: token() };
+  if (profile.emailReceiptOptIn?.address !== profile.email) delete profile.emailReceiptOptIn;
   await c.query(
     `INSERT INTO bot_customer_profiles(actor_key,preferences) VALUES($1,$2)
     ON CONFLICT(actor_key) DO UPDATE SET preferences=excluded.preferences,updated_at=now()`,

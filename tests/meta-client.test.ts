@@ -678,3 +678,109 @@ test('warming a booking resolves only its directory entry and still checks fresh
   );
   assert.equal(messages.at(-1)?.text, 'cancel');
 });
+
+const confirmationPath = '/api/hugo-confirmation/' + ('A_b-'.repeat(10) + '36w') + '.png';
+const confirmationImage = setupOrigin + confirmationPath;
+for (const login of ['unified', 'instagram']) {
+  test(
+    'private confirmation image uses a single metered ' +
+      login +
+      ' send, without text or a reusable attachment',
+    async (t) => {
+      process.env.META_LOGIN = login;
+      process.env.APP_ORIGIN = setupOrigin + '/';
+      const { client, calls, routes } = fixture(t, receipt);
+      assert.deepEqual(await client.sendPhoto(peer, confirmationImage, active), { id: receipt.message_id });
+      assert.deepEqual(routes, [metaRoutes.send]);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].method, 'POST');
+      assert.equal(new URL(calls[0].url).pathname, '/v27.0/' + account + '/messages');
+      assert.equal(new URL(calls[0].url).search, '');
+      assert.deepEqual(await calls[0].json(), {
+        recipient: { id: peer },
+        message: { attachment: { type: 'image', payload: { url: confirmationImage } } },
+      });
+    },
+  );
+}
+test('private confirmation photos accept only a same-app opaque PNG, a valid recipient and a current messaging window', async (t) => {
+  const { client, calls, routes } = fixture(t);
+  for (const base of [
+    'http://hugo.example',
+    setupOrigin + '/other',
+    'https://name@hugo.example',
+    setupOrigin + '?',
+  ]) {
+    process.env.APP_ORIGIN = base;
+    await assert.rejects(client.sendPhoto(peer, base + confirmationPath, active), error('configuration'));
+  }
+  process.env.APP_ORIGIN = setupOrigin;
+  for (const url of [
+    'https://other.example' + confirmationPath,
+    setupOrigin + '@other.example' + confirmationPath,
+    setupOrigin + '/public/..' + confirmationPath,
+    confirmationImage.replace('confirmation', 'profile'),
+    confirmationImage.replace('A_b-', '%2F_'),
+    confirmationImage.replace('A_b-', 'AAB'),
+    confirmationImage.replace('A_b-', 'AAbcd'),
+    confirmationImage.replace('.png', '.jpg'),
+    confirmationImage + '?secret=value',
+    confirmationImage + '#',
+    confirmationImage + '\n',
+  ])
+    await assert.rejects(client.sendPhoto(peer, url, active), error('invalid'));
+  for (const destination of [account, 'bad', ''])
+    await assert.rejects(client.sendPhoto(destination, confirmationImage, active), error('invalid'));
+  for (const at of [new Date(NaN), new Date(Date.now() - 86400000), new Date(Date.now() + 30000)])
+    await assert.rejects(client.sendPhoto(peer, confirmationImage, at), error('window'));
+  assert.deepEqual(routes, []);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const delayed = new MetaClient(async (_route, dispatch) => {
+    now += 86400000;
+    return dispatch();
+  });
+  await assert.rejects(delayed.sendPhoto(peer, confirmationImage, new Date(start)), error('window'));
+  assert.equal(calls.length, 0);
+});
+test('uncertain image receipt, rejection and network failure cannot leak a URL or trigger another dispatch', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const { client, calls } = fixture(
+    t,
+    { ...receipt, recipient_id: '111' },
+    { recipient_id: peer },
+    badTemplate(),
+    new Error(confirmationImage),
+    Response.json({ error: { code: 368, message: confirmationImage } }, { status: 400 }),
+  );
+  for (const kind of ['unavailable', 'unavailable', 'invalid', 'unavailable', 'restriction'] as const) {
+    const before = calls.length;
+    await assert.rejects(
+      client.sendPhoto(peer, confirmationImage, active),
+      (e) => error(kind)(e) && !String(e).includes(confirmationImage),
+    );
+    assert.equal(calls.length, before + 1);
+  }
+});
+test('private attachment URLs never enter recovered sender text', async (t) => {
+  const { client } = fixture(t, idRow, {
+    id: chatId,
+    messages: {
+      data: [
+        { ...outgoing, id: 'photo', message: confirmationImage },
+        {
+          ...outgoing,
+          id: 'attachment',
+          message: null,
+          attachments: [{ type: 'image', payload: { url: confirmationImage } }],
+        },
+        incoming,
+      ],
+    },
+  });
+  const messages = await client.history(peer);
+  assert.equal(messages.length, 3);
+  assert(!JSON.stringify(messages).includes(confirmationPath));
+  assert(messages.every((m) => (m.self ? m.text === '' : m.text === incoming.message)));
+});

@@ -13,17 +13,33 @@ import {
   readPreferences,
   savePreferences,
   setupEnabled,
+  verifiedReceiptEmail,
   type Preferences,
 } from '../../../server/personal-setup';
+import { receiptEmailAvailable, sendReceiptCode } from '../../../server/receipt-email';
+import {
+  beginReceiptCode,
+  consumeReceiptCode,
+  deliveredReceiptCode,
+  pendingReceiptCode,
+} from '../../../server/receipt-email-optin';
 import { validFormValue } from '../../../server/request-form';
 import type { PoolClient } from 'pg';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const secret = z.string().regex(/^[\w-]{43}$/);
+const receiptFields = { tag: secret, email: z.email().max(254) };
 const commands = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('begin'), token: secret }),
   z.strictObject({ action: z.literal('status'), tag: secret.optional() }),
+  z.strictObject({ action: z.literal('sendReceiptCode'), ...receiptFields }),
+  z.strictObject({
+    action: z.literal('verifyReceiptCode'),
+    ...receiptFields,
+    code: z.string().regex(/^\d{6}$/),
+  }),
+  z.strictObject({ action: z.literal('disableReceipts'), tag: secret }),
   z.strictObject({
     action: z.literal('save'),
     tag: secret,
@@ -97,7 +113,13 @@ async function session(c: PoolClient, key: string): Promise<Session | undefined>
     )
   ).rows[0];
 }
-function ready(key: string, p?: Preferences) {
+async function ready(c: PoolClient, key: string, p?: Preferences) {
+  const available = receiptEmailAvailable();
+  const receipts = verifiedReceiptEmail(p)
+    ? 'enabled'
+    : available && p?.email && (await pendingReceiptCode(c, key, p))
+      ? 'pending'
+      : 'off';
   return send({
     state: 'ready',
     tag: tag(key),
@@ -108,6 +130,8 @@ function ready(key: string, p?: Preferences) {
     calendar: !!p?.calendar,
     calendarConnected: !!p?.connection,
     calendarAvailable: calendarAvailable(),
+    receiptEmailAvailable: available,
+    receipts,
   });
 }
 async function readBody(req: Request) {
@@ -139,6 +163,27 @@ async function withProfile<T>(key: string, fn: (c: PoolClient, s: Session, p?: P
     if (!s?.verified) return;
     return fn(c, s, await readPreferences(c, s.actor_key));
   });
+}
+async function requestReceiptCode(key: string, email: string) {
+  if (!receiptEmailAvailable()) return send(unavailable, 503);
+  const reservation = await withProfile(key, async (c, s, p) => {
+    if (!p || p.email !== email || verifiedReceiptEmail(p)) return 'changed';
+    return (await beginReceiptCode(c, s.actor_key, key, p)) ?? 'limited';
+  });
+  if (!reservation) return send(expired);
+  if (reservation === 'changed') return send(invalid, 409);
+  if (reservation === 'limited') return send({ error: 'Please wait before requesting another code.' }, 429);
+  // The sole permitted recipient is the verified session's saved address.
+  // The provider receives a challenge only. No booking details go to it yet.
+  if (!(await sendReceiptCode(email, reservation.code)))
+    return send({ error: 'I couldn’t send a code. Check your email address and try again later.' }, 503);
+  return (
+    (await withProfile(key, async (c, _s, p) => {
+      if (!p || p.email !== email || !(await deliveredReceiptCode(c, key, p, reservation)))
+        return send(invalid, 409);
+      return ready(c, key, p);
+    })) ?? send(expired)
+  );
 }
 async function connect(key: string) {
   if (!calendarAvailable()) return send(unavailable, 503);
@@ -212,6 +257,7 @@ async function remove(key: string, forget: boolean) {
       }
       await c.query('UPDATE bot_setup_sessions SET link_attempt=NULL WHERE browser_key=$1', [key]);
       return ready(
+        c,
         key,
         p
           ? await savePreferences(c, s.actor_key, { ...p, connection: undefined, calendar: false })
@@ -235,6 +281,7 @@ export async function POST(req: Request) {
     if (body.action === 'begin') return await begin(body.token);
     const key = browser(req);
     if (!key || (body.tag && body.tag !== tag(key))) return send(expired);
+    if (body.action === 'sendReceiptCode') return await requestReceiptCode(key, body.email);
     if (body.action === 'connectCalendar') {
       if (/Instagram|FBAN|FBAV/i.test(req.headers.get('user-agent') ?? ''))
         return send({ error: 'Open setup in Safari or Chrome to link Google Calendar.' }, 400);
@@ -255,7 +302,28 @@ export async function POST(req: Request) {
           : send(invalid, 403);
       const actor = s.actor_key;
       const profile = await readPreferences(c, actor);
-      if (body.action === 'status') return ready(key, profile);
+      if (body.action === 'status') return ready(c, key, profile);
+      if (body.action === 'disableReceipts') {
+        if (!profile) return ready(c, key);
+        return ready(c, key, await savePreferences(c, actor, { ...profile, emailReceiptOptIn: undefined }));
+      }
+      if (body.action === 'verifyReceiptCode') {
+        if (
+          !receiptEmailAvailable() ||
+          !profile ||
+          profile.email !== body.email ||
+          !(await consumeReceiptCode(c, key, profile, body.code))
+        )
+          return send({ error: 'That code didn’t work. Check your email or request a new code.' }, 400);
+        return ready(
+          c,
+          key,
+          await savePreferences(c, actor, {
+            ...profile,
+            emailReceiptOptIn: { address: body.email, verifiedAt: new Date().toISOString() },
+          }),
+        );
+      }
       if (body.action !== 'save') return send(unavailable, 503);
       // A tab opened before email was supported may still be in use. Only
       // an explicitly emptied field should remove a saved address.
@@ -275,10 +343,12 @@ export async function POST(req: Request) {
       )
         return send(invalid, 400);
       return ready(
+        c,
         key,
         await savePreferences(c, actor, {
           name: name || undefined,
           email: email || undefined,
+          emailReceiptOptIn: email === profile?.email ? profile?.emailReceiptOptIn : undefined,
           area: area || undefined,
           phone: phone ? '+1' + digits : undefined,
           calendar,

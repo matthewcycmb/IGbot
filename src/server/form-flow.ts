@@ -76,7 +76,15 @@ import { botHandle, directMessages, mac, open, scope, seal } from './config';
 import { addressedText } from './bot-address';
 import { privateDetails } from './action-intent';
 import { multipleBookings, suspicious } from './hugo-safety';
-import { bigWayAnswer, isBigWay, isBranchQuestion, branchSelection } from './big-way';
+import { recordVerifiedBooking, type ReceiptRecorder } from './confirmation-image';
+import {
+  bigWayBranches,
+  branchURL,
+  bigWayAnswer,
+  isBigWay,
+  isBranchQuestion,
+  branchSelection,
+} from './big-way';
 import { actionInstruction } from './computer-request';
 import { admitBrowser, browserLimitReply } from './computer-use';
 import { bookingPageURL, inspectBookingPage } from './booking-page';
@@ -783,6 +791,32 @@ export async function formTurn(
       };
     }
     if (pickupRequest(text, actor)) return (await admit()) ? pickup() : null;
+    // This fixed private probe reads the real branch. It has no submission
+    // capability, contact input, payment path or customer email destination.
+    if (allowedTestChat(t.id) && /^(?:hugo[ ,]+)?test big way receipt for 4[.!]?$/i.test(text)) {
+      if (!(await admit())) return null;
+      const branch = bigWayBranches.find((b) => b[2] === 5065)!;
+      const url = branchURL(branch);
+      if (!enabledBranch(url)) return safeReply('Big Way is offline. No one joined the waitlist.');
+      if (!(await admitBrowser(t, actor))) return safeReply(await browserLimitReply(t, actor));
+      return {
+        sources: [],
+        run: async () => {
+          const preview = await (
+            await waitlistBrowser(transport)
+          )
+            .inspectSnappy(url, branch[1])
+            .catch(() => undefined);
+          return async () =>
+            preview?.fingerprint && allowedTestChat(t.id) && enabledBranch(url)
+              ? {
+                  ...safeReply('Big Way Coquitlam · party of 4. Test only. No one joined the waitlist.'),
+                  receiptPreview: true,
+                }
+              : safeReply('I couldn’t verify the Big Way page. No one joined the waitlist.');
+        },
+      };
+    }
     const test = beginTestOrder(m.text, t.id);
     if (test) return (await admit()) ? persistLink(c, test) : null;
     const product = productLink(text);
@@ -1169,6 +1203,7 @@ export async function checkedFormReply(
   marker: NonNullable<BotReply['form']>,
   recent: RemoteMessage[],
   transport?: FormTransport,
+  recordReceipt?: ReceiptRecorder,
 ): Promise<boolean | string | { text: string; appointment: Appointment }> {
   if (
     !marker.sender ||
@@ -1273,7 +1308,7 @@ export async function checkedFormReply(
       (await beforeFill()) &&
       (!d.profileRevision || (await readPreferences(c, actor))?.revision === d.profileRevision);
     if (d.profileRevision && !(await stillApproved())) return clear(profileChanged);
-    return clear(await finishLinked(d, row.id, actor, t.id, stillApproved, transport?.linked));
+    return clear(await finishLinked(d, row.id, actor, t.id, stillApproved, transport?.linked, recordReceipt));
   }
   const stillCurrent = async () =>
     (await beforeFill()) && (!d.saved || (await readPreferences(c, actor))?.revision === d.saved.revision);
@@ -1309,7 +1344,9 @@ export async function checkedFormReply(
         ),
       );
     }
-    return clear(await finishSalonBooking(d, row.id, actor, t, stillCurrent, transport?.salon));
+    return clear(
+      await finishSalonBooking(d, row.id, actor, t, stillCurrent, transport?.salon, recordReceipt),
+    );
   }
   if (d.snappy) {
     // A number can arrive before the rest of the details. Bind it to
@@ -1343,12 +1380,21 @@ export async function checkedFormReply(
       { kind: 'mobile-after-notice', promptId: proof.id },
       beforeFill,
     );
-    if (status === 'unknown')
+    if (status !== 'confirmed' && status !== 'failed')
       return clear(
         'I couldn’t verify the result. Check your texts or ask ' + d.spec.label + ' before joining again.',
       );
     if (status === 'failed')
       return clear('I stopped before joining. You can finish on Snappy.\n' + d.spec.url);
+    const branch = enabledBranch(d.spec.url);
+    if (branch)
+      recordReceipt?.({
+        kind: 'snappy',
+        storeId: branch[2],
+        partySize: Number(d.values.partySize),
+        practice: false,
+        confirmedAt: new Date().toISOString(),
+      });
     return clear(
       'You’re on the waitlist at ' + d.spec.label + ' for ' + d.values.partySize + '. Watch for their text.',
     );
@@ -1391,6 +1437,15 @@ export async function checkedFormReply(
       'I didn’t send this one. There may be an earlier request for that time. Check with the venue before trying again.',
     );
   if (status === 'failed') return clear('I couldn’t verify the form again. Nothing was sent.\n' + d.spec.url);
+  if (startsAt && status === 'confirmed' && d.spec.savedDetailsFor) {
+    await recordVerifiedBooking(
+      recordReceipt,
+      { name: label, area: undefined, timeZone },
+      button === 'Reserve' ? 'Reservation' : 'Appointment',
+      startsAt,
+      d.values.partySize ? Number(d.values.partySize) : undefined,
+    );
+  }
   const text = formSummary(d);
   await remove(c, row.id);
   if (t.is_group && startsAt)

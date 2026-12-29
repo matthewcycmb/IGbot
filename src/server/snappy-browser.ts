@@ -4,6 +4,7 @@ import { enabledBranch } from './waitlist';
 import { tableBrowser } from './table-browser';
 import { createComputerChrome } from './computer-chrome';
 import { validFormValue, type FormValues } from './request-form';
+import { bookingReference } from './salon-types';
 
 type Preview = { fingerprint: string; waiting?: number };
 type Outcome = 'failed' | 'unknown' | 'confirmed';
@@ -155,14 +156,32 @@ function verification(request: Request) {
   );
 }
 
+// The site uses numeric and decimal-string IDs. Never coerce an array,
+// boolean or object into evidence of the approved branch or party.
+const matchesNumber = (value: unknown, expected: string) => value === expected || value === Number(expected);
+
+export function confirmedSnappyReceipt(value: unknown, store: string, party: string) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  return (
+    result.status === 'ACTIVE' &&
+    (result.success === undefined || result.success === true) &&
+    result.error == null &&
+    bookingReference(result.myLineupCode) &&
+    bookingReference(result.myUuId) &&
+    matchesNumber(result.numberOfGuests, party) &&
+    (!Object.hasOwn(result, 'storeId') || matchesNumber(result.storeId, store))
+  );
+}
+
 function sameRequest(request: Request, id: string, approval: Approval) {
   const body = request.postDataJSON();
   return (
     request.headers().storeid === id &&
-    String(body.storeId) === id &&
+    matchesNumber(body.storeId, id) &&
     body.customerName === approval.name &&
     body.telephone === '+1' + approval.phone &&
-    String(body.numberOfGuests) === approval.party &&
+    matchesNumber(body.numberOfGuests, approval.party) &&
     !body.email &&
     !body.noSms &&
     !body.cpAdditionalRequest &&
@@ -275,14 +294,10 @@ async function session(url: string, street: string, approval?: Approval): Promis
         }
         const bytes = Buffer.concat(chunks);
         if (post) {
-          const result = JSON.parse(bytes.toString());
           confirmed =
-            result.status === 'ACTIVE' &&
-            typeof result.myLineupCode === 'string' &&
-            !!result.myLineupCode &&
-            typeof result.myUuId === 'string' &&
-            !!result.myUuId &&
-            String(result.numberOfGuests) === approval?.party;
+            !!approval &&
+            /^application\/json\b/i.test(response.headers.get('content-type') ?? '') &&
+            confirmedSnappyReceipt(JSON.parse(bytes.toString()), id, approval.party);
           finished = true;
           return await route.abort();
         }

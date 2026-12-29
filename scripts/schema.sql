@@ -324,3 +324,19 @@ CREATE TABLE IF NOT EXISTS bot_live_handoffs (
   expires_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_live_handoffs_expiry ON bot_live_handoffs(expires_at);
+
+-- BEGIN HUGO RECEIPTS
+-- Additive migration for the dedicated bot. Also used by the offline test schemas.
+CREATE TABLE IF NOT EXISTS bot_booking_receipts (
+  id text PRIMARY KEY, chat_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  payload bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  photo text NOT NULL CHECK (photo IN ('pending','sending','sent','unavailable','skipped')),
+  mail text NOT NULL CHECK (mail IN ('pending','sending','sent','unavailable','skipped')),
+  image_key text UNIQUE, image_until timestamptz, image bytea
+);
+CREATE INDEX IF NOT EXISTS booking_receipt_pending ON bot_booking_receipts(created_at)
+  WHERE photo='pending' OR mail='pending';
+CREATE TABLE IF NOT EXISTS bot_receipt_mail_limits (
+  bucket text PRIMARY KEY, starts timestamptz NOT NULL, last_sent timestamptz NOT NULL, used integer NOT NULL
+);
+-- END HUGO RECEIPTS

@@ -146,14 +146,18 @@ export function fitsMetaText(text: string) {
   return text.trim().length > 0 && Buffer.byteLength(text, 'utf8') <= 1000;
 }
 
+function publicOrigin() {
+  const base = origin();
+  const site = URL.parse(base);
+  if (!site || site.protocol !== 'https:' || site.origin !== base) throw new MetaError('configuration');
+  return base;
+}
+
 // This token comes from sealed delivery metadata, never the wording of a DM.
 // Only put it in the URL fragment, so HTTP request paths and logs omit it.
 function setupMessages(token: string) {
   if (!/^[\w-]{43}$/.test(token)) throw new MetaError('invalid');
-  const base = origin();
-  const site = URL.parse(base);
-  if (!site || site.protocol !== 'https:' || site.origin !== base) throw new MetaError('configuration');
-  const url = base + '/connect#' + token;
+  const url = publicOrigin() + '/connect#' + token;
   const text = setupPrefix + url;
   if (!fitsMetaText(text)) throw new MetaError('configuration');
   return {
@@ -410,9 +414,11 @@ export class MetaClient {
           // The fallback URL is a capability. Keep the same safe wording as
           // the sealed delivery digest if an old send returns via recovery.
           text:
-            self && (m.message?.startsWith(setupPrefix) || /\/connect#[\w-]{43}/.test(m.message ?? ''))
-              ? metaWelcome
-              : (m.message ?? ''),
+            self && /\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(m.message ?? '')
+              ? ''
+              : self && (m.message?.startsWith(setupPrefix) || /\/connect#[\w-]{43}/.test(m.message ?? ''))
+                ? metaWelcome
+                : (m.message ?? ''),
           self,
           ...(m.reply_to && { replyTo: m.reply_to.mid }),
         };
@@ -438,6 +444,42 @@ export class MetaClient {
     );
   }
 
+  // Every physical send uses the same metered route. Check the private
+  // message window both before admission and immediately before HTTP.
+  private async sendMessage(recipientId: string, lastInboundAt: Date, message: object, replyTo?: string) {
+    this.checkPeer(recipientId);
+    const since = lastInboundAt?.getTime();
+    const withinWindow = () => {
+      const age = Date.now() - since;
+      if (!(age >= 0 && age < metaWindowMs)) throw new MetaError('window');
+    };
+    withinWindow();
+    const data = await this.request(
+      metaRoutes.send,
+      this.accountId + '/messages',
+      { recipient: { id: recipientId }, message, ...(replyTo && { reply_to: { mid: replyTo } }) },
+      withinWindow,
+    );
+    const result = receipt.safeParse(data).data;
+    if (!result || result.recipient_id !== recipientId) throw new MetaError('unavailable');
+    return { id: result.message_id };
+  }
+
+  // A short-lived Hugo-rendered PNG only. Never let a merchant or a model
+  // choose the fetch destination. No reusable media, caption or fallback URL.
+  async sendPhoto(recipientId: string, image: string, lastInboundAt: Date) {
+    const prefix = publicOrigin() + '/api/hugo-confirmation/';
+    if (
+      typeof image !== 'string' ||
+      !image.startsWith(prefix) ||
+      !/^[\w-]{43}\.png$/.test(image.slice(prefix.length))
+    )
+      throw new MetaError('invalid');
+    return this.sendMessage(recipientId, lastInboundAt, {
+      attachment: { type: 'image', payload: { url: image } },
+    });
+  }
+
   async send(
     recipientId: string,
     text: string,
@@ -446,38 +488,20 @@ export class MetaClient {
     setupToken?: string,
     plainSetupLink = false,
   ) {
-    this.checkPeer(recipientId);
     if (!fitsMetaText(text) || (replyTo !== undefined && !mid.safeParse(replyTo).success))
       throw new MetaError('invalid');
-    const since = lastInboundAt?.getTime();
-    const withinWindow = () => {
-      const age = Date.now() - since;
-      if (!(age >= 0 && age < metaWindowMs)) throw new MetaError('window');
-    };
-    withinWindow();
-    const sendMessage = (message: object) =>
-      this.request(
-        metaRoutes.send,
-        this.accountId + '/messages',
-        { recipient: { id: recipientId }, message, ...(replyTo && { reply_to: { mid: replyTo } }) },
-        withinWindow,
-      );
-    let data: unknown;
     if (setupToken !== undefined || plainSetupLink) {
       if (!setupToken || text !== metaWelcome || replyTo !== undefined) throw new MetaError('invalid');
       const { plain, buttons } = setupMessages(setupToken);
       // Instagram Web does not render button templates. A typed request for
       // a setup link goes straight to the same private URL in plain text.
       try {
-        data = await sendMessage(plainSetupLink ? plain : buttons);
+        return await this.sendMessage(recipientId, lastInboundAt, plainSetupLink ? plain : buttons);
       } catch (error) {
         if (plainSetupLink || !(error instanceof ButtonRejected)) throw error;
-        withinWindow();
-        data = await sendMessage(plain);
+        return this.sendMessage(recipientId, lastInboundAt, plain);
       }
-    } else data = await sendMessage({ text });
-    const result = receipt.safeParse(data).data;
-    if (!result || result.recipient_id !== recipientId) throw new MetaError('unavailable');
-    return { id: result.message_id };
+    }
+    return this.sendMessage(recipientId, lastInboundAt, { text }, replyTo);
   }
 }

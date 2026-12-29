@@ -73,6 +73,7 @@ export type BotReply = {
   issue?: TaskReason;
   setupToken?: string;
   plainSetupLink?: boolean;
+  receiptPreview?: true;
   text: string;
   quoteId: string;
   sourceAt?: string;

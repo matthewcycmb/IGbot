@@ -1,3 +1,6 @@
+import { queueConfirmation, deliverConfirmation } from './booking-receipts';
+import type { ConfirmationImage } from './confirmation-image';
+import { allowedTestChat } from './practice-order';
 import type { FollowUpTarget } from './late-reply';
 import { isTaskReason, recordTaskReport, reportTaskFailure } from './task-reports';
 import { appointmentPlan, withAppointment } from './appointment-plan';
@@ -222,6 +225,7 @@ export async function deliverNext(
   onQuestion?: (target: FollowUpTarget) => void,
   signals?: { waitingForReceipt: () => void; waitedForCapacity: () => void },
 ) {
+  let confirmationId: string | undefined;
   let question: FollowUpTarget | undefined;
   const d = await claim();
   if (!d) return false;
@@ -354,6 +358,7 @@ export async function deliverNext(
           d.kind === 'reply' &&
           reply &&
           !reply.form &&
+          !reply.receiptPreview &&
           !reply.setupToken &&
           !reply.pin &&
           !reply.reminderDueAt &&
@@ -510,6 +515,21 @@ export async function deliverNext(
         if (row.bot_approved && (await enforcementActive())) return finish('cancelled');
         let appointment = reply?.appointment;
         let issue = reply?.issue;
+        let details: ConfirmationImage | undefined;
+        const record = (data: ConfirmationImage) => {
+          if (!data.practice) details = data;
+        };
+        if (reply?.receiptPreview) {
+          if (!recipient || !allowedTestChat(row.id) || reply.form || o.interrupted)
+            return finish('cancelled');
+          details = {
+            kind: 'snappy',
+            storeId: 5065,
+            partySize: 4,
+            practice: true,
+            confirmedAt: new Date().toISOString(),
+          };
+        }
         if (reply?.form) {
           if (o.interrupted) return finish('cancelled');
           const result = unverifiableForm
@@ -517,7 +537,15 @@ export async function deliverNext(
               'i couldn’t verify this chat, so i didn’t submit anything. send the request again to retry.'
             : meta && !reply.form.submit
               ? await checkedMetaFormQuestion(c, row, d.plan_id, reply.form, reply.text)
-              : await checkedFormReply(c, row, d.plan_id, reply.form, recent, transport);
+              : await checkedFormReply(
+                  c,
+                  row,
+                  d.plan_id,
+                  reply.form,
+                  recent,
+                  transport,
+                  recipient ? record : undefined,
+                );
           if (!result) return finish('cancelled');
           if (result !== true) {
             if (typeof result !== 'string') {
@@ -527,6 +555,15 @@ export async function deliverNext(
             text = chatVoice(typeof result === 'string' ? result : result.text);
             digest = mac('outbound', text);
           }
+        }
+        if (details && recipient && (reply?.form?.submit || reply?.receiptPreview)) {
+          confirmationId = await queueConfirmation(
+            c,
+            row.id,
+            recipient.id,
+            reply.form?.id ?? d.plan_id,
+            details,
+          );
         }
         // Turn a verified group receipt itself into the heart prompt. Keep
         // private bookings in their originating DM and never send a second copy.
@@ -782,6 +819,10 @@ export async function deliverNext(
     return false;
   }
   if (question) onQuestion?.(question);
+  if (confirmationId) {
+    signals?.waitingForReceipt();
+    await deliverConfirmation(confirmationId);
+  }
   if (prepareBooking) {
     // The prompt has been sent and committed. Release the inbound worker and
     // all DB locks before resolving the short-lived directory hint.

@@ -69,6 +69,21 @@ export const hugoGuides: Record<string, Guide> = {
         'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number, email and city to use on supported bookings. Using Autofill here shares only the fields you save and does not give Hugo access to a password manager. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or add a supported booking to your calendar. You can also choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
       ],
       [
+        'Confirmation images in private chats',
+        'After verifying a supported booking or waitlist entry, Hugo may send a summary image in your private Instagram chat. It can show the business, location, service, local time and party size. Hugo leaves out your name, contact details and booking reference. Meta gets the image through a temporary link. Anyone with that link can view it for up to five minutes. The image in Instagram may remain after the link expires.',
+      ],
+      [
+        'Optional email receipts',
+        <>
+          Saving a booking email alone leaves receipts off. If you request a code, Resend receives your
+          address and sends the code. Enter it on the setup page within ten minutes to turn on receipts for
+          future supported bookings and waitlist entries. Resend then handles delivery of the summary and
+          image to your verified address. To stop these emails, DM Hugo <strong>setup link</strong>, verify
+          your browser and choose <strong>Turn off email receipts</strong>. Changing your saved address also
+          turns them off. Businesses may send their own confirmations.
+        </>,
+      ],
+      [
         'Haircut appointments',
         'Hugo can check public appointment listings using Browserbase and Stagehand. Looking up an opening does not require your name or phone number. When you supply the requested details or approve a specific offer that uses your saved details, Hugo can send them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
       ],
@@ -102,9 +117,11 @@ export const hugoGuides: Record<string, Guide> = {
           Recent chat context is encrypted and expires about 24 hours after its last update. Tasks expire
           after a day. We keep plans for seven days after the event. Scheduled reminder text stays encrypted
           until delivery, cancellation or expiry. Private form drafts expire after ten minutes and other
-          unsubmitted requests after a day. Submitted requests and receipts are kept for up to seven days
-          after their latest update. Hugo clears the encrypted call request when processing finishes. Routine
-          cleanup removes call queue records older than 24 hours.
+          unsubmitted requests after a day. We keep submitted requests and merchant receipts for up to seven
+          days after their latest update. Routine cleanup removes separate image delivery records and
+          encrypted summary details after about an hour. To limit email requests, Hugo uses hourly counters
+          keyed by a hash of your email address. Hugo clears the encrypted call request when processing
+          finishes. Routine cleanup removes call queue records older than 24 hours.
         </>,
       ],
       [
@@ -148,7 +165,7 @@ export const hugoGuides: Record<string, Guide> = {
       ],
       [
         'Copies outside Hugo',
-        'Deleting Hugo’s records does not remove messages from Instagram, copies saved by other participants or reminders imported into a calendar. Manage those copies in the relevant app. Contact the business directly about data it received for a booking or order.',
+        'Deleting Hugo’s records does not remove messages or images from Instagram, receipts in your email, copies saved by other participants or reminders imported into a calendar. Manage those copies in the relevant app. Contact the business directly about data it received for a booking or order.',
       ],
     ],
     related: 'privacy-policy',
