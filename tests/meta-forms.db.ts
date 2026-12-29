@@ -10,6 +10,7 @@ import { deliverNext } from '../src/server/deliver';
 import { checkedMetaFormQuestion, clearMetaFormAttempt } from '../src/server/form-flow';
 import type { BotReply } from '../src/server/group-bot';
 import type { SalonTools } from '../src/server/salon-flow';
+import { BrowserCapacityError } from '../src/server/table-browser';
 import { metaBinding, metaChatId } from '../src/server/meta-config';
 import { savePreferences } from '../src/server/personal-setup';
 import { addSalonEvent, salonCalendarOwner } from '../src/server/salon-calendar';
@@ -1134,6 +1135,26 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       await noDraft();
     },
   );
+  await t.test(
+    'browser capacity is distinct from a sold-out calendar before a quote or a submission',
+    async () => {
+      const blocked = async (): Promise<never> => {
+        throw new BrowserCapacityError();
+      };
+      const query = await reset();
+      query.tools.find = blocked;
+      assert.match(await turn(start + ' in Coquitlam'), /browser’s busy.*Nothing booked/);
+      assert.deepEqual(query.writes, []);
+      await noDraft();
+      const submit = await reset();
+      submit.tools.book = blocked;
+      assert.match(await turn(start + ' in Coquitlam and add it to my calendar'), /name and number/);
+      assert.match(await turn(contact), /browser’s busy.*Nothing booked/);
+      assert.deepEqual(submit.calendars, []);
+      assert.deepEqual(submit.writes, []);
+      await noDraft();
+    },
+  );
   await t.test('a public calendar can report availability, never take contact details or book', async () => {
     const { tools, writes } = await reset();
     process.env.HUGO_SALON_SETMORE = '1';
@@ -1365,6 +1386,66 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       assert.equal(page.posts[0].get('name'), profile.name);
       assert.equal(page.posts[0].get('phone'), profile.phone);
       assert.equal(page.posts[0].get('time'), '18:00');
+      await noDraft();
+    }
+  });
+  await t.test(
+    'new requests for the same slot after a confirmed or uncertain form cannot book twice',
+    async () => {
+      for (const table of [true, false]) {
+        const { page } = await ordinaryBooking(table);
+        const request = table
+          ? 'reserve a table at Sample Cafe for two tomorrow at '
+          : 'book an appointment at Sample Studio tomorrow at ';
+        page.verified = table;
+        assert.match(await turn(request + '3pm'), /3pm.*Works for u\?/);
+        assert.match(await turn('yes'), table ? /is confirmed/i : /receipt.*before trying again/i);
+        page.verified = true;
+        // Isolate the one-second Graph read throttle from the durable booking guard.
+        await db().query('DELETE FROM bot_provider_calls');
+        assert.match(await turn(request + '3pm'), /3pm.*Works for u\?/);
+        const retry = await turn('yes');
+        assert.match(retry, /earlier request.*check with the venue/i);
+        assert.doesNotMatch(retry, /confirmed|cancelled|https:/i);
+        assert.equal(page.posts.length, 1);
+        await db().query('DELETE FROM bot_provider_calls');
+        assert.match(await turn(request + '4pm'), /4pm.*Works for u\?/);
+        assert.match(await turn('yes'), /is confirmed.*4pm/i);
+        assert.deepEqual(
+          page.posts.map((body) => body.get('time')),
+          ['15:00', '16:00'],
+        );
+        await noDraft();
+      }
+    },
+  );
+  await t.test('cancelling a draft never claims to cancel a merchant booking', async () => {
+    const request = 'book an appointment at Sample Studio tomorrow at 3pm';
+    for (const stage of ['draft', 'pending', 'interrupted']) {
+      const { page } = await ordinaryBooking();
+      assert.match(await turn(request), /Works for u\?/);
+      if (stage !== 'draft') {
+        const source = 'approval-' + ++sequence;
+        await receive(source, 'yes');
+        if (stage === 'interrupted') {
+          const result = await db().query(
+            "UPDATE deliveries SET status='unavailable',attempted_at=now() WHERE plan_id=$1 AND kind='reply'",
+            [source],
+          );
+          assert.equal(result.rowCount, 1);
+        }
+      }
+      const before = replies.length;
+      await receive('stop-' + ++sequence, 'cancel my booking');
+      if (stage === 'pending') assert(await deliverNext(api, undefined, browser));
+      await deliver();
+      assert.equal(replies.length, before + 1);
+      const answer = replies.at(-1)!;
+      if (stage === 'interrupted') {
+        assert.match(answer, /can’t verify.*check with the venue/i);
+        assert.doesNotMatch(answer, /cancelled|nothing booked|nothing sent/i);
+      } else assert.match(answer, /cancelled the draft/i);
+      assert.equal(page.posts.length, 0);
       await noDraft();
     }
   });

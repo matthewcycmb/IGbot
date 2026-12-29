@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
 import type { ChromiumBrowser } from 'playwright';
-import { tableBrowser } from '../src/server/table-browser';
+import { BrowserCapacityError, tableBrowser } from '../src/server/table-browser';
 
 const projectId = 'bb33d8b7-c66a-4a97-872b-65bf26f0abf3';
 const id = '1282758f-be9e-4754-89ca-b728a052b92c';
@@ -106,6 +106,25 @@ test('remote browsing is opt-in, explicit and requires private, validated settin
     { NODE_TLS_REJECT_UNAUTHORIZED: '0' },
   ])
     assert.equal(tableBrowser({ ...config, ...invalid }), undefined);
+});
+
+test('a busy remote browser reports capacity without leaking the upstream body or retrying', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ message: 'private-provider-data' }, { status: 429 }),
+  );
+  const engine = tableBrowser(config, {
+    async connectOverCDP() {
+      throw Error('Unexpected session');
+    },
+    async launch() {
+      throw Error('Unexpected local fallback');
+    },
+  })!;
+  await assert.rejects(
+    engine.open(host),
+    (e) => e instanceof BrowserCapacityError && e.message === 'Remote browser busy.',
+  );
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test('one isolated session on the venue domain with no recordings, proxies, or challenge solving', async (t) => {

@@ -360,11 +360,14 @@ export async function deliverNext(
           // source evidence before a form action, appointment or delayed reply.
           if (reply?.form?.submit || source || (p?.appointment && d.kind === 'confirm')) {
             try {
-              recent = (await client.history(recipient.id).then(checked('verify_history'))).map((m) => ({
-                ...m,
-                chatId: row.id,
-                senderId: m.self ? o.self_id! : recipient.id,
-              }));
+              const submission = reply?.form?.submit ? { bookingApproval: d.plan_id } : undefined;
+              recent = (await client.history(recipient.id, submission).then(checked('verify_history'))).map(
+                (m) => ({
+                  ...m,
+                  chatId: row.id,
+                  senderId: m.self ? o.self_id! : recipient.id,
+                }),
+              );
             } catch (error) {
               // This is before any external submission. Never turn an ambiguous
               // submission or send failure into a claim that nothing happened.

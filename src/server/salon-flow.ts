@@ -24,6 +24,7 @@ import { enforcementActive } from './enforcement';
 import { claimBooking } from './booking-claim';
 import type { Thread } from './db';
 import { reserveBrowserJobs } from './computer-use';
+import { BrowserCapacityError } from './table-browser';
 import { salonVenues } from './salon-venues';
 import { parseSalonTurn } from './salon-language';
 import { salonBrowserReady, findSalonSlots, bookSalonSlot } from './salon-browser';
@@ -475,6 +476,8 @@ export function salonStep(
 
 // The inbox lease covers read-only discovery. No thread lock, database client,
 // contact details or previous browser session travel into the search.
+const browserBusy =
+  'My browser’s busy, so I couldn’t check that spot. Nothing booked. Try again in a minute.';
 async function findOffer(
   thread: Thread,
   actor: string,
@@ -486,11 +489,12 @@ async function findOffer(
 ): Promise<SalonAnswer> {
   const offers: Offer[] = [];
   let checked = false;
+  let busyBrowser = false;
   let busy: Awaited<ReturnType<SalonTools['busy']>>;
   for (const tier of bookingTiers(venues)) {
     const allowed = tier.slice(0, await reserveBrowserJobs(thread, actor, tier.length));
     if (!allowed.length) {
-      if (checked) break;
+      if (checked || busyBrowser) break;
       // Do not turn a spent search quota into an outbound call.
       return handoff(d, venues[0]);
     }
@@ -519,7 +523,10 @@ async function findOffer(
       );
     busy = calendar;
     for (const result of results) {
-      if (result.status !== 'fulfilled') continue;
+      if (result.status !== 'fulfilled') {
+        if (result.reason instanceof BrowserCapacityError) busyBrowser = true;
+        continue;
+      }
       checked = true;
       const { venue, slots } = result.value;
       for (const slot of slots) {
@@ -542,6 +549,7 @@ async function findOffer(
     (a, b) => Date.parse(a.slot.start) - Date.parse(b.slot.start) || a.slot.priceCents - b.slot.priceCents,
   );
   if (!offers.length) {
+    if (busyBrowser) return { text: browserBusy };
     if (!checked) return alternate();
     d.previousWindow = d.window;
     delete d.window;
@@ -651,7 +659,8 @@ export async function finishSalonBooking(
       '.' +
       calendar
     );
-  } catch {
+  } catch (error) {
+    if (!attempted && error instanceof BrowserCapacityError) return browserBusy;
     return attempted ? unknown : stopped;
   }
 }

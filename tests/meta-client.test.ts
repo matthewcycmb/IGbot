@@ -449,6 +449,119 @@ test('Unified Login can overfill the requested page without extending context or
   );
   await assert.rejects(client.history(peer), error('unavailable'));
 });
+test('only form approvals reuse the verified conversation ID, and every approval reads live messages', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  process.env.META_IG_APP_ID = '331';
+  const page = { id: chatId, messages: { data: [incoming] } };
+  const revised = { ...incoming, id: 'approval2', message: 'cancel' };
+  const { client, calls } = fixture(
+    t,
+    multi,
+    page,
+    multi,
+    page,
+    {
+      id: chatId,
+      messages: { data: [revised, outgoing] },
+    },
+    multi,
+    page,
+  );
+  await client.history(peer);
+  await client.history(peer, { bookingApproval: incoming.id });
+  const messages = await new MetaClient().history(peer, { bookingApproval: revised.id });
+  assert.equal(messages.find((m) => m.id === revised.id)?.text, 'cancel');
+  assert(!messages.some((m) => m.id === incoming.id));
+  await client.history(peer);
+  const lookup = '/v27.0/' + account + '/conversations';
+  const read = '/v27.0/' + chatId;
+  assert.deepEqual(
+    calls.map((c) => new URL(c.url).pathname),
+    [lookup, read, lookup, read, read, lookup, read],
+  );
+});
+
+test('approval history evicts failed or mismatched hints without retrying a read or hiding new messages', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  process.env.META_IG_APP_ID = '332';
+  const good = { id: chatId, messages: { data: [incoming] } };
+  const bad = [
+    { ...good, id: 'different' },
+    { id: chatId, messages: { data: [incoming, { ...outgoing, to: { data: [{ id: '77' }] } }] } },
+    { id: chatId, messages: { data: [incoming, incoming] } },
+    new Error('lost read'),
+  ];
+  const { client, routes } = fixture(
+    t,
+    multi,
+    good,
+    ...bad.flatMap((failure) => [failure, multi, good]),
+    { id: chatId, messages: { data: [{ ...incoming, id: 'stop', message: 'stop' }] } },
+    multi,
+    good,
+  );
+  const read = () => client.history(peer, { bookingApproval: incoming.id });
+  await read();
+  for (const _ of bad) {
+    const index = routes.length;
+    await assert.rejects(read(), error('unavailable'));
+    assert.deepEqual(routes.slice(index), [metaRoutes.conversation]);
+    await read();
+    assert.deepEqual(routes.slice(index + 1), [metaRoutes.conversations, metaRoutes.conversation]);
+  }
+  assert.equal((await read())[0].text, 'stop');
+  await read();
+  assert.deepEqual(routes.slice(-3), [
+    metaRoutes.conversation,
+    metaRoutes.conversations,
+    metaRoutes.conversation,
+  ]);
+});
+
+test('verified approval routes expire even when reused, and never cross account, app, credential, peer, version or host', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const recorded = new Map<string, { owner: string; user: string }>();
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const url = new URL(input);
+    const [, , owner, path] = url.pathname.split('/');
+    if (path === 'conversations') {
+      const user = url.searchParams.get('user_id')!;
+      const id = 'thread-' + recorded.size;
+      recorded.set(id, { owner, user });
+      return Response.json({ data: [{ id, participants: { data: [{ id: owner }, { id: user }] } }] });
+    }
+    const chat = recorded.get(owner)!;
+    const message = { ...incoming, from: { id: chat.user }, to: { data: [{ id: chat.owner }] } };
+    return Response.json({ id: owner, messages: { data: [message] } });
+  });
+  process.env.META_IG_APP_ID = '333';
+  const read = (id = peer) => new MetaClient().history(id, { bookingApproval: incoming.id });
+  await read();
+  t.mock.timers.tick(240_000);
+  await read();
+  assert.equal(recorded.size, 1);
+  t.mock.timers.tick(60_000);
+  await read();
+  assert.equal(recorded.size, 2);
+  for (const [name, value] of [
+    ['META_LOGIN', 'unified'],
+    ['META_IG_ACCESS_TOKEN', 'new-token'],
+    ['META_IG_APP_ID', '334'],
+    ['META_IG_ACCOUNT_ID', '335'],
+    ['META_GRAPH_VERSION', 'v28.0'],
+  ]) {
+    const count: number = recorded.size;
+    process.env[name] = value;
+    await read();
+    await read();
+    assert.equal(recorded.size, count + 1, name);
+  }
+  const count: number = recorded.size;
+  for (let i = 0; i < 256; i++) await read(String(7000 + i));
+  await read();
+  assert.equal(recorded.size, count + 257);
+});
+
 test('history fails closed on mismatched participants, ambiguous chat, group, missing fields and duplicates', async (t) => {
   const invalidMessages = [
     [incoming, incoming],

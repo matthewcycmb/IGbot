@@ -16,6 +16,13 @@ type Driver = {
 type Chromium = Pick<typeof import('playwright').chromium, 'launch' | 'connectOverCDP'>;
 const api = 'https://api.browserbase.com/v1/sessions';
 const region = 'us-west-2';
+// Session admission failed before a browser existed. Never expose provider
+// response bodies or interpret this as a sold-out calendar.
+export class BrowserCapacityError extends Error {
+  constructor() {
+    super('Remote browser busy.');
+  }
+}
 const sessionId = z.uuid();
 const created = z.object({
   id: sessionId,
@@ -94,6 +101,10 @@ async function openCloud(
         ignoreCertificateErrors: false,
       },
     });
+    if (result.status === 429) {
+      await result.body?.cancel().catch(() => {});
+      throw new BrowserCapacityError();
+    }
     if (!result.ok || !result.body || !/^application\/json\b/i.test(result.headers.get('content-type') ?? ''))
       throw Error();
     const reader = result.body.getReader();
@@ -115,8 +126,9 @@ async function openCloud(
     const session = created.parse(body);
     browser = await chromium.connectOverCDP(socket(session.connectUrl, id), { timeout: 8000 });
     return { browser, close, sessionId: id };
-  } catch {
+  } catch (error) {
     await close();
+    if (error instanceof BrowserCapacityError) throw error;
     throw Error('Remote browser unavailable.');
   }
 }

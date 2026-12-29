@@ -9,6 +9,7 @@ import {
   bookConciergeSlot,
   conciergeReady,
   conciergeVenues,
+  confirmation,
   findConciergeSlots,
   type ConciergeVenue,
 } from '../src/server/concierge-browser';
@@ -112,6 +113,66 @@ const html = `<!doctype html><html><head><title>Booking</title><script src="/app
 <button type="submit"><span>Confirm appointment</span></button></form></main></body></html>`;
 const receipt =
   '<h2>Booking confirmed</h2><p>Sample Studio, Coquitlam · Yoga with Lee · 2099-01-02 at 3pm · CAD $25.00</p><p>Confirmation #STU-19</p>';
+const offer = { id: 'a'.repeat(64), start, priceCents: 2500 };
+test('receipt identity must match every explicit summary field, including the submitted guest', () => {
+  const check = (extra: string) => confirmation(receipt + extra, studio, offer, undefined, contact);
+  assert.equal(
+    check(
+      '<p>Guest name: Casey Vale</p><p>Mobile: (604) 555-0123</p><p>Stylist: Lee</p><p>Location: Coquitlam</p>',
+    ),
+    'STU-19',
+  );
+  assert.equal(check('<div>Booked under the name of <b>CASEY VALE</b></div>'), 'STU-19');
+  assert.equal(check('<p>Confirmation sent by email.</p>'), 'STU-19');
+  for (const detail of [
+    'Location: Richmond',
+    'Venue: Another Studio',
+    'Stylist: Nora instead of Lee',
+    'Instructor: Lee Smith',
+    'Yoga with Nora',
+    'Service: Massage',
+    'Guest: Casey Vale Jr',
+    'Booked under an unrelated guest',
+    'Booked under: Sam Vale',
+    'Reservation under the name of Sam Vale',
+    'Contact name: Sam Vale',
+    'Name: Sam Vale',
+    '<span>Guest</span><br>Sam Vale',
+    'Guest name: Casey Vale</p><p>Customer: Sam Vale',
+    'Phone number: 604-555-0124',
+    'Guest phone: 6045550123</p><p>Mobile: 6045550199',
+  ])
+    assert.throws(() => check('<p>' + detail + '</p>'), /Unverified booking page/, detail);
+  assert.throws(() => confirmation(receipt + '<p>Guest: Casey Vale</p>', studio, offer));
+});
+
+test('a reference cannot override demo, reversed or incomplete bookings', () => {
+  assert.throws(() => confirmation('<title>Demo mode</title>' + receipt, studio, offer));
+  for (const detail of [
+    'Verification required by email',
+    'Check your inbox to confirm your appointment',
+    'Please confirm your email address',
+    'Email verification needed',
+    'Confirmation was revoked',
+    'Your appointment was reversed',
+    'This booking was voided',
+    'Unpaid balance',
+    'This is a demo only',
+    'Demonstration',
+    'Simulation mode',
+    'Test booking',
+    'Sandbox',
+    'This is a pre&#x200b;view',
+  ])
+    assert.throws(
+      () => confirmation(receipt + '<p>' + detail + '</p>', studio, offer),
+      /Unverified booking page/,
+      detail,
+    );
+  for (const ref of ['0', 'N-A', 'unknown', 'waiting', 'DEMO-123'])
+    assert.throws(() => confirmation(receipt.replace('STU-19', ref), studio, offer));
+});
+
 const restaurant = `<h1>Sample Bistro — Coquitlam</h1>
 <h2>Table for 2 guests, 2099-01-02</h2>
 <p>Pay at the restaurant. No deposit, booking fee, cancellation fee or no-show fee.</p>
@@ -310,6 +371,9 @@ test(
       mobile: contact.phone,
     });
     for (confirmation of [
+      receipt + '<p>Guest: Someone Else</p>',
+      receipt + '<p>Verification required by email</p>',
+      receipt + '<p>Demo only</p>',
       receipt.replace('Booking confirmed', 'Booking confirmed?'),
       receipt.replace('Booking confirmed', 'Booking confirmed only after staff approval'),
       receipt.replace('Booking confirmed', '<dialog>Booking confirmed</dialog>'),

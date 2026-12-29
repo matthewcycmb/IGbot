@@ -1,6 +1,6 @@
 import type { Page, Request } from 'playwright';
 import { localZone } from '../zone';
-import { tableBrowser } from './table-browser';
+import { BrowserCapacityError, tableBrowser } from './table-browser';
 import type { SalonWindow, SalonSlot } from './salon-types';
 
 const origin = 'https://100starsbarberampsalon.setmore.com';
@@ -183,7 +183,8 @@ export async function publicHaircutSlots(window: SalonWindow): Promise<SalonSlot
       return readSetmoreCalendar(page, window);
     });
     return await Promise.race([job, timeout]);
-  } catch {
+  } catch (error) {
+    if (error instanceof BrowserCapacityError) throw error;
     throw Error('Public calendar unavailable.');
   } finally {
     clearTimeout(timer!);

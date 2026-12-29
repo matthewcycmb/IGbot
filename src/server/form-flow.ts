@@ -1,4 +1,5 @@
 import { bookingRoute } from './booking-dispatch';
+import { claimBooking } from './booking-claim';
 import { providerHandoff } from './provider-handoff';
 import { mealMeSearch } from './mealme';
 import { placeSearch, purchaseHandoff, reviewedAddress, type BrowserPlan } from './concierge-routing';
@@ -382,8 +383,29 @@ export async function formTurn(
       await remove(c, row.id);
       return fresh ? safeReply(message) : null;
     };
-    if (cancel.test(text)) return close('Got it, cancelled. I cleared your details.');
-    const d = open<Draft>(binding(t, row.id), row.payload);
+    const cancelled = cancel.test(text);
+    let d: Draft;
+    try {
+      d = open<Draft>(binding(t, row.id), row.payload);
+    } catch (error) {
+      // Even a damaged draft must be removable without using the request budget.
+      if (!cancelled) throw error;
+      return close('I closed the draft and cleared your details. Check with the venue about any booking.');
+    }
+    // Closing a draft cannot undo a provider write. After a worker interruption
+    // the delivery may have reached the venue even if no receipt came back.
+    if (d.delivery && (cancelled || cancelHaircut(text))) {
+      const unsent = await c.query(
+        "SELECT 1 FROM deliveries WHERE chat_id=$1 AND plan_id=$2 AND kind='reply' AND status='pending' AND attempted_at IS NULL",
+        [t.id, row.sources.at(-1)],
+      );
+      return close(
+        unsent.rowCount
+          ? 'Got it, I cancelled the draft before sending it.'
+          : 'I closed the request here. I can’t verify whether it went through. Check with the venue.',
+      );
+    }
+    if (cancelled) return close('Got it, I cancelled the draft and cleared its details.');
     if (isSalon(d) && d.phonePlan && cancelHaircut(text))
       return close('Got it, I stopped the request. No call made.');
     if (isSalon(d) && d.browserPlan && cancelHaircut(text))
@@ -899,35 +921,49 @@ export async function checkedFormReply(
     if (d.saved.name) d.values.name = profile.name;
     if (d.saved.phone) d.values.phone = profile.phone;
   }
+  const { date, time } = d.values;
+  const { button, timeZone, label } = d.spec;
+  const booking = button === 'Reserve' || button === 'Book appointment';
+  const startsAt = booking && date && time ? appointmentInstant(date, time, timeZone) : undefined;
+  if (booking && !startsAt) return clear('I couldn’t verify the appointment time. Nothing was sent.');
+  // A provider idempotency key protects one draft. A fresh DM creates a
+  // different key, so claim the same actor/time as every other booking route.
+  // submitForm runs this only after verifying the live form and all fields.
+  let claiming = false;
+  const beforeSend = async () => {
+    if (claiming || !(await stillCurrent())) return false;
+    if (!startsAt) return true;
+    claiming = true;
+    return (await claimBooking(row.id, actor, t.id, startsAt)) && (await stillCurrent());
+  };
   const status = await submitForm(
     d.spec,
     d.fingerprint,
     d.values,
     row.id,
     documentTransport(transport),
-    stillCurrent,
+    beforeSend,
   );
   if (status === 'unknown')
     return clear('I didn’t get a clear receipt. Check with ' + d.spec.label + ' before trying again.');
+  if (status === 'failed' && claiming)
+    return clear(
+      'I didn’t send this one. There may be an earlier request for that time. Check with the venue before trying again.',
+    );
   if (status === 'failed') return clear('I couldn’t verify the form again. Nothing was sent.\n' + d.spec.url);
   const text = formSummary(d);
   await remove(c, row.id);
-  const { date, time } = d.values;
-  const { button, timeZone, label } = d.spec;
-  if (t.is_group && date && time && (button === 'Reserve' || button === 'Book appointment')) {
-    const startsAt = appointmentInstant(date, time, timeZone);
-    if (startsAt)
-      return {
-        text,
-        appointment: {
-          title: button === 'Reserve' ? 'Reservation' : 'Appointment',
-          startsAt,
-          timeZone,
-          location: label,
-          requester: marker.sender,
-          sources: row.sources,
-        },
-      };
-  }
+  if (t.is_group && startsAt)
+    return {
+      text,
+      appointment: {
+        title: button === 'Reserve' ? 'Reservation' : 'Appointment',
+        startsAt,
+        timeZone,
+        location: label,
+        requester: marker.sender,
+        sources: row.sources,
+      },
+    };
   return text;
 }

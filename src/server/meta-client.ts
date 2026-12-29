@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { retrySeconds } from '../provider';
 import { origin } from './config';
@@ -135,6 +136,12 @@ const item = z.object({
 // Unified Login can return more rows than the requested field limit. Check
 // both participants on the whole bounded page before keeping only the newest.
 const history = z.object({ id: mid, messages: z.object({ data: z.array(item).min(1).max(100) }) });
+// Process-local hints for repeated private form submissions only. A hit
+// skips the participant directory, never the fresh message read. No tokens,
+// participants, message bodies or client instances are kept in this map.
+const bookingChats = new Map<string, { id: string; until: number }>();
+const bookingChatLimit = 256;
+const bookingChatLifetime = 5 * 60_000;
 const receipt = z.object({ recipient_id: account, message_id: mid });
 export function fitsMetaText(text: string) {
   return text.trim().length > 0 && Buffer.byteLength(text, 'utf8') <= 1000;
@@ -284,10 +291,7 @@ export class MetaClient {
     if (!decimal.test(id) || id === this.accountId) throw new MetaError('invalid');
   }
 
-  // The form preflight needs only the most recent messages from this
-  // specific peer. Expand fields in one call instead of fetching each ID.
-  async history(recipientId: string) {
-    this.checkPeer(recipientId);
+  private async conversationId(recipientId: string) {
     const unified = this.#origin === 'https://graph.facebook.com';
     const target = await this.request(
       metaRoutes.conversations,
@@ -307,6 +311,41 @@ export class MetaClient {
         id = matches[0].id;
     } else id = conversation.safeParse(target).data?.data[0].id;
     if (!id) throw new MetaError('unavailable');
+    return id;
+  }
+
+  async history(recipientId: string, submission?: { bookingApproval: string }) {
+    this.checkPeer(recipientId);
+    if (!submission) return this.historyPage(recipientId, await this.conversationId(recipientId));
+    const key = createHmac('sha256', this.#token)
+      .update(JSON.stringify([this.#origin, this.#version, this.#appId, this.accountId, recipientId]))
+      .digest('base64url');
+    const now = Date.now();
+    const cached = bookingChats.get(key);
+    const hit = cached && cached.until > now;
+    try {
+      const id = hit ? cached.id : await this.conversationId(recipientId);
+      const messages = await this.historyPage(recipientId, id);
+      // A missing signed source can indicate replica lag or a replaced
+      // conversation. Preserve the full page for reconciliation (e.g. STOP)
+      // and let the existing draft and source checks reject the submission.
+      if (!messages.some((m) => !m.self && m.id === submission.bookingApproval)) {
+        bookingChats.delete(key);
+      } else if (!hit) {
+        bookingChats.delete(key);
+        if (bookingChats.size >= bookingChatLimit) bookingChats.delete(bookingChats.keys().next().value!);
+        bookingChats.set(key, { id, until: now + bookingChatLifetime });
+      }
+      return messages;
+    } catch (error) {
+      bookingChats.delete(key);
+      throw error;
+    }
+  }
+
+  // Always validate both participants on the entire returned page before
+  // keeping only the newest messages, including on a directory cache hit.
+  private async historyPage(recipientId: string, id: string) {
     const fields = 'messages.limit(20){id,created_time,from,to,message}';
     const data = await this.request(
       metaRoutes.conversation,

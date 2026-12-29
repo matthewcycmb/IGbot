@@ -7,7 +7,7 @@ import { documentHtml } from './public-document';
 import { validFormValue } from './request-form';
 import { salonVenues } from './salon-venues';
 import { bookingReference } from './salon-types';
-import { tableBrowser } from './table-browser';
+import { BrowserCapacityError, tableBrowser } from './table-browser';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
 const terms = 'Pay at the salon. No deposit, booking fee, cancellation fee or no-show fee.';
@@ -205,7 +205,10 @@ async function inspect<T>(venue: SalonVenue, when: string, run: (form: Form) => 
   // Overlap the public read with startup. Always release the session, even
   // when the read fails, and never reuse it for another person or operation.
   const [opened, html] = await Promise.allSettled([engine.open(query.hostname), documentHtml(query)]);
-  if (opened.status !== 'fulfilled') throw Error();
+  if (opened.status !== 'fulfilled') {
+    if (opened.reason instanceof BrowserCapacityError) throw opened.reason;
+    throw Error();
+  }
   const session = opened.value;
   try {
     if (html.status !== 'fulfilled' || !session.sessionId) throw Error();
@@ -352,7 +355,8 @@ export async function bookSalonSlot(
     )
       return { status: 'uncertain' };
     return { status: 'confirmed', reference: code };
-  } catch {
+  } catch (error) {
+    if (!approval.dispatched && error instanceof BrowserCapacityError) throw error;
     return { status: approval.dispatched ? 'uncertain' : 'failed' };
   }
 }

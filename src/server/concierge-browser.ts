@@ -8,7 +8,8 @@ import { localZone } from '../zone';
 import { appointmentInstant } from './appointment-plan';
 import { documentHtml } from './public-document';
 import { validFormURL, validFormValue } from './request-form';
-import { tableBrowser } from './table-browser';
+import { bookingReference } from './salon-types';
+import { BrowserCapacityError, tableBrowser } from './table-browser';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonWindow } from './salon-types';
 
 // The operator approves a specific service and the exact GET/POST destinations.
@@ -464,7 +465,10 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
   if (party) url.searchParams.set('party_size', String(party));
   const endpoint = v.submitUrl ?? v.url;
   const [opened, html] = await Promise.allSettled([engine.open(url.hostname), documentHtml(url)]);
-  if (opened.status !== 'fulfilled') throw Error('Booking browser unavailable');
+  if (opened.status !== 'fulfilled') {
+    if (opened.reason instanceof BrowserCapacityError) throw opened.reason;
+    throw Error('Booking browser unavailable');
+  }
   const session = opened.value;
   try {
     requireMatch(html.status === 'fulfilled' && session.sessionId);
@@ -549,13 +553,73 @@ export async function findConciergeSlots(
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 
+// A venue heading can still be present when the actual booking summary
+// assigns a different branch or provider. Check every explicit field, even
+// when a matching value already appeared elsewhere on the page.
+function receiptDetails(rows: string, v: ConciergeVenue, guest?: SalonContact) {
+  const copy = rows.split('\n').map(normalized).join('\n');
+  const check = (labels: RegExp, expected?: string) => {
+    for (const m of copy.matchAll(labels)) {
+      requireMatch(expected);
+      const value = copy.slice(m.index + m[0].length).trimStart();
+      const target = normalized(expected);
+      requireMatch(
+        value.startsWith(target) &&
+          /^(?:$| *[.,;·|\n!]| (?:at|on|for|with) | [\p{L} ]{1,24}:)/u.test(value.slice(target.length)),
+      );
+    }
+  };
+  check(/\b(?:location|branch|city|neighbou?rhood|area) *(?::|=| is |\n)/g, v.area);
+  check(/\b(?:venue|merchant|business|shop)(?: name)? *(?::|=| is )/g, v.name);
+  check(/\b(?:service|appointment type|class type) *(?::|=| is )/g, v.service);
+  if (v.staff) {
+    check(
+      /\b(?:provider|barber|stylist|staff(?: member)?|instructor|therapist)(?: name)? *(?::|=| is |\n)/g,
+      v.staff,
+    );
+    check(/\bwith +/g, v.staff);
+  }
+  check(
+    /\b(?:(?:guest|customer|client|attendee|contact)(?: name)?|full name) *(?::|=| is |\n)|(?:^|[.;·|] *)name *(?::|=| is |\n)/gm,
+    guest?.name,
+  );
+  check(
+    /\b(?:booked|booking|reservation|appointment|confirmed) (?:under(?: the name(?: of)?)?[: ]+|for (?!\d|a table\b|party\b))/g,
+    guest?.name,
+  );
+  for (const m of copy.matchAll(
+    /\b(?:guest |customer |client )?(?:phone|mobile|tel)(?: number)? *(?::|=| is |\n)/g,
+  )) {
+    const number = /^(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4}(?!\d)/.exec(
+      copy.slice(m.index + m[0].length).trimStart(),
+    );
+    requireMatch(guest && number && '+1' + number[0].replace(/\D/g, '').slice(-10) === guest.phone);
+  }
+}
+
 // Do not send a receipt containing a customer's data back to the browser
 // or a model. Only a unique reference on an unambiguous confirmation counts.
-export function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: number) {
+export function confirmation(
+  html: string,
+  v: ConciergeVenue,
+  slot: SalonSlot,
+  party?: number,
+  guest?: SalonContact,
+) {
+  let title = '';
   function read(node: Tree.ChildNode, depth: number): string {
     requireMatch(depth < 50);
-    if ('value' in node) return node.value;
-    if (!('tagName' in node) || node.tagName === 'head') return '';
+    if ('value' in node) return node.value.replace(/\s+/g, ' ');
+    if (!('tagName' in node)) return '';
+    if (node.tagName === 'head') {
+      // A demo banner in the page title can invalidate the receipt. A
+      // positive title can never substitute for proof in the body.
+      title = node.childNodes
+        .filter((child) => 'tagName' in child && child.tagName === 'title')
+        .map((child) => read(child, depth + 1))
+        .join(' ');
+      return '';
+    }
     requireMatch(
       ![
         'form',
@@ -575,21 +639,33 @@ export function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, p
     requireMatch(
       !node.attrs.some((a) => ['hidden', 'inert', 'style', 'aria-hidden', 'popover'].includes(a.name)),
     );
-    return node.childNodes.map((child) => read(child, depth + 1)).join(' ');
+    const copy = node.childNodes.map((child) => read(child, depth + 1)).join(' ');
+    return /^(?:p|div|li|tr|td|th|dt|dd|br|h[1-6])$/.test(node.tagName) ? '\n' + copy + '\n' : copy;
   }
   requireMatch(html.split('<', 3001).length <= 3000);
-  const text = parse(html)
+  const rows = parse(html)
     .childNodes.map((n) => read(n, 0))
     .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '');
+  const text = rows.replace(/\s+/g, ' ').trim();
   requireMatch(
     /\b(?:booking|appointment|reservation|class|table) (?:is |has been )?confirmed\b|\bconfirmed (?:booking|appointment|reservation)\b/i.test(
       text,
     ),
   );
   requireMatch(
-    !/\b(?:not|cannot|couldn.t|pending|declin\w*|cancel\w*|void|fail\w*|expired|tentative|wait[- ]?list|unsuccessful|error|unavailable|deposit|fees?|requires?|payment|unconfirmed|awaiting|approval|if|unless|when|once|subject to|provisional|on hold|reschedul\w*|moved to|rejected|refunded)\b|confirmed\s*\?/i.test(
+    !/\b(?:not|cannot|couldn.t|pending|declin\w*|cancel\w*|void\w*|fail\w*|expired|tentative|wait[- ]?list|unsuccessful|error|unavailable|deposit|fees?|require[sd]?|payment|unconfirmed|awaiting|approval|if|unless|when|once|subject to|provisional|on hold|reschedul\w*|moved to|rejected|refunded|revok\w*|revers\w*|unpaid|instead of|substitut\w*|changed to)\b|confirmed\s*\?/i.test(
+      text,
+    ),
+  );
+  requireMatch(
+    !/\b(?:demo\w*|sandbox|simulat\w*|preview|mock|test(?:ing)?[- ](?:mode|only|booking|reservation|appointment)|sample (?:booking|reservation|receipt))\b/i.test(
+      title + ' ' + text,
+    ),
+  );
+  requireMatch(
+    !/\b(?:verification|unverified|verify|to confirm|please confirm|confirm (?:your|by|via)|action needed|check your (?:e-?mail|inbox))\b/i.test(
       text,
     ),
   );
@@ -598,11 +674,12 @@ export function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, p
       /\b(?:confirmation(?: number| code| id)?|(?:booking )?reference)\s*(?:[:#]\s*)+([\w-]{1,64})(?=[.\s]|$)/gi,
     ),
   ];
-  requireMatch(
-    codes.length === 1 && !/^(?:TBD|TBC|pending|none|null|undefined|unknown|n-a|-+)$/i.test(codes[0][1]),
-  );
+  requireMatch(codes.length === 1 && bookingReference(codes[0][1]));
+  receiptDetails(rows, v, guest);
   const date = dayOf(v, slot.start);
-  identity(text, v, date, party);
+  // Keep the end of a numeric reference separate from a following
+  // "Guest name" label so it cannot be parsed as a party size.
+  identity(rows.replace(/[^\S\n]+/g, ' '), v, date, party);
   requireMatch(
     appointmentInstant(date, hour(text), v.timeZone) === slot.start && amount(text, v) === slot.priceCents,
   );
@@ -629,8 +706,9 @@ export async function bookConciergeSlot(
     requireMatch(Date.now() < approval.expires && approved(v) && endpoint.href === (v.submitUrl ?? v.url));
     const html = await documentHtml(endpoint, { body: verified.body.toString(), id: randomUUID(), approval });
     requireMatch(approval.dispatched);
-    return { status: 'confirmed', reference: confirmation(html, v, slot, party) };
-  } catch {
+    return { status: 'confirmed', reference: confirmation(html, v, slot, party, contact) };
+  } catch (error) {
+    if (!approval.dispatched && error instanceof BrowserCapacityError) throw error;
     return { status: approval.dispatched ? 'uncertain' : 'failed' };
   }
 }
