@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { format } from 'node:util';
 import { snappyPartyLimit } from '../src/server/big-way';
 import { confirmedSnappyReceipt, inspectSnappy, submitSnappy } from '../src/server/snappy-browser';
 
@@ -10,6 +11,8 @@ const street = '2929 Barnet Hwy';
 const values = { partySize: '1', name: 'Jamie Test', phone: '604-555-0100' };
 const notice = { kind: 'mobile-after-notice', promptId: 'offline-disclosure-id' } as const;
 const active = { status: 'ACTIVE', myUuId: 'fixture-123', myLineupCode: 'A1', numberOfGuests: 1 };
+const joinUrl = 'https://gosnappy.io/v1/la/lineup';
+const lookupUrl = joinUrl + '?uuid=' + active.myUuId;
 const burnaby = 'https://gosnappy.io/lineup/?force=true&storeId=2979';
 
 test('party limits follow the exact branch URL and can’t be changed by query parameters', () => {
@@ -133,6 +136,11 @@ test(
     let anchorDelay = 0;
     let anchorHtml = '<body>offline</body>';
     let receipt: typeof active & { storeId?: number } = active;
+    let joinReply: (() => Response | Promise<Response>) | undefined;
+    let lookupReply: (() => Response) | undefined;
+    const lookups: RequestInit[] = [];
+    const warnings: string[] = [];
+    t.mock.method(console, 'warn', (...args: unknown[]) => warnings.push(format(...args)));
     const posts: unknown[] = [];
     const seen: string[] = [];
     t.mock.method(globalThis, 'fetch', async (target: string, init: RequestInit) => {
@@ -147,13 +155,17 @@ test(
         return new Response("self.onmessage = () => self.postMessage('fixture');", {
           headers: { 'content-type': 'application/javascript' },
         });
-      if (target === 'https://gosnappy.io/v1/la/lineup' && init.method === 'POST') {
+      if (target === lookupUrl && (init.method ?? 'GET') === 'GET' && lookupReply) {
+        lookups.push(init);
+        return lookupReply();
+      }
+      if (target === joinUrl && init.method === 'POST') {
         assert.doesNotMatch(
           Buffer.from(init.body as Uint8Array).toString(),
           /offline-disclosure-id|mobile-after-notice/,
         );
         posts.push(JSON.parse(Buffer.from(init.body as Uint8Array).toString()));
-        return Response.json(receipt);
+        return joinReply ? joinReply() : Response.json(receipt);
       }
       throw Error('offline');
     });
@@ -275,6 +287,126 @@ test(
         ]);
         assert.equal(posts.length, before + 1);
         anchorHtml = '<body>offline</body>';
+      },
+    );
+    await t.test(
+      'Snappy classifies rejections without retrying, and checks only incomplete receipts by ID',
+      async (suite) => {
+        // The form issues two concurrent requests on every click. Simulate a
+        // dialog when the browser's duplicate is refused during receipt checks.
+        const withDialog = fixture.replace('.catch(()=>{})', ".catch(()=>alert('connection closed'))");
+        const partial = { myLineupCode: active.myLineupCode, myUuId: active.myUuId };
+        const full = { ...active, storeId: 5065 };
+        const raw = 'Private error text Jamie Test 6045550100 ' + lookupUrl;
+        const cases: {
+          label: string;
+          status?: number;
+          body: unknown;
+          lookup?: () => Response;
+          outcome: string;
+          delayMs?: number;
+        }[] = [
+          { label: 'generic rejection', status: 400, body: { errorMsg: raw }, outcome: 'rejected' },
+          {
+            label: 'invalid number',
+            status: 400,
+            body: { errorMsg: 'Invalid mobile number' },
+            outcome: 'invalid_mobile',
+          },
+          {
+            label: 'verification challenge',
+            status: 400,
+            body: { errorMsg: 'reCAPTCHA verification failed' },
+            outcome: 'challenge',
+          },
+          {
+            label: 'already joined',
+            status: 400,
+            body: { errorMsg: 'You are already on the waitlist' },
+            outcome: 'duplicate',
+          },
+          { label: 'rate limit', status: 429, body: { errorMsg: raw }, outcome: 'limited' },
+          { label: 'server failure', status: 503, body: { errorMsg: raw }, outcome: 'unknown' },
+          { label: 'conflicting POST party', body: { ...full, numberOfGuests: 2 }, outcome: 'unknown' },
+          { label: 'conflicting POST branch', body: { ...full, storeId: 2979 }, outcome: 'unknown' },
+          {
+            label: 'delayed receipt survives a duplicate request and dialog',
+            body: partial,
+            delayMs: 250,
+            lookup: () => Response.json(full),
+            outcome: 'confirmed',
+          },
+          {
+            label: 'wrong party on lookup',
+            body: partial,
+            lookup: () => Response.json({ ...full, numberOfGuests: 2 }),
+            outcome: 'unknown',
+          },
+          {
+            label: 'wrong UUID on lookup',
+            body: partial,
+            lookup: () => Response.json({ ...full, myUuId: 'other-uuid' }),
+            outcome: 'unknown',
+          },
+          {
+            label: 'wrong code on lookup',
+            body: partial,
+            lookup: () => Response.json({ ...full, myLineupCode: 'B2' }),
+            outcome: 'unknown',
+          },
+          {
+            label: 'redirect response on lookup',
+            body: partial,
+            lookup: () => Response.redirect('https://other.invalid/receipt'),
+            outcome: 'unknown',
+          },
+          {
+            label: 'matching receipt from a followed redirect',
+            body: partial,
+            lookup: () => Object.defineProperty(Response.json(full), 'redirected', { value: true }),
+            outcome: 'unknown',
+          },
+        ];
+        for (const item of cases) {
+          await suite.test(item.label, async () => {
+            const first = seen.length;
+            const before = posts.length;
+            const reads = lookups.length;
+            html = item.delayMs ? withDialog : fixture;
+            joinReply = async () => {
+              if (item.delayMs) await delay(item.delayMs);
+              return Response.json(item.body, { status: item.status ?? 200 });
+            };
+            lookupReply = item.lookup;
+            const outcome = await submit(true);
+            assert.equal(posts.length, before + 1);
+            assert.deepEqual(seen.slice(first), [
+              url,
+              'https://www.google.com/recaptcha/api2/anchor?fixture',
+              joinUrl,
+              ...(item.lookup ? [lookupUrl] : []),
+            ]);
+            assert.equal(lookups.length, reads + Number(!!item.lookup));
+            if (item.lookup) {
+              const request = lookups[reads];
+              const headers = new Headers(request.headers);
+              assert.equal(headers.get('storeid'), '5065');
+              assert.equal(headers.get('app-name'), 'LA');
+              assert.equal(request.redirect, 'error');
+              assert.equal(request.body ?? null, null);
+              assert.doesNotMatch(
+                JSON.stringify([...headers]),
+                /Jamie|6045550100|cookie|authorization|fixture-123|offline fixture/i,
+              );
+            }
+            assert.equal(outcome, item.outcome);
+          });
+        }
+        joinReply = lookupReply = undefined;
+        assert.doesNotMatch(
+          warnings.join('\n'),
+          /Jamie|604[- ]?555[- ]?0100|fixture-123|other-uuid|https?:\/\/|private error text|errorMsg|offline fixture|Invalid mobile number|reCAPTCHA verification failed|already on the waitlist/i,
+        );
       },
     );
     await t.test(

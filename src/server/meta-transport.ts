@@ -43,11 +43,11 @@ export function graph(o: Owner, reminder = false, onSend?: () => void) {
         rows: [counts],
       } = await c.query(
         `SELECT count(*)::int AS used,
-        ceil(extract(epoch FROM min(started_at)+interval '1 second'-clock_timestamp())*1000)::int AS refill_ms,
+        ceil(extract(epoch FROM (CASE WHEN $2 THEN max(started_at) ELSE min(started_at) END)+interval '1 second'-clock_timestamp())*1000)::int AS refill_ms,
         (SELECT ceil(extract(epoch FROM max(retry_at)-clock_timestamp()))::int
            FROM bot_provider_calls WHERE account_key=$1 AND retry_at IS NOT NULL) AS wait
         FROM bot_provider_calls WHERE account_key=$1 AND started_at>statement_timestamp()-interval '1 second' AND NOT held`,
-        [key],
+        [key, lookup],
       );
       const wait = Math.max(counts.wait ?? 0, limit && counts.used >= limit ? 1 : 0);
       const {
@@ -64,8 +64,8 @@ export function graph(o: Owner, reminder = false, onSend?: () => void) {
         // Only local contention may retry at the next slot. An upstream
         // Retry-After must follow the normal cooldown and revalidation path.
         refillMs:
-          route === metaRoutes.send && !(counts.wait > 0) && wait
-            ? Math.max(20, Math.min(1000, counts.refill_ms + 5))
+          (lookup || route === metaRoutes.send) && !(counts.wait > 0) && wait
+            ? Math.max(20, Math.min(1005, counts.refill_ms + 5))
             : undefined,
       };
     }, controlDb());

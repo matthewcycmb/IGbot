@@ -87,7 +87,7 @@ export type BotReply = {
   emailReminderId?: string;
   pin?: PinAction;
   appointment?: Appointment;
-  form?: { id: string; submit: boolean; sender: string; approvalTurns?: number };
+  form?: { id: string; submit: boolean; sender: string; approvalTurns?: number; snappy?: true };
   omitQuote?: true;
   awaitingSite?: true;
   previewUrl?: string;

@@ -5,10 +5,11 @@ import { enabledBranch } from './waitlist';
 import { tableBrowser } from './table-browser';
 import { createComputerChrome } from './computer-chrome';
 import { validFormValue, type FormValues } from './request-form';
-import { bookingReference } from './salon-types';
+import { matchesNumber, snappyJoin as join, submitLineup } from './snappy-receipt';
+export { confirmedSnappyReceipt } from './snappy-receipt';
 
 type Preview = { fingerprint: string; waiting?: number };
-type Outcome = 'failed' | 'verification' | 'unknown' | 'confirmed';
+type Outcome = 'failed' | 'verification' | Awaited<ReturnType<typeof submitLineup>>;
 type Approval = {
   fingerprint: string;
   party: string;
@@ -17,7 +18,6 @@ type Approval = {
   beforeFill?: () => Promise<boolean>;
 };
 const host = 'https://gosnappy.io';
-const join = host + '/v1/la/lineup';
 const terms = host + '/terms-of-service.html';
 const privacy = host + '/privacy-policy.html';
 const anchorURL = 'https://www.google.com/recaptcha/api2/anchor?';
@@ -173,24 +173,6 @@ function verification(request: Request) {
   );
 }
 
-// The site uses numeric and decimal-string IDs. Never coerce an array,
-// boolean or object into evidence of the approved branch or party.
-const matchesNumber = (value: unknown, expected: string) => value === expected || value === Number(expected);
-
-export function confirmedSnappyReceipt(value: unknown, store: string, party: string) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const result = value as Record<string, unknown>;
-  return (
-    result.status === 'ACTIVE' &&
-    (result.success === undefined || result.success === true) &&
-    result.error == null &&
-    bookingReference(result.myLineupCode) &&
-    bookingReference(result.myUuId) &&
-    matchesNumber(result.numberOfGuests, party) &&
-    (!Object.hasOwn(result, 'storeId') || matchesNumber(result.storeId, store))
-  );
-}
-
 function sameRequest(request: Request, id: string, approval: Approval, force: boolean) {
   const body = request.postDataJSON();
   return (
@@ -222,13 +204,12 @@ async function session(url: string, street: string, approval?: Approval): Promis
   check(!cloud || engine?.remote);
   const chrome = await (engine ? engine.open('gosnappy.io') : createComputerChrome(false));
   let armed = false,
-    sent = false,
     finalizing = false,
     finished = false,
-    confirmed = false,
     blocked = false,
     opened = false,
     verified = '';
+  let receipt: ReturnType<typeof submitLineup> | undefined;
   let phase = 'opening';
   let verificationRequired = false;
   try {
@@ -246,7 +227,12 @@ async function session(url: string, street: string, approval?: Approval): Promis
     };
     context.on('page', stop);
     page.on('download', stop);
-    page.on('dialog', stop);
+    page.on('dialog', (dialog) => {
+      // An open prompt can stall Chromium shutdown even after the server
+      // has received a receipt. Never accept it or release another request.
+      void dialog.dismiss().catch(() => {});
+      stop();
+    });
     await context.routeWebSocket('**/*', (socket) => socket.close());
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -255,13 +241,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
         const target = request.url();
         const post = request.method() === 'POST' && target === join;
         const captcha = verification(request);
-        check(
-          !blocked &&
-            !sent &&
-            !finalizing &&
-            !request.redirectedFrom() &&
-            (armed || request.method() === 'GET'),
-        );
+        check(!blocked && !finalizing && !request.redirectedFrom() && (armed || request.method() === 'GET'));
         if (!opened && request.isNavigationRequest() && request.method() === 'GET' && target === url)
           opened = true;
         else if (post) {
@@ -285,8 +265,6 @@ async function session(url: string, street: string, approval?: Approval): Promis
             stop();
             return;
           }
-          sent = true;
-          phase = 'receipt';
         } else if (!captcha && (!publicGet(request, id) || request.isNavigationRequest() || armed)) {
           if (target.startsWith('https://www.google.com/recaptcha/api2/bframe?')) verificationRequired = true;
           if (request.isNavigationRequest() || request.method() !== 'GET') stop();
@@ -304,6 +282,14 @@ async function session(url: string, street: string, approval?: Approval): Promis
           'accept-encoding',
         ])
           delete headers[key];
+        if (post) {
+          const payload = request.postDataBuffer();
+          check(approval && payload && !blocked && !receipt);
+          receipt = submitLineup(id, approval.party, headers, new Uint8Array(payload));
+          // The server owns the only write. The page must never dispatch
+          // a second copy or navigate to a URL containing contact details.
+          return await route.abort();
+        }
         const response = await fetch(target, {
           method: request.method(),
           headers,
@@ -322,14 +308,6 @@ async function session(url: string, street: string, approval?: Approval): Promis
           chunks.push(chunk);
         }
         const bytes = Buffer.concat(chunks);
-        if (post) {
-          confirmed =
-            !!approval &&
-            /^application\/json\b/i.test(response.headers.get('content-type') ?? '') &&
-            confirmedSnappyReceipt(JSON.parse(bytes.toString()), id, approval.party);
-          finished = true;
-          return await route.abort();
-        }
         if (captcha && target.startsWith(anchorURL)) verified = target;
         const safe = Object.fromEntries(response.headers);
         for (const key of [
@@ -345,7 +323,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
         if (attempt) finished = true;
         // A rejected first payload is terminal. Late duplicates must never
         // end the wait for the first request's receipt or cause a retry.
-        if (request.url() === join && !finalizing && !sent) {
+        if (request.url() === join && !finalizing) {
           phase = 'request_mismatch';
           stop();
         }
@@ -381,10 +359,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
     armed = true;
     phase = 'verification';
     await form.locator('button[type=submit]').click();
-    for (let i = 0; i < 100 && !sent && !finished && !blocked; i++)
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    // A slow verification must not consume the 5.5s receipt fetch budget.
-    for (let i = 0; i < 60 && sent && !finished && !blocked; i++)
+    for (let i = 0; i < 100 && !receipt && !finished && !blocked; i++)
       await new Promise((resolve) => setTimeout(resolve, 100));
   } catch {
     if (!approval) throw Error('Snappy handoff required');
@@ -392,10 +367,11 @@ async function session(url: string, street: string, approval?: Approval): Promis
     blocked = true;
     await chrome.close().catch(() => {});
   }
-  if (confirmed) return 'confirmed';
+  // Once sent, even a dialog, closed tab or click exception cannot cut
+  // short the bounded server-side receipt check.
+  if (receipt) return receipt;
   // Log a fixed stage only. Never log the phone, name, URL or browser errors.
-  console.warn('Snappy waitlist incomplete', { phase, sent });
-  if (sent) return 'unknown';
+  console.warn('Snappy waitlist incomplete', { phase, sent: false });
   if (verificationRequired || phase === 'verification_frame' || phase === 'verification')
     return 'verification';
   return 'failed';

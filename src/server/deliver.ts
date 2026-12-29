@@ -200,6 +200,7 @@ async function rememberSend(
   sentAt: string,
   text: string,
   reply?: BotReply,
+  correction = false,
 ) {
   const recent = history(row)
     .filter((m) => Date.parse(m.at) > Date.now() - 86400000)
@@ -213,7 +214,7 @@ async function rememberSend(
     ...(reply?.browserPage && !row.is_group && { browserPage: reply.browserPage }),
     ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
     ...(reply?.reminderOffer && { reminderOffer: reply.reminderOffer }),
-    ...(reply?.form && !reply.form.submit && { privateForm: true as const }),
+    ...(reply?.form && (!reply.form.submit || correction) && { privateForm: true as const }),
   });
   await c.query("UPDATE threads SET history=$1,history_until=now()+interval '24 hours' WHERE id=$2", [
     seal(row.id, recent),
@@ -237,6 +238,7 @@ export async function deliverNext(
   const timings: Record<string, number> = {};
   let sourceTime: Date | undefined;
   let refillMs: number | undefined;
+  let historyDelay: number | undefined;
   let complete: (() => Promise<void>) | undefined;
   let prepareBooking: (() => Promise<void>) | undefined;
   const hint = d.cue ? await suggestNudge(d.cue, injected) : undefined;
@@ -307,6 +309,7 @@ export async function deliverNext(
             ? open<BotReply>(row.id, reservation.reply_body)
             : undefined);
       if (row.support_paused && d.kind === 'reply' && !reply?.support) return finish('cancelled');
+      let correction = false;
       if (reply?.reminderDueAt && Date.parse(reply.reminderDueAt) <= Date.now()) return finish('cancelled');
       if (
         reply?.payUrl &&
@@ -400,6 +403,19 @@ export async function deliverNext(
                 senderId: m.self ? o.self_id! : recipient.id,
               }));
             } catch (error) {
+              // A quick correction may land in the same two-read window as
+              // the first request. Only a local hold before the form action
+              // can wait. Never repeat a provider write or ignore Retry-After.
+              if (
+                reply?.form?.snappy &&
+                reply.form.submit &&
+                !historyDelay &&
+                error instanceof MetaAdmissionHold &&
+                error.refillMs
+              ) {
+                historyDelay = error.refillMs;
+                return;
+              }
               // This is before any external submission. Never turn an ambiguous
               // submission or send failure into a claim that nothing happened.
               if (
@@ -562,6 +578,13 @@ export async function deliverNext(
             if (typeof result !== 'string') {
               appointment = 'appointment' in result ? result.appointment : undefined;
               if ('issue' in result && isTaskReason(result.issue)) issue = result.issue;
+              if ('correction' in result) {
+                // Keep the original delivery classified as a submission (no
+                // replay), but bind the next private answer to this exact
+                // question. Reporting must not append text to the notice.
+                correction = true;
+                await recordTaskReport('checkout', row, JSON.stringify(keys(d)));
+              }
             }
             text = chatVoice(typeof result === 'string' ? result : result.text);
             digest = mac('outbound', text);
@@ -595,7 +618,7 @@ export async function deliverNext(
           d.kind === 'reply' &&
           reply &&
           row.bot_approved &&
-          (!reply.form || reply.form.submit) &&
+          (!reply.form || (reply.form.submit && !correction)) &&
           !reply.setupToken &&
           !reply.payUrl &&
           !reply.pin &&
@@ -782,7 +805,7 @@ export async function deliverNext(
       if (row.bot_approved && !reply?.support) {
         if (meta && d.kind === 'reply' && reply?.emailReminderId)
           await acknowledgeReminderMail(c, row.id, reply.emailReminderId, d.plan_id);
-        await rememberSend(c, row, receipt.id, sentAt, text, reply);
+        await rememberSend(c, row, receipt.id, sentAt, text, reply, correction);
       }
       if (
         !meta &&
@@ -831,6 +854,12 @@ export async function deliverNext(
   try {
     if (scheduled) await withReminderCapacity(send);
     else await send();
+    if (historyDelay) {
+      // Keep the durable claim but release the connection and thread lock.
+      // A fresh preflight rechecks the account, cancellation and chat.
+      await new Promise((resolve) => setTimeout(resolve, historyDelay));
+      await send();
+    }
     if (complete) signals?.waitingForReceipt();
   } finally {
     if (complete) await complete();

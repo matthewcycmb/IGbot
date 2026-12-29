@@ -241,6 +241,81 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   assert.equal((await db().query('SELECT 1 FROM bot_booking_receipts')).rowCount, 0);
   delete process.env.APP_ORIGIN;
 
+  await t.test(
+    'Big Way checks a different phone against only the requester’s own saved number',
+    async (tc) => {
+      const env = process.env;
+      process.env = { ...env, HUGO_PERSONAL_SETUP: '1' };
+      tc.after(() => {
+        process.env = env;
+        submissions.length = 0;
+      });
+      for (const mode of ['matching', 'confirm', 'no profile', 'change', 'cancel', 'altered prompt']) {
+        await tc.test(mode, async () => {
+          await db().query('DELETE FROM bot_provider_calls');
+          peer = String(BigInt(peer) + 100n);
+          haveHistory = true;
+          replies.length = transcript.length = reads.length = submissions.length = 0;
+          if (mode !== 'no profile')
+            await transaction((c) =>
+              savePreferences(c, mac('reservation-actor', peer), {
+                name: 'Saved Name',
+                // The cancellation case differs only in area code. Compare all digits,
+                // even though Hugo may only display the last four entered by the user.
+                phone:
+                  mode === 'matching'
+                    ? '(236) 555-0148'
+                    : mode === 'cancel'
+                      ? '+16045550148'
+                      : '+12365550149',
+              }),
+            );
+          const turn = async (id: string, text: string) => {
+            await receive(id, text);
+            await deliver();
+            return replies.at(-1)!;
+          };
+          await turn('ask', 'join Big Way Coquitlam waitlist for 3');
+          if (mode === 'confirm') {
+            assert.match(await turn('number', '236 555 0148'), /name/i);
+            assert.equal(submissions.length, 0);
+          }
+          const first = await turn('details', mode === 'confirm' ? 'Casey' : 'Casey, 236 555 0148');
+          if (mode !== 'matching' && mode !== 'no profile') {
+            assert.equal(submissions.length, 0);
+            assert.match(first, /ending in 0148.*change number/i);
+            assert.doesNotMatch(replies.join(' '), /0149|555|604|Saved Name|Casey/i);
+            if (mode === 'confirm') {
+              assert.match(await turn('uncertain', 'maybe'), /ending in 0148/i);
+              assert.equal(submissions.length, 0);
+              await turn('yes', 'yes');
+            } else if (mode === 'change') {
+              const question = await turn('change', 'change number');
+              assert.match(question, /mobile number\?[\s\S]*promo texts/i);
+              assert.doesNotMatch(question, /0148|0149|555|Saved Name|Casey/i);
+              assert.equal(submissions.length, 0);
+              await turn('fixed', '236 555 0149');
+            } else if (mode === 'cancel') {
+              assert.match(await turn('cancel', 'no'), /cancelled/i);
+              assert.equal(submissions.length, 0);
+              return;
+            } else {
+              transcript.at(-1)!.message = first.replace('0148', '0147');
+              await turn('approve', 'yes');
+              assert.equal(submissions.length, 0);
+              assert.doesNotMatch(replies.join(' '), /you’re on the waitlist/i);
+              return;
+            }
+          } else assert.equal(replies.length, 2);
+          assert.match(replies.at(-1)!, /on the waitlist.*Coquitlam.*for 3/i);
+          assert.deepEqual(submissions, [
+            { name: 'Casey', phone: mode === 'change' ? '+12365550149' : '+12365550148', partySize: '3' },
+          ]);
+        });
+      }
+    },
+  );
+
   for (const scenario of [
     'same second',
     'next second',
@@ -365,6 +440,106 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         assert.match(replies[1], /check your texts/i);
         assert.doesNotMatch(replies[1], /https:|you’re on the waitlist/i);
       }
+    });
+  }
+
+  for (const scenario of [
+    'rejected',
+    'invalid_mobile',
+    'duplicate',
+    'challenge',
+    'limited',
+    'closed',
+    'same number',
+    'link',
+    'cancel',
+    'edited notice',
+  ] as const) {
+    await t.test('Coquitlam · merchant ' + scenario, async (tc) => {
+      const outcome =
+        scenario === 'same number' ||
+        scenario === 'link' ||
+        scenario === 'cancel' ||
+        scenario === 'edited notice'
+          ? 'rejected'
+          : scenario;
+      const original = browser;
+      tc.after(() => {
+        browser = original;
+      });
+      const attempts: string[] = [];
+      browser = {
+        async inspectSnappy() {
+          return { fingerprint: 'store-form', waiting: 3 };
+        },
+        async submitSnappy(_url, _street, _fingerprint, fields, consent, current) {
+          assert(current && (await current()));
+          assert.equal(fields.name, 'casey vale');
+          assert.equal(fields.partySize, '4');
+          attempts.push(fields.phone!);
+          if (attempts.length === 1) return outcome;
+          assert.equal(consent.promptId, 'out-2');
+          return outcome === 'invalid_mobile' ? 'confirmed' : 'rejected';
+        },
+      };
+      await db().query('DELETE FROM bot_provider_calls; DELETE FROM bot_web_budget');
+      peer = String(BigInt(peer) + 100n);
+      haveHistory = true;
+      replies.length = transcript.length = reads.length = 0;
+      const priorPhotos = photos.length;
+      const chat = metaChatId(account, peer);
+      const drafts = async () =>
+        (await db().query('SELECT 1 FROM bot_actions WHERE chat_id=$1', [chat])).rowCount;
+      await receive('merchant-request', 'hugo book me a table at bigway coquitlam');
+      await deliver();
+      await receive('merchant-mobile', 'casey vale 2365550152 and 4');
+      transcript.push(message('merchant-card', '', false));
+      await deliver();
+      assert.deepEqual(attempts, ['+12365550152']);
+      assert.equal(replies.length, 2);
+      assert.equal(photos.length, priorPhotos);
+      assert.doesNotMatch(replies[1], /casey|236555|couldn’t verify the result|you’re on the waitlist/i);
+      if (outcome === 'rejected' || outcome === 'invalid_mobile') {
+        assert.match(replies[1], /0152.*mobile number\?/s);
+        assert.match(replies[1], /promo texts/);
+        assert.equal(await drafts(), 1);
+        if (
+          scenario === 'same number' ||
+          scenario === 'link' ||
+          scenario === 'cancel' ||
+          scenario === 'edited notice'
+        ) {
+          if (scenario === 'edited notice') transcript.at(-1)!.message = 'changed question';
+          await receive(
+            'no-replay',
+            scenario === 'same number'
+              ? '+1 (236) 555-0152'
+              : scenario === 'edited notice'
+                ? '236 555 0151'
+                : scenario,
+          );
+          await deliver();
+          assert.equal(attempts.length, 1);
+          assert.equal(photos.length, priorPhotos);
+          assert.equal(await drafts(), 0);
+          if (scenario === 'link' || scenario === 'same number')
+            assert.match(replies[2], /https:\/\/gosnappy.io\/lineup\/\?force=true&storeId=5065$/);
+          if (scenario === 'cancel') assert.match(replies[2], /cancelled/i);
+          return;
+        }
+        await receive('corrected-mobile', '236 555 0151');
+        transcript.push(message('corrected-card', '', false));
+        await deliver();
+        assert.deepEqual(attempts, ['+12365550152', '+12365550151']);
+        if (outcome === 'invalid_mobile') assert.match(replies[2], /on the waitlist.*Coquitlam.*for 4/i);
+        else assert.match(replies[2], /Snappy.*https:\/\/gosnappy.io\/lineup/s);
+      } else if (outcome === 'duplicate') {
+        assert.match(replies[1], /already.*check/i);
+        assert.doesNotMatch(replies[1], /https:/);
+      } else if (outcome === 'limited') assert.match(replies[1], /later/i);
+      else if (outcome === 'closed') assert.match(replies[1], /isn’t taking/i);
+      else assert.match(replies[1], /verification.*https:\/\/gosnappy.io\/lineup/s);
+      assert.equal(await drafts(), 0);
     });
   }
 

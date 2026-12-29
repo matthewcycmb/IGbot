@@ -18,7 +18,14 @@ export type FormDraft = Awaited<ReturnType<typeof inspectForm>> & {
   delivery?: { prompt?: { id: string; text: string } };
   question?: string;
   mobileProof?: { id: string; text: string; source: string };
-  snappy?: { street: string; place?: string; engine: string; waiting?: number };
+  snappy?: {
+    street: string;
+    place?: string;
+    engine: string;
+    waiting?: number;
+    reviewPhone?: true;
+    rejectedPhone?: string;
+  };
 };
 const labels: Record<FormField, string> = {
   partySize: 'party size',
@@ -454,6 +461,21 @@ function mobileNotice(d: FormDraft) {
   );
 }
 
+export function correctionPrompt(d: FormDraft, lastFour: string, invalid: boolean) {
+  const reason = invalid
+    ? 'Snappy rejected the number ending in ' + lastFour + '.'
+    : 'Snappy rejected the request. I used the number ending in ' + lastFour + '.';
+  return chatVoice(
+    d.spec.label +
+      ' for ' +
+      d.values.partySize +
+      ' · ' +
+      reason +
+      ' If that’s right, say “link” to finish on Snappy. Otherwise, what’s your correct mobile number?\n\n' +
+      mobileNotice(d),
+  );
+}
+
 function mobileQuestion(d: FormDraft, missing: FormField[], retry: boolean) {
   const { place, waiting } = d.snappy!;
   const branch = place ?? d.spec.label.replace(/^Big Way /, '');
@@ -503,6 +525,16 @@ export function wasMobileNotice(d: FormDraft, text: string) {
 
 export function formPrompt(d: FormDraft, retry = false) {
   const missing = missingFields(d);
+  if (d.snappy?.reviewPhone && !missing.length)
+    return (
+      'Quick check, should I join the waitlist at ' +
+      d.spec.label +
+      ' for ' +
+      d.values.partySize +
+      ' with the number ending in ' +
+      d.values.phone!.slice(-4) +
+      '? Reply “yes” or “change number”.'
+    );
   if (d.spec.published && !missing.length) {
     const { label, url, button, publishedZone } = d.spec;
     const { date, time, partySize, service } = d.values;

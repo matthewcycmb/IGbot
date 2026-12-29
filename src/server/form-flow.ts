@@ -107,6 +107,7 @@ import {
   formSummary,
   partyCount,
   correction,
+  correctionPrompt,
   formCheckIn,
   formPrompt,
   missingField,
@@ -164,7 +165,16 @@ function canUsePublishedForm(t: Thread, url: string) {
     !destinations().some((s) => s.url === url)
   );
 }
-const needsReview = (d: FormDraft) => !!d.saved || !!d.spec.published;
+const needsReview = (d: FormDraft) => !!d.saved || !!d.spec.published || !!d.snappy?.reviewPhone;
+
+// Only compare a number the requester just supplied after the Snappy notice.
+// Never substitute, retain or show the phone from the private booking profile.
+async function differentMobile(c: PoolClient, t: Thread, actor: string, phone: string) {
+  if (t.is_group || !isMetaChat(t.id) || !t.meta_recipient || metaMode() !== 'active') return false;
+  const saved = (await readPreferences(c, actor))?.phone;
+  const national = (number: string) => number.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  return !!saved && national(saved) !== national(phone);
+}
 
 async function publishedDraft(
   t: Thread,
@@ -381,7 +391,7 @@ async function store(
   );
   return {
     text: d.question ?? 'I couldn’t verify that submission.',
-    form: { id, submit, sender: m.senderId },
+    form: { id, submit, sender: m.senderId, ...(submit && d.snappy && { snappy: true as const }) },
     omitQuote: true,
   };
 }
@@ -783,6 +793,8 @@ export async function formTurn(
     const ask = (retry = false, prefix = '') =>
       store(c, t, m, d, { previous: row, last: prompt, retry, prefix });
     if (checkIn) return ask(false, 'I’m here. ');
+    if (d.snappy?.rejectedPhone && /^(?:link|same number|it['’]?s right|that['’]?s right)[.!?]*$/i.test(text))
+      return close('I won’t send it again. You can check with ' + d.spec.label + ' here 👇\n' + d.spec.url);
     if (
       d.snappy &&
       /^(?:show (?:me )?)?(?:terms(?: and privacy)?|privacy(?: policy)?|terms of service|links?)[?!. ]*$/i.test(
@@ -808,7 +820,10 @@ export async function formTurn(
     const edit = correction(d, text);
     if (edit) {
       delete d.values[edit];
-      if (edit === 'phone') delete d.mobileProof;
+      if (edit === 'phone') {
+        delete d.mobileProof;
+        if (d.snappy) delete d.snappy.reviewPhone;
+      }
       return ask();
     }
     if (!field && needsReview(d)) {
@@ -822,12 +837,14 @@ export async function formTurn(
       return close(
         'I can’t verify that service. Please finish directly on the site. Nothing was sent.\n' + d.spec.url,
       );
-    if (needsNotice && d.values.phone) {
+    if (needsNotice && d.snappy && d.values.phone) {
       if (!disclosed) {
         delete d.values.phone;
         return ask();
       }
       d.mobileProof = { id: prompt.id, text: prompt.text, source: m.id };
+      if (await differentMobile(c, t, actor, d.values.phone)) d.snappy.reviewPhone = true;
+      else delete d.snappy.reviewPhone;
     }
     return ask(!ok);
   }
@@ -1383,7 +1400,9 @@ export async function checkedFormReply(
   recent: RemoteMessage[],
   transport?: FormTransport,
   recordReceipt?: ReceiptRecorder,
-): Promise<boolean | string | { text: string; appointment: Appointment }> {
+): Promise<
+  boolean | string | { text: string; appointment: Appointment } | { text: string; correction: true }
+> {
   if (
     !marker.sender ||
     scope() !== 'bot' ||
@@ -1539,6 +1558,14 @@ export async function checkedFormReply(
       !proof ||
       !notice ||
       !phone ||
+      !d.values.phone ||
+      (d.snappy.reviewPhone
+        ? !prompt ||
+          phone.id === source ||
+          Date.parse(phone.at) > cutoff ||
+          !prompt.text.endsWith(chatVoice(formPrompt(d))) ||
+          !acceptsBooking(addressedText(answer.text, botHandle() ?? 'hugo') ?? answer.text)
+        : await differentMobile(c, t, actor, d.values.phone)) ||
       !row.sources.includes(phone.id) ||
       notice.text !== proof.text ||
       !wasMobileNotice(d, notice.text) ||
@@ -1552,6 +1579,18 @@ export async function checkedFormReply(
       )
     )
       return clear('I couldn’t verify the number request, so I didn’t join.');
+    const phoneKey = mac('snappy-rejected', JSON.stringify([row.id, d.values.phone]));
+    if (d.snappy.rejectedPhone) {
+      if (phoneKey === d.snappy.rejectedPhone)
+        return clear(
+          'That’s the same number. I won’t send it again. Check with ' +
+            d.spec.label +
+            ' here 👇\n' +
+            d.spec.url,
+        );
+      if (!(await admitBrowser(t, actor)))
+        return clear((await browserLimitReply(t, actor)) + ' ' + d.spec.url);
+    }
     const browser = await waitlistBrowser(transport);
     const status = await browser.submitSnappy(
       d.spec.url,
@@ -1561,6 +1600,37 @@ export async function checkedFormReply(
       { kind: 'mobile-after-notice', promptId: proof.id },
       beforeFill,
     );
+    if (status === 'rejected' || status === 'invalid_mobile') {
+      // One explicit replacement in this private draft. Never resubmit on
+      // an acknowledgment, an unchanged number, or an ambiguous outcome.
+      if (d.snappy.rejectedPhone || row.sources.length >= 14 || !(await beforeFill()))
+        return clear(
+          'Snappy didn’t accept the request. Please check with ' + d.spec.label + ' here 👇\n' + d.spec.url,
+        );
+      const lastFour = d.values.phone.slice(-4);
+      delete d.values.phone;
+      delete d.mobileProof;
+      delete d.delivery;
+      delete d.snappy.reviewPhone;
+      d.snappy.rejectedPhone = phoneKey;
+      d.question = correctionPrompt(d, lastFour, status === 'invalid_mobile');
+      await c.query("UPDATE bot_actions SET payload=$2, updated_at=now() WHERE id=$1 AND state='draft'", [
+        row.id,
+        seal(binding(t, row.id), d),
+      ]);
+      return { text: d.question, correction: true };
+    }
+    if (status === 'duplicate')
+      return clear(
+        'Snappy says there may already be an entry. Check your texts or ask ' +
+          d.spec.label +
+          ' before joining again.',
+      );
+    if (status === 'limited')
+      return clear('Snappy is limiting requests. Please check with ' + d.spec.label + ' or try later.');
+    if (status === 'closed') return clear(d.spec.label + ' isn’t taking waitlist entries right now.');
+    if (status === 'challenge')
+      return clear('Snappy needs you to finish verification. Open the waitlist here 👇\n' + d.spec.url);
     if (status === 'verification')
       return clear(
         'Snappy couldn’t finish verification. I didn’t join the waitlist. You can finish here 👇\n' +
