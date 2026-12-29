@@ -4,9 +4,9 @@ import { directMessages, mac, open, seal } from './config';
 import { controlDb, db, owner, transaction, type Owner, type Thread } from './db';
 import { ingestMessage } from './inbox';
 import { graph, recordGraphFailure } from './meta-transport';
-import { metaFields, MetaError } from './meta-client';
+import { metaFields, MetaError, type MetaClient } from './meta-client';
 import { channelOwner, metaBinding, metaChatId, metaMode, metaReady, metaWindowMs } from './meta-config';
-import type { MetaEvent } from './meta-events';
+import { metaMessageKey, type MetaEvent } from './meta-events';
 
 const credential = () => mac('meta-credential', process.env.META_IG_ACCESS_TOKEN ?? '');
 export async function metaStatus(o: Owner) {
@@ -52,6 +52,52 @@ export function metaPayload(
   return e.kind === 'reaction'
     ? { ...base, kind: 'reaction', removed: !!e.removed }
     : { ...base, kind: e.kind === 'edit' ? 'update' : e.kind };
+}
+
+// A WhatsApp phone preview has its own Graph ID but no signed DM. Exclude
+// only an empty companion to a verified phone message, before *both* missed
+// webhook recovery and the last-message check. Graph timestamps lose millis.
+export async function withoutPhonePreviews(
+  c: PoolClient,
+  chat: string,
+  account: string,
+  peer: string,
+  history: Awaited<ReturnType<MetaClient['history']>>,
+) {
+  const candidates = history.flatMap((item, i) => {
+    const previous = history[i - 1];
+    if (!item.emptyItem || !previous || previous.self || item.self || item.text || item.replyTo) return [];
+    const delta = Date.parse(item.at) - Date.parse(previous.at);
+    if (
+      delta < 0 ||
+      delta > 1000 ||
+      !/(?:^|[^\d])(?:\+?1[ ().-]*)?\(?[2-9]\d{2}\)?[ .-]*[2-9]\d{2}[ .-]*\d{4}(?!\d)/.test(previous.text)
+    )
+      return [];
+    return [{ item, previous }];
+  });
+  if (!candidates.length) return history;
+  // Never hide a known message (including an edit to empty), or infer a
+  // phone answer from unverified history. Batch all candidates in one read.
+  const { rows } = await c.query<{ card: string }>(
+    `
+    SELECT a.card FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+      AS a(card,source,digest,source_event,card_event)
+    JOIN events e ON e.id=a.source_event AND e.chat_id=$1 AND e.body IS NULL
+    JOIN message_marks m ON m.chat_id=$1 AND m.message_id=a.source AND m.digest=a.digest
+    WHERE NOT EXISTS(SELECT 1 FROM message_marks WHERE chat_id=$1 AND message_id=a.card)
+      AND NOT EXISTS(SELECT 1 FROM events WHERE id=a.card_event)`,
+    [
+      chat,
+      candidates.map((x) => x.item.id),
+      candidates.map((x) => x.previous.id),
+      candidates.map((x) => mac('content', x.previous.text)),
+      candidates.map((x) => metaMessageKey(account, peer, x.previous.id)),
+      candidates.map((x) => metaMessageKey(account, peer, x.item.id)),
+    ],
+  );
+  const skip = new Set(rows.map((r) => r.card));
+  return history.filter((item) => !skip.has(item.id));
 }
 
 // Only a signed recent DM establishes webhook proof. In verify mode store

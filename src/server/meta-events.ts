@@ -79,6 +79,18 @@ const event = z.object({
 const envelope = z.object({ ...flags, object: z.literal('instagram'), entry: z.array(z.unknown()) });
 const entry = z.object({ ...flags, id: account, messaging: z.array(z.unknown()) });
 
+function eventKey(accountId: string, senderId: string, ...parts: unknown[]) {
+  return (
+    'meta:' +
+    createHash('sha256')
+      .update(JSON.stringify([accountId, senderId, ...parts]))
+      .digest('base64url')
+  );
+}
+
+export const metaMessageKey = (accountId: string, senderId: string, mid: string) =>
+  eventKey(accountId, senderId, 'new', mid);
+
 function normalize(raw: unknown, accountId: string, now: number): MetaEvent | undefined {
   const m = event.safeParse(raw).data;
   if (!m || m.recipient.id !== accountId || m.sender.id === accountId) return;
@@ -90,11 +102,7 @@ function normalize(raw: unknown, accountId: string, now: number): MetaEvent | un
   if (timestamp > now + 60_000 || timestamp < now - 36 * 3600_000) return;
   const senderId = m.sender.id;
   const at = new Date(timestamp).toISOString();
-  const key = (...parts: unknown[]) =>
-    'meta:' +
-    createHash('sha256')
-      .update(JSON.stringify([accountId, senderId, ...parts]))
-      .digest('base64url');
+  const key = (...parts: unknown[]) => eventKey(accountId, senderId, ...parts);
   if (reaction) {
     // Unreact omits both emoji and reaction. The planner uses a removed
     // heart to withdraw only a prior reaction-based confirmation.
@@ -141,7 +149,7 @@ function normalize(raw: unknown, accountId: string, now: number): MetaEvent | un
     id,
     kind: 'new',
     text,
-    eventId: key('new', id),
+    eventId: metaMessageKey(accountId, senderId, id),
     ...(item.reply_to?.mid && { replyTo: item.reply_to.mid }),
   };
 }

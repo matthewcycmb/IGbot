@@ -491,6 +491,35 @@ test('bounded form preflight reads only the authorized conversation and verifies
   );
   assert.deepEqual(routes, [metaRoutes.conversations, metaRoutes.conversation]);
 });
+test('only a truly empty incoming Graph row can be a phone preview', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const blank = { ...incoming, message: '' };
+  const { client, calls } = fixture(t, multi, {
+    id: chatId,
+    messages: {
+      data: [
+        { ...blank, id: 'preview' },
+        { ...blank, id: 'attachment', attachments: { data: [{ id: 'file' }] } },
+        { ...blank, id: 'share', shares: { data: [{ link: 'https://example.org' }] } },
+        { ...blank, id: 'null', message: null },
+        { ...blank, id: 'quoted', reply_to: { mid: 'prior' } },
+        { ...blank, id: 'redacted', message: 'https://example.org/connect#' + 'a'.repeat(43) },
+        { ...blank, id: 'cancel', message: 'cancel' },
+        { ...outgoing, message: '' },
+      ],
+    },
+  });
+  const page = await client.history(peer);
+  assert.deepEqual(
+    page.filter((m) => m.emptyItem).map((m) => m.id),
+    ['preview'],
+  );
+  assert.equal(page.length, 8);
+  const fields = new URL(calls[1].url).searchParams.get('fields')!;
+  for (const field of ['attachments', 'shares', 'reply_to']) assert(fields.includes(field));
+  assert(!JSON.stringify(page).includes('https://example.org'));
+});
+
 test('Unified Login can overfill the requested page without extending context or hiding a foreign peer', async (t) => {
   process.env.META_LOGIN = 'unified';
   const rows = Array.from({ length: 21 }, (_, i) => ({

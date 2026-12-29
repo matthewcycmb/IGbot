@@ -469,7 +469,7 @@ function mobileQuestion(d: FormDraft, missing: FormField[], retry: boolean) {
     : '';
   const queue =
     !d.question && d.values.partySize && waiting !== undefined
-      ? waiting + (waiting === 1 ? ' party waiting. ' : ' parties waiting. ')
+      ? 'Live waitlist · ' + waiting + (waiting === 1 ? ' party waiting. ' : ' parties waiting. ')
       : '';
   return intro + 'What’s your ' + name + phone + people + '?\n\n' + queue + mobileNotice(d);
 }

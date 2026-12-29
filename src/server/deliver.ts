@@ -25,7 +25,7 @@ import {
 } from '../planner';
 import { allowed, db, workerOwner, transaction, type Delivery, type Owner, type Thread } from './db';
 import { botHandle, mac, open, scope, seal } from './config';
-import { metaRecipient } from './meta-routing';
+import { metaRecipient, withoutPhonePreviews } from './meta-routing';
 import { isMetaChat, channelOwner } from './meta-config';
 import { graph, recordGraphFailure, MetaAdmissionHold } from './meta-transport';
 import { fitsMetaText, MetaError } from './meta-client';
@@ -381,13 +381,13 @@ export async function deliverNext(
                     turns: reply.form.approvalTurns,
                   }
                 : undefined;
-              recent = (await client.history(recipient.id, submission).then(checked('verify_history'))).map(
-                (m) => ({
-                  ...m,
-                  chatId: row.id,
-                  senderId: m.self ? o.self_id! : recipient.id,
-                }),
-              );
+              const page = await client.history(recipient.id, submission).then(checked('verify_history'));
+              const messages = await withoutPhonePreviews(c, row.id, client.accountId, recipient.id, page);
+              recent = messages.map((m) => ({
+                ...m,
+                chatId: row.id,
+                senderId: m.self ? o.self_id! : recipient.id,
+              }));
             } catch (error) {
               // This is before any external submission. Never turn an ambiguous
               // submission or send failure into a claim that nothing happened.

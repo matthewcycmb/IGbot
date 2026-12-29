@@ -132,6 +132,8 @@ const item = z.object({
   from: participant,
   to: page.extend({ data: z.tuple([participant]) }),
   message: z.string().nullish(),
+  attachments: z.unknown().optional(),
+  shares: z.unknown().optional(),
   reply_to: z.object({ mid }).nullish(),
 });
 // Unified Login can return more rows than the requested field limit. Check
@@ -400,7 +402,11 @@ export class MetaClient {
   // Always validate both participants on the entire returned page before
   // keeping only the newest messages, including on a directory cache hit.
   private async historyPage(recipientId: string, id: string, limit = 20) {
-    const fields = 'messages.limit(' + limit + '){id,created_time,from,to,message}';
+    // Unified Login includes a separate empty row after some phone numbers.
+    // Ask only for presence of media and shares to distinguish actual content.
+    const unified = this.#origin === 'https://graph.facebook.com';
+    const extra = unified ? ',reply_to,attachments.limit(1){id},shares.limit(1){link}' : '';
+    const fields = 'messages.limit(' + limit + '){id,created_time,from,to,message' + extra + '}';
     const data = await this.request(
       metaRoutes.conversation,
       encodeURIComponent(id) + '?fields=' + encodeURIComponent(fields),
@@ -424,6 +430,14 @@ export class MetaClient {
           id: m.id,
           at: new Date(at).toISOString(),
           text: historyText(m.message ?? '', self),
+          // Check the raw field. Redacted text, unknown payloads and actual
+          // attachments must never look like a phone preview.
+          ...(unified &&
+            !self &&
+            m.message === '' &&
+            !m.reply_to &&
+            m.attachments == null &&
+            m.shares == null && { emptyItem: true as const }),
           self,
           ...(m.reply_to && { replyTo: m.reply_to.mid }),
         };

@@ -82,7 +82,8 @@ test(
     });
     Object.assign(process.env, { HUGO_WEB_ENABLED: '1', HUGO_CLOUD: '0', HUGO_BIG_WAY_STORES: '5065' });
     let html = fixture;
-    const posts: string[] = [];
+    let receipt: typeof active & { storeId?: number } = active;
+    const posts: unknown[] = [];
     const seen: string[] = [];
     t.mock.method(globalThis, 'fetch', async (target: string, init: RequestInit) => {
       seen.push(target);
@@ -95,8 +96,8 @@ test(
           Buffer.from(init.body as Uint8Array).toString(),
           /offline-disclosure-id|mobile-after-notice/,
         );
-        posts.push(target);
-        return Response.json(posts.length === 1 ? active : { ...active, storeId: 2979 });
+        posts.push(JSON.parse(Buffer.from(init.body as Uint8Array).toString()));
+        return Response.json(receipt);
       }
       throw Error('offline');
     });
@@ -151,7 +152,30 @@ test(
       'failed',
     );
     assert.equal(posts.length, 1);
+    receipt = { ...active, storeId: 2979 };
     assert.equal(await submit(true), 'unknown');
     assert.equal(posts.length, 2);
+
+    await t.test('Coquitlam selects five instead of the default four and verifies the receipt', async () => {
+      html = fixture.replace('Waiting 20', 'Waiting 0');
+      receipt = { ...active, storeId: 5065, numberOfGuests: 5 };
+      const details = { partySize: '5', name: 'Casey', phone: '+12365550151' };
+      const before = posts.length;
+      const current = await inspectSnappy(url, street);
+      assert.equal(current.waiting, 0);
+      assert.equal(
+        await submitSnappy(url, street, current.fingerprint, details, notice, async () => true),
+        'confirmed',
+      );
+      assert.deepEqual(posts.slice(before), [
+        {
+          customerName: 'Casey',
+          telephone: '+12365550151',
+          numberOfGuests: '5',
+          storeId: 5065,
+          captchaToken: 'offline fixture only',
+        },
+      ]);
+    });
   },
 );

@@ -14,6 +14,7 @@ import type { BotReply } from '../src/server/group-bot';
 import type { SalonTools } from '../src/server/salon-flow';
 import { BrowserCapacityError } from '../src/server/table-browser';
 import { metaBinding, metaChatId } from '../src/server/meta-config';
+import { withoutPhonePreviews } from '../src/server/meta-routing';
 import { savePreferences } from '../src/server/personal-setup';
 import { addSalonEvent, salonCalendarOwner } from '../src/server/salon-calendar';
 import { history, processNext, type Client } from '../src/server/process';
@@ -128,7 +129,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   });
   let browser: FormTransport = {
     async inspectSnappy() {
-      return { fingerprint: 'fixture' };
+      return { fingerprint: 'fixture', waiting: 0 };
     },
     async submitSnappy(_url, _street, _fingerprint, values, _consent, beforeFill) {
       assert(beforeFill && (await beforeFill()));
@@ -227,6 +228,88 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   assert.doesNotMatch(replies.join(' '), /Casey Vale|16045550123|you.re on the waitlist/i);
   assert.equal((await db().query('SELECT 1 FROM bot_booking_receipts')).rowCount, 0);
   delete process.env.APP_ORIGIN;
+
+  for (const scenario of [
+    'same second',
+    'next second',
+    'cancel after preview',
+    'change after preview',
+  ] as const) {
+    await t.test('Coquitlam party of five with a history-only phone preview · ' + scenario, async () => {
+      await db().query('DELETE FROM bot_provider_calls');
+      peer = String(BigInt(peer) + 100n);
+      haveHistory = true;
+      replies.length = transcript.length = reads.length = 0;
+      const chat = metaChatId(account, peer);
+      const request = 'party-request';
+      const contact = 'party-number';
+      const text = 'Casey, 236 555 0151';
+      await receive(request, 'can you book a table at bigway for 5 people in coquitlam centre');
+      await deliver();
+      assert.match(replies[0], /Coquitlam Centre for 5.*name.*mobile number/i);
+      assert.match(replies[0], /live waitlist.*0 parties waiting/i);
+      await receive(contact, text);
+      // Graph rounds to seconds. The signed reply and its automatic card can
+      // straddle a second boundary even when they arrive milliseconds apart.
+      const stamp = Math.floor(Date.now() / 1000) * 1000;
+      for (const [i, m] of transcript.entries())
+        m.created_time = new Date(stamp - (2 - i) * 1000).toISOString();
+      const card = message('phone-card', '', false);
+      card.created_time = new Date(stamp + (scenario === 'next second' ? 1000 : 0)).toISOString();
+      transcript.push(card);
+      if (scenario === 'cancel after preview' || scenario === 'change after preview') {
+        const change = scenario === 'cancel after preview' ? 'cancel' : 'actually make it six';
+        transcript.push(message('real-change', change, false));
+        assert(await deliverNext(api, undefined, browser));
+        assert(await processNext(api, undefined, browser));
+        assert.equal((await db().query('SELECT 1 FROM bot_actions WHERE chat_id=$1', [chat])).rowCount, 0);
+        assert.equal(submissions.length, 0);
+        await db().query('DELETE FROM bot_provider_calls');
+        assert(await deliverNext(api, undefined, browser));
+        await deliver();
+        assert.equal(submissions.length, 0);
+        assert.doesNotMatch(replies.join(' '), /on the waitlist/i);
+        return;
+      }
+      await deliver();
+      assert.equal(await processNext(api, undefined, browser), false);
+      assert.equal(replies.length, 2);
+      assert.match(replies[1], /on the waitlist.*Coquitlam.*for 5/i);
+      assert.deepEqual(submissions, [{ name: 'Casey', phone: '+12365550151', partySize: '5' }]);
+      assert.equal(
+        (await db().query('SELECT 1 FROM message_marks WHERE chat_id=$1 AND message_id=$2', [chat, card.id]))
+          .rowCount,
+        0,
+      );
+      submissions.length = 0;
+      if (scenario === 'next second')
+        await transaction(async (c) => {
+          const answer = { id: contact, text, self: false, at: new Date(stamp).toISOString() };
+          const empty = {
+            id: card.id,
+            text: '',
+            self: false,
+            at: card.created_time,
+            emptyItem: true as const,
+          };
+          const filtered = (source = answer, item = empty) =>
+            withoutPhonePreviews(c, chat, account, peer, [source, item]);
+          assert.deepEqual(await filtered(), [answer]);
+          assert.equal((await filtered({ ...answer, id: 'unsigned' })).length, 2);
+          assert.equal((await filtered({ ...answer, text: 'Casey, 236 555 0199' })).length, 2);
+          assert.equal((await filtered(answer, { ...empty, id: request })).length, 2);
+          assert.equal(
+            (await filtered(answer, { ...empty, at: new Date(stamp + 2000).toISOString() })).length,
+            2,
+          );
+          await c.query('UPDATE message_marks SET digest=NULL WHERE chat_id=$1 AND message_id=$2', [
+            chat,
+            contact,
+          ]);
+          assert.equal((await filtered()).length, 2);
+        });
+    });
+  }
 
   // Another peer. Unified Login may ignore user_id and return several chats.
   await db().query('DELETE FROM bot_provider_calls');
