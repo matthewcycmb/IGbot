@@ -1,3 +1,7 @@
+import { agentSite, type AgentSite } from './agent-policy';
+import { bookAgent, quoteAgent, type AgentOffer } from './booking-agent';
+import type { Preferences } from './personal-setup';
+import { isDeepStrictEqual } from 'node:util';
 import { publishedBooking } from './concierge-discovery';
 import { documentHtml } from './public-document';
 import { localZone } from '../zone';
@@ -17,12 +21,19 @@ import { serviceIntent } from './service-request';
 import { suspicious, multipleBookings } from './hugo-safety';
 import { validFormValue } from './request-form';
 import { addSalonEvent } from './salon-calendar';
-import { claimBooking } from './booking-claim';
+import { bookingTimeKey, claimBooking } from './booking-claim';
+import type { PoolClient } from 'pg';
 import { enforcementActive } from './enforcement';
 
 type Target =
   | { kind: 'cal'; url: string; sourceSite?: string; service?: string; offer?: CalOffer }
-  | { kind: 'guest'; venue: ConciergeVenue; party?: number; offer?: SalonSlot };
+  | {
+      kind: 'guest';
+      venue: ConciergeVenue;
+      party?: number;
+      offer?: SalonSlot;
+      agent?: { site: AgentSite; quote?: AgentOffer };
+    };
 
 export type LinkedDraft = {
   kind: 'linked';
@@ -34,6 +45,8 @@ export type LinkedDraft = {
   question?: string;
   delivery?: { prompt: { id: string; text: string }; approval: string };
   calendar?: boolean;
+  profileRevision?: string;
+  manualDetails?: boolean;
 };
 export type LinkedAnswer = { text: string; draft?: LinkedDraft };
 export type LinkedTools = {
@@ -42,6 +55,7 @@ export type LinkedTools = {
   cal: typeof discoverCal;
   submitCal: typeof submitCal;
   add: typeof addSalonEvent;
+  agent?: { quote: typeof quoteAgent; book: typeof bookAgent };
 };
 const tools: LinkedTools = {
   find: findConciergeSlots,
@@ -56,7 +70,47 @@ export const linksEnabled = () =>
   process.env.HUGO_WEB_ENABLED === '1' &&
   process.env.HUGO_LINK_CHECKOUT !== '0';
 
-const practice = (t: Target) => t.kind === 'guest' && practiceVenue(t.venue);
+const practice = (t: Target) =>
+  t.kind === 'guest' && (practiceVenue(t.venue) || t.agent?.site.source === 'practice');
+const bookingActor = (t: Target, actor: string) => (practice(t) ? 'practice:' + actor : actor);
+const priorAttempt = 'I already tried a booking for that time. Check with the business before trying again.';
+
+// Availability does not prove the previous booking failed. Check the same
+// key as the final write before asking for contact details or a second yes.
+// The atomic claim remains necessary if two proposals race.
+export async function previousLinkedAttempt(
+  c: PoolClient,
+  d: LinkedDraft,
+  actor: string,
+): Promise<LinkedAnswer | undefined> {
+  const t = d.target;
+  if (d.delivery || !t.offer) return;
+  const attempt = await c.query(
+    "SELECT 1 FROM bot_booking_attempts WHERE source_key=$1 AND attempted_at>now()-interval '24 hours' LIMIT 1",
+    [bookingTimeKey(bookingActor(t, actor), t.offer.start)],
+  );
+  if (!attempt.rowCount) return;
+  if (t.kind !== 'guest' || !practice(t)) return { text: priorAttempt };
+  const text = 'I already tested that time. What other time should I try?';
+  const target: Target = {
+    kind: 'guest',
+    venue: t.venue,
+    party: t.party,
+    ...(t.agent && { agent: { site: t.agent.site } }),
+  };
+  return {
+    text,
+    draft: {
+      kind: 'linked',
+      zone: d.zone,
+      window: d.window,
+      target,
+      values: {},
+      expect: 'time',
+      question: text,
+    },
+  };
+}
 const direct = (t: Target) => (t.kind === 'guest' ? t.venue.url : t.url);
 const host = (t: Target) => new URL(direct(t)).hostname;
 const label = (d: LinkedDraft) => {
@@ -97,6 +151,7 @@ const label = (d: LinkedDraft) => {
         : 'a spot for ' + venue.service) +
     ' at ' +
     venue.name +
+    (target.agent?.quote?.selection.staff ? ' with ' + target.agent.quote.selection.staff : '') +
     ' in ' +
     venue.area +
     ' on ' +
@@ -108,6 +163,15 @@ export function validLinked(d: LinkedDraft) {
   const t = d.target;
   if (!linksEnabled() || (t.kind === 'cal' ? calLink(t.url) !== t.url : !t.venue.id.startsWith('guest-')))
     return false;
+  if (t.kind === 'guest' && (t.agent || t.venue.id.startsWith('guest-agent-'))) {
+    if (
+      !t.agent ||
+      process.env.HUGO_BROWSER_BOOKING === '0' ||
+      !isDeepStrictEqual(t.agent.site.venue, t.venue) ||
+      !isDeepStrictEqual(t.agent.quote?.slot, t.offer)
+    )
+      return false;
+  }
   if (!t.offer) return !d.delivery && (d.expect === 'time' || d.expect === 'party');
   const start = Date.parse(t.offer.start);
   return (
@@ -122,6 +186,39 @@ export function validLinked(d: LinkedDraft) {
   );
 }
 
+function requestedDetails(t: Target): ('name' | 'email' | 'phone')[] {
+  return t.kind === 'cal' ? ['name', 'email'] : (t.agent?.quote?.form.fields ?? ['name', 'phone']);
+}
+
+// Only a permissioned merchant (or the known Cal.com host) can propose
+// saved details. No value is disclosed on the page or sent in the chat.
+export function offerSavedDetails(d: LinkedDraft, profile?: Preferences): LinkedAnswer | undefined {
+  if (
+    !profile ||
+    d.manualDetails ||
+    d.delivery ||
+    d.profileRevision ||
+    !d.target.offer ||
+    d.expect !== 'details' ||
+    practice(d.target)
+  )
+    return;
+  if (d.target.kind === 'guest' && d.target.agent?.site.source !== 'approved') return;
+  for (const field of requestedDetails(d.target)) {
+    const value = profile[field];
+    if (
+      !d.values[field] &&
+      value &&
+      validFormValue(field, value) &&
+      (field !== 'phone' || /^\+1\d{10}$/.test(value))
+    ) {
+      d.values[field] = value;
+      d.profileRevision = profile.revision;
+    }
+  }
+  if (d.profileRevision) return prompt(d);
+}
+
 function prompt(d: LinkedDraft): LinkedAnswer {
   const t = d.target;
   const ask = (expect: LinkedDraft['expect'], text: string) => ({
@@ -133,17 +230,31 @@ function prompt(d: LinkedDraft): LinkedAnswer {
   const quote = label(d);
   if (practice(t))
     return ask('confirm', 'Practice only. Found ' + quote + '. I’ll use fictional details. Works for u?');
-  const missing = [
-    !d.values.name && 'name',
-    t.kind === 'cal' ? !d.values.email && 'email' : !d.values.phone && 'phone number',
-  ].filter(Boolean);
+  const needed = requestedDetails(t);
+  const missing = needed.filter((f) => !d.values[f]).map((f) => (f === 'phone' ? 'phone number' : f));
   if (missing.length)
     return ask(
       'details',
-      'Found ' + quote + '. What’s your ' + missing.join(' and ') + ' for ' + host(t) + '?',
+      'Found ' +
+        quote +
+        '. What’s your ' +
+        new Intl.ListFormat('en').format(missing) +
+        ' for ' +
+        host(t) +
+        '?',
     );
-  const fields = t.kind === 'cal' ? 'name and email' : 'name and number';
-  return ask('confirm', 'Book ' + quote + '? I’ll send your ' + fields + ' to ' + host(t) + '.');
+  const fields = new Intl.ListFormat('en').format(needed.map((f) => (f === 'phone' ? 'number' : f)));
+  return ask(
+    'confirm',
+    'Book ' +
+      quote +
+      '? I’ll send your ' +
+      fields +
+      ' to ' +
+      host(t) +
+      '.' +
+      (d.profileRevision ? ' I’ll use your saved details. Say “change details” to edit.' : ''),
+  );
 }
 
 const fallback = (t: Target): LinkedAnswer => ({
@@ -153,6 +264,7 @@ async function search(
   d: LinkedDraft,
   api: LinkedTools,
   firstRead?: typeof documentHtml,
+  initial?: string,
 ): Promise<LinkedAnswer> {
   const t = d.target;
   if (!d.window || (t.kind === 'guest' && dining(t.venue.service) && !t.party)) return prompt(d);
@@ -170,6 +282,14 @@ async function search(
       if (t.offer.practice)
         return { text: 'That’s a demo listing. I found ' + label(d) + '. Nothing booked.' };
     } else {
+      if (t.agent) {
+        const quote = await (api.agent?.quote ?? quoteAgent)(t.agent.site, d.window, t.party, initial);
+        if (!quote) return fallback(t);
+        t.agent.quote = quote;
+        t.offer = quote.slot;
+        if (!validLinked(d)) return fallback(t);
+        return prompt(d);
+      }
       const slots = await api.find(t.venue, d.window, t.party, true, firstRead);
       t.offer = slots.find(
         (s) =>
@@ -213,6 +333,7 @@ export async function startLinked(
   const intent = serviceIntent(text);
   if (intent?.kind === 'sensitive') return;
   let target: Target;
+  let initial: string | undefined;
   if (cal) {
     if (/^us\b|\b(?:table|for us|party|seats|people|reserve us|book us|schedule us)\b/.test(body)) return;
     const service = intent?.label;
@@ -227,7 +348,13 @@ export async function startLinked(
     const page = new URL(url);
     const html = await read(page, undefined, AbortSignal.timeout(5000)).catch(() => undefined);
     if (!html) return;
-    const venue = await discoverGuest(url, async () => html);
+    const site = agentSite(
+      url,
+      html,
+      intent?.label ?? (/^((?:dinner|lunch|brunch|reservation|table))\b/.test(rest) ? 'table' : ''),
+    );
+    if (site) initial = html;
+    const venue = site?.venue ?? (await discoverGuest(url, async () => html));
     if (!venue) {
       const linked = publishedBooking(page, html);
       if (!linked || !calLink(linked) || !intent?.label) return;
@@ -256,7 +383,12 @@ export async function startLinked(
     rest = rest.trim();
     const prefix = [location, named].find((s) => rest === s || rest.startsWith(s + ' '));
     if (prefix) rest = rest.slice(prefix.length);
-    target = { kind: 'guest', venue, party: party ? Number(party) : undefined };
+    target = {
+      kind: 'guest',
+      venue,
+      ...(site && { agent: { site } }),
+      party: party ? Number(party) : undefined,
+    };
     zone = venue.timeZone;
   }
   rest = rest.replace(/^[\s,]+|[\s.,!]+$/g, '');
@@ -266,6 +398,7 @@ export async function startLinked(
     { kind: 'linked', zone, target, values: {}, expect: 'time', window: window || undefined },
     api,
     read,
+    initial,
   );
 }
 
@@ -295,6 +428,8 @@ export function continueLinked(
     )
   ) {
     d.values = {};
+    d.manualDetails = true;
+    delete d.profileRevision;
     return prompt(d);
   }
   if (d.expect === 'confirm' && t.offer) {
@@ -324,28 +459,33 @@ export function continueLinked(
   ) {
     t.party = Number(partyCount(text.replace(/^(?:actually |make it )/i, ''), true));
     delete t.offer;
+    delete d.profileRevision;
+    if (t.kind === 'guest' && t.agent) delete t.agent.quote;
     d.values = {};
     return { search: () => search(d, api) };
   }
   const window = linkWindow(text, now, d.zone, d.window);
   if (window) {
     delete t.offer;
+    delete d.profileRevision;
+    if (t.kind === 'guest' && t.agent) delete t.agent.quote;
     d.window = window;
     d.values = {};
     return { search: () => search(d, api) };
   }
   if (d.expect === 'details' && !acceptsBooking(text) && !practice(t)) {
     const form: FormDraft = {
-      fields: ['name', t.kind === 'cal' ? 'email' : 'phone'],
+      fields: requestedDetails(t),
       values: { ...d.values },
       fingerprint: '',
       spec: { button: 'Book appointment', url: direct(t), label: 'Booking', timeZone: d.zone },
     };
     const fields = text.replace(/^([\p{L} .’'-]+)\s+(?=\S+@\S+|\+?\d[\d ().-]{8,})/u, '$1, ');
     if (answerFields(form, fields, now)) {
-      d.values.name = form.values.name;
-      if (t.kind === 'cal') d.values.email = form.values.email;
-      else if (/^\+1\d{10}$/.test(form.values.phone ?? '')) d.values.phone = form.values.phone;
+      for (const field of requestedDetails(t)) {
+        const value = form.values[field];
+        if (value && (field !== 'phone' || /^\+1\d{10}$/.test(value))) d.values[field] = value;
+      }
     }
   }
   return prompt(d);
@@ -365,11 +505,13 @@ export async function finishLinked(
   if (!validLinked(d) || !d.delivery || !t.offer) return stopped;
   const slot = t.offer;
   let claimed = false,
-    authorized = false;
+    authorized = false,
+    conflict = false;
   const current = async () => validLinked(d) && (await stillCurrent()) && !(await enforcementActive());
   const before = async () => {
     if (claimed || !(await current())) return false;
-    claimed = await claimBooking(id, practice(t) ? 'practice:' + actor : actor, chat, slot.start);
+    claimed = await claimBooking(id, bookingActor(t, actor), chat, slot.start);
+    conflict = !claimed && Date.parse(slot.start) > Date.now();
     authorized = claimed && (await current());
     return authorized;
   };
@@ -385,16 +527,29 @@ export async function finishLinked(
         ? name && email && validFormValue('name', name) && validFormValue('email', email)
           ? await api.submitCal(t.offer!, { name, email }, before)
           : undefined
-        : practice(t) || (name && phone && validFormValue('name', name) && /^\+1\d{10}$/.test(phone))
-          ? await api.submit(
-              t.venue,
-              t.offer!,
-              practice(t) ? { name: 'Hugo Tester', phone: '+12025550148' } : { name: name!, phone: phone! },
-              before,
-              t.party,
-              true,
-            )
-          : undefined;
+        : t.agent
+          ? t.agent.quote && d.window && (practice(t) || requestedDetails(t).every((f) => !!d.values[f]))
+            ? await (api.agent?.book ?? bookAgent)(t.agent.site, d.window, t.party, {
+                approved: t.agent.quote,
+                id,
+                before,
+                contact: practice(t)
+                  ? { name: 'Hugo Tester', phone: '+12025550148', email: 'hugo@example.com' }
+                  : { name: name!, phone, email },
+              })
+            : undefined
+          : practice(t) || (name && phone && validFormValue('name', name) && /^\+1\d{10}$/.test(phone))
+            ? await api.submit(
+                t.venue,
+                t.offer!,
+                practice(t) ? { name: 'Hugo Tester', phone: '+12025550148' } : { name: name!, phone: phone! },
+                before,
+                t.party,
+                true,
+              )
+            : undefined;
+    if (conflict && !authorized)
+      return practice(t) ? 'I already tested that time. Try a different time.' : priorAttempt;
     if (!receipt || receipt.status !== 'confirmed')
       return authorized || receipt?.status === 'uncertain' ? uncertain : stopped;
     if (!authorized || !bookingReference(receipt.reference)) return uncertain;

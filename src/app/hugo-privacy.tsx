@@ -21,7 +21,7 @@ export const hugoGuides: Record<string, Guide> = {
   'privacy-policy': {
     title: 'Hugo privacy policy',
     intro:
-      'Updated December 28, 2026. Hugo is an AI assistant on Instagram. This policy covers private messages to @hugothedog.co and groups where Hugo has been enabled.',
+      'Updated December 29, 2026. Hugo is an AI assistant on Instagram. This policy covers private messages to @hugothedog.co and groups where Hugo has been enabled.',
     sections: [
       [
         'What Hugo can see',
@@ -66,7 +66,7 @@ export const hugoGuides: Record<string, Guide> = {
       ],
       [
         'Optional private setup',
-        'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number and city to use on supported bookings. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or add a supported booking to your calendar. You can also choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
+        'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number, email and city to use on supported bookings. Using Autofill here shares only the fields you save and does not give Hugo access to a password manager. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or add a supported booking to your calendar. You can also choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
       ],
       [
         'Haircut appointments',

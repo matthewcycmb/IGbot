@@ -303,6 +303,7 @@ describe('official private inbox and Unipile groups', () => {
       welcome.attachment.payload.buttons.map((b) => b.title),
       ['Set up Hugo', 'Maybe later'],
     );
+    assert.match(welcome.attachment.payload.text, /booking details once.*Google Calendar.*or just tell me/);
     const link = welcome.attachment.payload.buttons[0].url!;
     assert.match(link, /^https:\/\/bot\.example\/connect#[\w-]{43}$/);
     assert.equal(seen.length, 0);
@@ -356,9 +357,28 @@ describe('official private inbox and Unipile groups', () => {
     assert.equal((await post({ action: 'status', tag })).state, 'ready');
     assert.equal((await post({ ...save, tag: 'a'.repeat(43) })).state, 'expired');
     assert.equal((await post({ ...save, phone: '123' })).status, 400);
+    assert.equal((await post({ ...save, phone: '+44 604 555 0123' })).status, 400);
+    assert.equal((await post({ ...save, phone: '+1\u202f(604)\u00a0555\u20110123' })).phone, '+16045550123');
     assert.equal((await post({ ...save, calendar: true })).status, 400);
+    for (const email of [
+      'rae',
+      'rae@example.org\nBCC:bob@example.org',
+      'a'.repeat(246) + '@example.org',
+      false,
+    ])
+      assert.equal((await post({ ...save, email })).status, 400);
+    assert.equal((await post({ ...save, password: 'never save this' })).status, 400);
+    const address = 'rae+bookings@example.org';
+    assert.equal((await post({ ...save, email: '  ' + address + '  ' })).email, address);
+    assert.equal((await post({ ...save, email: '' })).email, '');
+    assert.equal((await post({ ...save, email: address })).email, address);
+    // An older tab omitting email must preserve it.
     assert.equal((await post(save)).phone, '+16045550123');
     assert.equal((await post({ action: 'status', tag })).name, 'Rae');
+    assert.equal((await post({ action: 'status', tag })).email, address);
+    const stored = (await db().query('SELECT preferences FROM bot_customer_profiles')).rows;
+    assert.ok(stored.length);
+    assert(stored.every((row) => !row.preferences.includes(Buffer.from(address))));
     const secrets = process.env;
     process.env = {
       ...secrets,
@@ -414,10 +434,12 @@ describe('official private inbox and Unipile groups', () => {
     assert.equal(await back(cb, cookie), '/connect?calendar=failed');
     assert.equal(gets, 1);
     const linked = await post({ action: 'status', tag });
+    assert.equal(linked.email, address);
     assert.ok(linked.calendarConnected && !linked.calendar && linked.name === 'Rae');
     assert.ok(!JSON.stringify(linked).includes('ca_1'));
     assert.ok((await post({ ...save, calendar: true })).calendar);
     const disconnected = await post({ action: 'disconnectCalendar', tag });
+    assert.equal(disconnected.email, address);
     assert.ok(!disconnected.calendarConnected && !disconnected.calendar);
     assert.equal(revoked, 1);
     await linkCalendar();
@@ -427,6 +449,13 @@ describe('official private inbox and Unipile groups', () => {
     cookie = session;
     assert.equal((await post({ action: 'status' })).state, 'expired');
     assert.ok(!JSON.stringify(seen).includes(code));
+    assert(!JSON.stringify(seen).includes(address));
+    assert(!JSON.stringify(graphSends).includes(address));
+    t.mock.restoreAll();
+    const again = await chat('settings', 'update my booking details');
+    assert.ok('attachment' in again);
+    const later = await chat('skip', 'maybe later');
+    assert.match(later.text, /set up Hugo/);
   });
   for (const kind of ['disconnected', 'interrupted'] as const)
     test(

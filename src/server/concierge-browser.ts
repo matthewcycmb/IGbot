@@ -81,6 +81,7 @@ function driver() {
 }
 
 export function practiceVenue(v: ConciergeVenue) {
+  if (v.url === 'https://hugo-instagram.vercel.app/visit-lab/studio') return true;
   return (
     /^https:\/\/hugo-instagram\.vercel\.app\/guest\/(cedar|birch|fern)\/services$/.test(v.url) &&
     v.submitUrl === v.url.replace(/services$/, 'book')

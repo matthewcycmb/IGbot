@@ -7,6 +7,7 @@ import type { BotReply } from './group-bot';
 
 export type Preferences = {
   name?: string;
+  email?: string;
   phone?: string;
   area?: string;
   calendar?: boolean;
@@ -43,7 +44,7 @@ export function browserCode(browserKey: string) {
   return String(bytes.readUIntBE(0, 6) % 1000000).padStart(6, '0');
 }
 export function isSetupRequest(text: string) {
-  return /^(?:set\s*up(?: hugo)?|(?:hugo )?setup link|connect (?:my )?(?:apps|calendar|google calendar)|manage (?:my )?(?:profile|settings))$/i.test(
+  return /^(?:set\s*up(?: hugo)?|(?:hugo )?setup link|connect (?:my )?(?:apps|calendar|google calendar)|(?:manage|update|edit|change) (?:my )?(?:profile|settings|booking details|contact details))$/i.test(
     text
       .trim()
       .replace(/[.!?]+$/, '')

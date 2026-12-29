@@ -335,6 +335,16 @@ test('recovering the plain setup link does not copy its token into chat memory',
   assert.equal(items[0].text, metaWelcome);
   assert(!JSON.stringify(items).includes(setupToken));
 });
+test('legacy setup links stay private when welcome copy changes', async (t) => {
+  const row = {
+    ...outgoing,
+    message: 'previous invitation\n\nOpen this link or copy it into your browser.\n' + setupLink,
+  };
+  const { client } = fixture(t, idRow, { id: chatId, messages: { data: [row] } });
+  const items = await client.history(peer);
+  assert.equal(items[0].text, metaWelcome);
+  assert(!JSON.stringify(items).includes(setupToken));
+});
 test('an explicit rejected button payload gets one metered plain fallback and the 24h check runs again', async (t) => {
   process.env.APP_ORIGIN = setupOrigin;
   const { client, calls, routes } = fixture(t, badTemplate(), receipt, badTemplate(), badTemplate());

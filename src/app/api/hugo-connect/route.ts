@@ -28,6 +28,7 @@ const commands = z.discriminatedUnion('action', [
     action: z.literal('save'),
     tag: secret,
     name: z.string().trim().max(70),
+    email: z.string().trim().max(254).optional(),
     area: z.string().trim().max(60),
     phone: z.string().trim().max(28),
     calendar: z.boolean(),
@@ -101,6 +102,7 @@ function ready(key: string, p?: Preferences) {
     state: 'ready',
     tag: tag(key),
     name: p?.name ?? '',
+    email: p?.email ?? '',
     area: p?.area ?? '',
     phone: p?.phone ?? '',
     calendar: !!p?.calendar,
@@ -255,10 +257,15 @@ export async function POST(req: Request) {
       const profile = await readPreferences(c, actor);
       if (body.action === 'status') return ready(key, profile);
       if (body.action !== 'save') return send(unavailable, 503);
-      const { name, phone, area, calendar } = body;
+      // A tab opened before email was supported may still be in use. Only
+      // an explicitly emptied field should remove a saved address.
+      const { name, area, calendar, email = profile?.email } = body;
+      // Contact cards can use thin spaces, full stops and nonbreaking hyphens.
+      const phone = body.phone.replace(/[.\p{Zs}\u2010\u2011]/gu, ' ');
       const digits = phone.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
       if (
         (name && !validFormValue('name', name)) ||
+        (email && !validFormValue('email', email)) ||
         (area && !/^[\p{L}][\p{L}\p{M} .,\u2019'-]{0,59}$/u.test(area)) ||
         (phone &&
           (!validFormValue('phone', phone) ||
@@ -271,6 +278,7 @@ export async function POST(req: Request) {
         key,
         await savePreferences(c, actor, {
           name: name || undefined,
+          email: email || undefined,
           area: area || undefined,
           phone: phone ? '+1' + digits : undefined,
           calendar,

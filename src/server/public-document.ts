@@ -50,9 +50,22 @@ export async function storefrontJson(
   return JSON.parse(await readDocument(url, 'json', undefined, signal, onLimit));
 }
 
+// Only the isolated booking runner calls this after verifying the page's
+// origin and path. It cannot carry credentials, request headers or writes.
+export async function publicBookingAsset(
+  url: URL,
+  kind: 'js' | 'css' | 'json',
+  signal: AbortSignal,
+  onLimit: (retryAfter?: string) => Promise<void>,
+) {
+  const raw = await readDocument(url, kind, undefined, signal, onLimit);
+  if (kind === 'json') JSON.parse(raw);
+  return raw;
+}
+
 async function readDocument(
   url: URL,
-  format: 'html' | 'json',
+  format: 'html' | 'json' | 'js' | 'css',
   post?: { body: string; id: string; approval: Approval },
   publicPage?: AbortSignal,
   onPublicLimit?: (retryAfter?: string) => Promise<void>,
@@ -99,17 +112,21 @@ async function readDocument(
         // Shopify's Ajax product endpoint can label JSON as JavaScript.
         // Only that path gets the extra media type. Always use JSON.parse.
         const type =
-          format === 'html'
-            ? /^text\/html\b/i
-            : url.pathname.endsWith('.js')
-              ? /^(?:application\/json|(?:application|text)\/javascript)(?:\s*;|$)/i
-              : /^application\/json(?:\s*;|$)/i;
+          format === 'js'
+            ? /^(?:application|text)\/javascript(?:\s*;|$)/i
+            : format === 'css'
+              ? /^text\/css(?:\s*;|$)/i
+              : format === 'html'
+                ? /^text\/html\b/i
+                : url.pathname.endsWith('.js')
+                  ? /^(?:application\/json|(?:application|text)\/javascript)(?:\s*;|$)/i
+                  : /^application\/json(?:\s*;|$)/i;
         if (res.statusCode !== 200 || !type.test(res.headers['content-type'] ?? '')) {
           res.destroy();
           return reject(Error());
         }
         const chunks: Buffer[] = [];
-        let remaining = format === 'html' && publicPage ? 1536 * 1024 : 128 * 1024;
+        let remaining = format !== 'json' && publicPage ? 1536 * 1024 : 128 * 1024;
         res
           .on('error', reject)
           .on('data', (chunk: Buffer) => {

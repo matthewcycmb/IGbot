@@ -1,8 +1,15 @@
 # Optional Hugo setup
 
-Someone who says hello in a new private chat sees **Set up Hugo** and **Maybe later**. A direct task goes straight to the task. The invitation stays out of groups and ongoing forms. Ignoring the invitation or tapping **Maybe later** leaves chat available and requires no reply. Ask for “set up Hugo” anytime. “Setup link” requests a plain URL for Instagram Web.
+Someone who says hello in a new private chat sees **Set up Hugo** and **Maybe later**. A direct task goes straight to the task. The invitation stays out of groups and ongoing forms. Ignoring the invitation or tapping **Maybe later** leaves chat available. Ask for “set up Hugo” or “update my booking details” anytime. “Setup link” requests a plain URL for Instagram Web.
 
-Open the link in Safari or Chrome for Google sign-in. The page supports contact setup inside Instagram. Open only a link from Hugo and send its six-digit pairing message only to Hugo. The person can save a name, US or Canadian phone and city independently. Google Calendar is optional. Free/busy checks run on request. Automatic event creation for confirmed haircuts starts off.
+1. Open only a link from Hugo. Continue inside Instagram to save contact details, or open the private link in Safari or Chrome for Google sign-in.
+2. Tap **Copy & open Instagram**. Paste the six-digit pairing message into the original private DM with Hugo and send it. If clipboard access is unavailable, type the message manually. Return to the browser to finish.
+3. Save a booking name, email, US or Canadian phone number and city in any combination. Use the browser’s contact Autofill or select a [1Password Identity](https://support.1password.com/credit-card-address-filling/) if available. Review the fields before saving. Hugo reads only the named fields and the calendar preference. It has no access to a vault or other saved logins.
+4. Optionally connect Google Calendar from the same page. When details have changed, **Save & connect Google Calendar** saves them before opening the provider. Free/busy checks run on request. Automatic event creation for confirmed haircuts starts off. A profile is separate from authorization to share details with a particular business.
+
+## Website sign-ins
+
+Hugo’s setup does not connect every website account. The contact form supports ordinary browser Autofill. Delegated sign-in via [1Password Agentic Autofill for Browserbase](https://docs.browserbase.com/integrations/1password/agentic-autofill) would separately require an OAuth app registered in a 1Password Business account, eligible US-region Individual or Families accounts and desktop approvals. This deployment has no registered client for that flow. Customers should never send a password or a website’s verification code to Hugo. Complete sign-in on the destination site when necessary.
 
 ## Operator setup
 

@@ -580,6 +580,101 @@ test('signed Meta DM questions survive missing Graph history, submission still r
             return true;
           },
         };
+        await tc.test(
+          'named agent site verifies the latest saved profile before releasing approved contact fields',
+          async () => {
+            const original = browser;
+            const helpers = browser.linked!;
+            const url = 'https://studio.samplefixtures.ca/visits/haircut';
+            const venue = {
+              name: 'Oak Studio',
+              url,
+              prefix: '/visits/',
+              service: 'haircut',
+              area: 'Coquitlam',
+              timeZone: 'America/Vancouver',
+              currency: 'CAD',
+              durationMinutes: 30,
+            };
+            let quotes = 0;
+            const releases: unknown[] = [];
+            process.env.HUGO_AGENT_SITES = JSON.stringify([venue]);
+            try {
+              browser = async (page, post) => {
+                assert.equal(page.href, url);
+                assert(!post);
+                return '<a href="/visits/times">Book a haircut</a>';
+              };
+              browser.linked = {
+                ...helpers,
+                agent: {
+                  async quote(site, window, party, html) {
+                    assert.equal(site.source, 'approved');
+                    assert.equal(site.venue.name, venue.name);
+                    assert.equal(site.venue.url, url);
+                    assert.equal(party, undefined);
+                    assert.doesNotMatch(
+                      JSON.stringify([site, window, party, html]),
+                      /Casey|5550123|@example/,
+                    );
+                    quotes++;
+                    const selection = { start: window.from, priceCents: 2500, staff: 'Alex' };
+                    return {
+                      selection,
+                      slot: { id: 'c'.repeat(64), ...selection },
+                      finalPage: 'https://studio.samplefixtures.ca/visits/details',
+                      form: {
+                        fields: ['name', 'email'],
+                        action: 'https://studio.samplefixtures.ca/visits/reserve',
+                        fingerprint: 'd'.repeat(64),
+                      },
+                    };
+                  },
+                  async book(site, _window, _party, commit) {
+                    releases.push(commit.contact);
+                    assert.equal(site.venue.url, url);
+                    assert.equal(
+                      commit.approved.form.action,
+                      'https://studio.samplefixtures.ca/visits/reserve',
+                    );
+                    assert(await commit.before());
+                    assert(!(await commit.before()));
+                    return { status: 'confirmed', reference: 'OAK-262' };
+                  },
+                },
+              };
+              for (const revoke of [true, false]) {
+                await reset();
+                await setup({ ...profile, email: 'casey@example.org' });
+                const review = await turn(
+                  'hugo book me a haircut at Oak Studio in Coquitlam tomorrow afternoon ' + url,
+                );
+                assert.match(
+                  review,
+                  /Oak Studio.*Alex.*name and email.*studio\.samplefixtures\.ca.*saved details/i,
+                );
+                assert.doesNotMatch(review, /casey@example|5550123/i);
+                assert.deepEqual(releases, []);
+                if (revoke) await setup({ name: 'New Customer', email: 'replacement@example.org' });
+                const receipt = await turn('yea');
+                if (revoke) {
+                  assert.match(receipt, /setup changed.*stopped before booking/i);
+                  assert.deepEqual(releases, []);
+                } else {
+                  assert.match(receipt, /^Booked!.*Oak Studio.*Confirmation #OAK-262/i);
+                  assert.deepEqual(releases, [
+                    { name: profile.name, email: 'casey@example.org', phone: undefined },
+                  ]);
+                }
+                await noDraft();
+              }
+              assert.equal(quotes, 2);
+            } finally {
+              delete process.env.HUGO_AGENT_SITES;
+              browser = original;
+            }
+          },
+        );
         await tc.test('no static venues, practice site ignores saved profile and real calendar', async () => {
           await reset();
           await setup();
@@ -590,6 +685,12 @@ test('signed Meta DM questions survive missing Graph history, submission still r
             /practice only.*cedar studio.*fictional/i,
           );
           assert.match(await turn('yea'), /practice checkout verified.*HX12AB34/i);
+          assert.match(
+            await turn('hugo book me a haircut tomorrow afternoon ' + base),
+            /already tested that time.*what other time/i,
+          );
+          assert.match(await turn('4pm'), /practice only.*4pm.*fictional/i);
+          await turn('stop this booking');
           assert.deepEqual(sent, [base]);
           assert.deepEqual(events, []);
           await noDraft();
@@ -677,14 +778,16 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         await tc.test('lost receipt cannot add calendar event or retry at the same time', async () => {
           await reset();
           lost = true;
-          for (let n = 0; n < 2; n++) {
-            assert.match(await turn('book me a haircut tomorrow at 4pm ' + guest), /phone number/i);
-            await turn(contact);
-            assert.doesNotMatch(await turn('yes and add it to my calendar'), /^Booked!/);
-            assert.equal(sent.length, 4);
-            assert.deepEqual(events, [guest]);
-            await noDraft();
-          }
+          assert.match(await turn('book me a haircut tomorrow at 4pm ' + guest), /phone number/i);
+          await turn(contact);
+          assert.match(await turn('yes and add it to my calendar'), /couldn’t verify a receipt/i);
+          await noDraft();
+          const again = await turn('book me a haircut tomorrow at 4pm ' + guest);
+          assert.match(again, /already tried.*check with the business/i);
+          assert.doesNotMatch(again, /phone number|^Booked!/);
+          assert.equal(sent.length, 4);
+          assert.deepEqual(events, [guest]);
+          await noDraft();
         });
         await tc.test(
           'restaurant intake checks one matching public page, then waits for verified approval',

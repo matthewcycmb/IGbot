@@ -14,6 +14,8 @@ import { productLink, prepareProduct } from './storefront-checkout';
 import {
   continueLinked,
   finishLinked,
+  offerSavedDetails,
+  previousLinkedAttempt,
   startLinked,
   linksEnabled,
   validLinked,
@@ -26,6 +28,7 @@ import { tableIntake, validTableIntake, type TableIntake } from './table-intake'
 import { guestReader } from './concierge-browser';
 import { calendarProvider, setmoreProvider } from './public-calendar-guard';
 import { bookingHelp, liveRequest } from './web-agent';
+import { namedAgent } from './agent-policy';
 import { bookingRoute } from './booking-dispatch';
 import { claimBooking } from './booking-claim';
 import {
@@ -152,7 +155,9 @@ const lookup = async (c: PoolClient, t: Thread, sender: string) =>
     )
   ).rows[0];
 const practiceAllowed = (url: string | undefined, t: Thread) =>
-  !url?.startsWith('https://hugo-instagram.vercel.app/guest/') || allowedTestChat(t.id);
+  (!url?.startsWith('https://hugo-instagram.vercel.app/guest/') &&
+    !url?.startsWith('https://hugo-instagram.vercel.app/visit-lab/')) ||
+  allowedTestChat(t.id);
 const validIntent = (d: LinkIntent, t: Thread) => {
   if (d.kind === 'pickup') return linksEnabled() && validPickup(d);
   if (d.kind === 'test-order') return canTestOrder(t.id);
@@ -368,7 +373,30 @@ export async function formTurn(
       (row && (!current?.payload.equals(row.payload) || Date.now() - +row.created_at >= 600000))
     )
       return null;
-    const d = answer.draft;
+    let d = answer.draft;
+    if (d?.kind === 'linked' && !t.is_group && isMetaChat(t.id) && !d.delivery) {
+      const previous = await previousLinkedAttempt(client, d, actor);
+      if (previous) {
+        if (!previous.draft) {
+          if (row) await remove(client, row.id);
+          return safeReply(previous.text);
+        }
+        d = previous.draft;
+        answer = previous;
+      }
+      if (d.profileRevision || d.expect === 'details') {
+        const profile = await readPreferences(client, actor);
+        if (d.profileRevision && d.profileRevision !== profile?.revision) {
+          if (row) await remove(client, row.id);
+          return safeReply(profileChanged);
+        }
+        const reviewed = offerSavedDetails(d, profile);
+        if (reviewed?.draft) {
+          d = reviewed.draft;
+          answer = reviewed;
+        }
+      }
+    }
     if (!d) {
       if (row) await remove(client, row.id);
       return { ...safeReply(answer.text), ...('issue' in answer && answer.issue && { issue: answer.issue }) };
@@ -771,7 +799,7 @@ export async function formTurn(
       };
     }
     const testPage = guestRequestURL(text);
-    if (testPage?.startsWith('https://hugo-instagram.vercel.app/guest/') && !allowedTestChat(t.id))
+    if (!practiceAllowed(testPage, t))
       return safeReply('That’s a private practice site. Send the business’s public booking link instead.');
   }
   // Public Cal.com events have their own read budget. A calendar API
@@ -832,6 +860,25 @@ export async function formTurn(
     const follow =
       reviewedAddress(text) ?? phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
     if (follow) return (await admit()) ? safeReply(follow) : null;
+    const named = agentEnabled && linksEnabled() && namedAgent(text);
+    if (named && guestRequestURL(named.instruction) === named.url) {
+      if (!(await admit())) return null;
+      if (!(await admitBrowser(t, actor))) return safeReply(await browserLimitReply(t, actor));
+      return {
+        sources: [],
+        run: async () => {
+          const read = guestReader(named.url, documentTransport(transport));
+          const linked = await startLinked(named.instruction, m.at, timeZone, read, transport?.linked);
+          return (client) =>
+            persistLink(
+              client,
+              linked ?? {
+                text: 'I couldn’t verify a time. Nothing booked. You can check here.\n' + named.url,
+              },
+            );
+        },
+      };
+    }
     const route = bookingRoute(text);
     if (route?.method === 'browser')
       return (await admit()) ? haircut(undefined, undefined, route.plan) : null;
@@ -1222,7 +1269,11 @@ export async function checkedFormReply(
       }).confirm
     )
       return clear(false);
-    return clear(await finishLinked(d, row.id, actor, t.id, beforeFill, transport?.linked));
+    const stillApproved = async () =>
+      (await beforeFill()) &&
+      (!d.profileRevision || (await readPreferences(c, actor))?.revision === d.profileRevision);
+    if (d.profileRevision && !(await stillApproved())) return clear(profileChanged);
+    return clear(await finishLinked(d, row.id, actor, t.id, stillApproved, transport?.linked));
   }
   const stillCurrent = async () =>
     (await beforeFill()) && (!d.saved || (await readPreferences(c, actor))?.revision === d.saved.revision);

@@ -8,6 +8,7 @@ const ready = {
   state: 'ready',
   tag,
   name: '',
+  email: '',
   phone: '',
   area: '',
   calendar: false,
@@ -61,7 +62,7 @@ test.describe('Private setup', () => {
     await expect(page.locator('code')).toHaveText('link 012345');
     await expect(page).toHaveURL(/\/connect$/);
     await fits(page);
-    await expect(page.getByRole('link', { name: 'Open Instagram' })).toHaveAttribute(
+    await expect(page.getByRole('link', { name: 'Copy & open Instagram' })).toHaveAttribute(
       'href',
       'https://ig.me/m/hugothedog.co',
     );
@@ -70,6 +71,7 @@ test.describe('Private setup', () => {
     verified = true;
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.getByLabel('Name').fill('  Lee  ');
+    await page.getByLabel('Email').fill('lee@example.org');
     await page.getByLabel('Phone number').fill('6045550199');
     await page.getByLabel('City or neighbourhood').fill('Coquitlam');
     await fits(page);
@@ -78,12 +80,106 @@ test.describe('Private setup', () => {
     expect(calls[0]).toEqual({ action: 'begin', token });
     expect(calls.slice(-3)).toEqual([
       { action: 'status', tag },
-      { action: 'save', tag, name: 'Lee', phone: '6045550199', area: 'Coquitlam', calendar: false },
+      {
+        action: 'save',
+        tag,
+        name: 'Lee',
+        email: 'lee@example.org',
+        phone: '6045550199',
+        area: 'Coquitlam',
+        calendar: false,
+      },
       { action: 'finish', tag },
     ]);
     await expect(page.locator('input')).toHaveCount(0);
     await expect(page.getByRole('link', { name: 'Back to Instagram' })).toBeVisible();
     await expect(page.locator('body')).not.toContainText('6045550199');
+    await expect(page.locator('body')).not.toContainText('lee@example.org');
+  });
+
+  test('pairing copies only the challenge and opens Hugo without sending the challenge in a URL', async ({
+    page,
+  }) => {
+    await mock(page, () => pending);
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text: string) => {
+            document.body.dataset.copied = text;
+          },
+        },
+      });
+    });
+    await page.goto(start);
+    const handoff = page.getByRole('link', { name: 'Copy & open Instagram' });
+    await handoff.evaluate((a) => a.addEventListener('click', (e) => e.preventDefault(), { once: true }));
+    await handoff.click();
+    await expect(page.locator('body')).toHaveAttribute('data-copied', 'link 012345');
+    await expect(handoff).toHaveAttribute('href', 'https://ig.me/m/hugothedog.co');
+    await expect(handoff).toHaveAttribute('rel', /noreferrer/);
+  });
+
+  test('contact Autofill without change events is read once on submit and never includes extra fields', async ({
+    page,
+  }) => {
+    const calls = await mock(page, ({ action }) => (action === 'finish' ? finished : ready));
+    await page.goto('/connect');
+    await expect(page.getByLabel('Name')).toHaveAttribute('autocomplete', 'name');
+    await expect(page.getByLabel('Phone number')).toHaveAttribute('autocomplete', 'tel');
+    await expect(page.getByLabel('Email')).toHaveAttribute('autocomplete', 'email');
+    await expect(page.getByLabel('City or neighbourhood')).toHaveAttribute('autocomplete', 'address-level2');
+    await page.getByText('Use Autofill or 1Password').click();
+    await expect(page.getByText(/choose an Identity/)).toBeVisible();
+    await page.locator('form').evaluate((form) => {
+      for (const [name, value] of Object.entries({
+        name: 'Lee Test',
+        email: 'lee@example.org',
+        phone: '6045550199',
+        city: 'Burnaby',
+      })) {
+        form.querySelector<HTMLInputElement>('input[name="' + name + '"]')!.value = value;
+      }
+      const extra = document.createElement('input');
+      extra.name = 'unexpected';
+      extra.value = 'not part of setup';
+      form.append(extra);
+    });
+    await page.getByRole('button', { name: 'Save and finish' }).click();
+    await expect(page.getByRole('heading', { name: 'You’re all set!' })).toBeVisible();
+    expect(calls).toEqual([
+      { action: 'status' },
+      {
+        action: 'save',
+        tag,
+        name: 'Lee Test',
+        phone: '6045550199',
+        email: 'lee@example.org',
+        area: 'Burnaby',
+        calendar: false,
+      },
+      { action: 'finish', tag },
+    ]);
+  });
+
+  test('Calendar connect validates and saves the profile before leaving for the provider', async ({
+    page,
+  }) => {
+    const url = 'https://connect.composio.dev/link/ln_saved';
+    const calls = await mock(page, ({ action }) => (action === 'connectCalendar' ? { url } : ready));
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html', body: 'Calendar consent' }));
+    await page.goto('/connect');
+    await page.getByLabel('Email').fill('invalid');
+    await page.getByRole('button', { name: 'Save & connect Google Calendar' }).click();
+    await expect(page.getByLabel('Email')).toBeFocused();
+    expect(calls).toEqual([{ action: 'status' }]);
+    await page.getByLabel('Email').fill('lee@example.org');
+    await page.getByRole('button', { name: 'Save & connect Google Calendar' }).click();
+    await expect(page).toHaveURL(url);
+    expect(calls).toEqual([
+      { action: 'status' },
+      { action: 'save', tag, name: '', phone: '', email: 'lee@example.org', area: '', calendar: false },
+      { action: 'connectCalendar', tag },
+    ]);
   });
 
   test('stale or forwarded link cannot display a previously saved profile', async ({ page }) => {
@@ -129,7 +225,7 @@ test.describe('Private setup', () => {
     const calls = await mock(page, ({ action }) => (action === 'connectCalendar' ? { url } : ready));
     await page.route(url, (route) => route.fulfill({ contentType: 'text/html', body: 'Calendar consent' }));
     await page.goto('/connect');
-    await page.getByRole('button', { name: 'Connect Google Calendar' }).click();
+    await page.getByRole('button', { name: 'Save & connect Google Calendar' }).click();
     await expect(page).toHaveURL(url);
     expect(calls).toEqual([{ action: 'status' }, { action: 'connectCalendar', tag }]);
   });
@@ -153,7 +249,7 @@ test.describe('Private setup', () => {
       action === 'connectCalendar' ? { url: 'https://connect.composio.dev.bad.example/link/ln_fake' } : ready,
     );
     await page.goto('/connect?calendar=connected');
-    await page.getByRole('button', { name: 'Connect Google Calendar' }).click();
+    await page.getByRole('button', { name: 'Save & connect Google Calendar' }).click();
     await expect(page.getByRole('main').getByRole('alert')).toContainText('couldn’t verify');
     await expect(page.getByRole('checkbox')).toHaveCount(0);
     await expect(page).toHaveURL(/\/connect$/);
@@ -169,7 +265,7 @@ test.describe('Private setup', () => {
     );
     await page.goto('/connect');
     await page.getByRole('button', { name: 'Disconnect calendar' }).click();
-    await expect(page.getByRole('button', { name: 'Connect Google Calendar' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save & connect Google Calendar' })).toBeVisible();
     await page.getByRole('button', { name: 'Forget my details' }).click();
     await page.getByRole('button', { name: 'Cancel' }).click();
     expect(calls.map((c) => c.action)).toEqual(['status', 'disconnectCalendar']);
@@ -192,7 +288,7 @@ test.describe('Embedded Instagram browser', () => {
     await fits(page);
     await page.getByRole('button', { name: 'Continue here without Calendar' }).click();
     await expect(page.getByRole('heading', { name: 'Make Hugo yours' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Connect Google Calendar' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save & connect Google Calendar' })).toHaveCount(0);
     expect(calls).toEqual([{ action: 'begin', token }]);
     await fits(page);
   });

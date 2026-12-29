@@ -18,9 +18,8 @@ export const metaRoutes = {
 export type MetaRoute = (typeof metaRoutes)[keyof typeof metaRoutes];
 export const metaFields = ['messages', 'message_reactions'] as const;
 export const metaWelcome =
-  'hey, i’m hugo 🐶 your ai personal assistant.\n' +
-  'i can find places, make plans, book appointments and remind you about stuff.\n\n' +
-  'connect your apps once so i can handle more for you.';
+  'hey, i’m hugo 🐶 i can help book appointments, make plans and send reminders.\n\n' +
+  'save your booking details once and link Google Calendar, or just tell me what you need.';
 const setupPrefix = metaWelcome + '\n\nOpen this link or copy it into your browser.\n';
 type Transport = (route: MetaRoute, dispatch: () => Promise<Response>) => Promise<Response>;
 
@@ -410,7 +409,10 @@ export class MetaClient {
           at: new Date(at).toISOString(),
           // The fallback URL is a capability. Keep the same safe wording as
           // the sealed delivery digest if an old send returns via recovery.
-          text: self && m.message?.startsWith(setupPrefix) ? metaWelcome : (m.message ?? ''),
+          text:
+            self && (m.message?.startsWith(setupPrefix) || /\/connect#[\w-]{43}/.test(m.message ?? ''))
+              ? metaWelcome
+              : (m.message ?? ''),
           self,
           ...(m.reply_to && { replyTo: m.reply_to.mid }),
         };

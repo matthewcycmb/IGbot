@@ -5,7 +5,7 @@ import { ArrowRight, CalendarDays, Check, ChevronRight, Copy, LoaderCircle } fro
 import s from './connect.module.css';
 
 const chat = 'https://ig.me/m/hugothedog.co';
-type Details = { name: string; phone: string; area: string; calendar: boolean };
+type Details = { name: string; email: string; phone: string; area: string; calendar: boolean };
 type Profile = Details & {
   state: 'ready';
   tag: string;
@@ -75,11 +75,34 @@ function CopyButton({ link, code }: { link?: boolean; code?: string }) {
   );
 }
 
-function Instagram({ label = 'Back to Instagram', newTab = false }) {
+function Instagram({ label = 'Back to Instagram', pairing }: { label?: string; pairing?: string }) {
+  const [manual, setManual] = useState(false);
+  async function copyPairing() {
+    if (!pairing) return;
+    try {
+      await navigator.clipboard.writeText('link ' + pairing);
+      setManual(false);
+    } catch {
+      setManual(true);
+    }
+  }
   return (
-    <a className={s.primary} href={chat} target={newTab ? '_blank' : '_self'} rel="noreferrer noopener">
-      {label} <ArrowRight />
-    </a>
+    <>
+      <a
+        className={s.primary}
+        href={chat}
+        target={pairing ? '_blank' : '_self'}
+        rel="noreferrer noopener"
+        onClick={pairing ? copyPairing : undefined}
+      >
+        {label} <ArrowRight />
+      </a>
+      {manual && (
+        <p className={s.note} role="status">
+          Couldn’t copy automatically. Type the message above in Hugo’s DM.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -103,29 +126,44 @@ function Preferences({
   run: Run;
   busy: boolean;
 }) {
-  const [name, setName] = useState(profile.name);
-  const [area, setArea] = useState(profile.area);
-  const [phone, setPhone] = useState(profile.phone);
-  const [calendar, setCalendar] = useState(profile.calendar);
+  const form = useRef<HTMLFormElement>(null);
+  const [changed, setChanged] = useState(false);
   const [forget, setForget] = useState(false);
   const { tag, calendarConnected: connected } = profile;
-  const changed =
-    name !== profile.name ||
-    area !== profile.area ||
-    phone !== profile.phone ||
-    (connected && calendar !== profile.calendar);
-  const details = {
-    name: name.trim(),
-    area: area.trim(),
-    phone: phone.trim(),
-    calendar: connected && calendar,
-  };
+
+  // Native contact autofill and password-manager extensions can populate
+  // several controls together without firing a separate React change event.
+  // Read only our four named contact fields and the optional calendar toggle.
+  function changes(node: HTMLFormElement): Details | undefined {
+    const fields = new FormData(node);
+    const read = (k: string) => String(fields.get(k) ?? '').trim();
+    const details = {
+      name: read('name'),
+      email: read('email'),
+      phone: read('phone'),
+      area: read('city'),
+      calendar: connected && fields.has('calendar'),
+    };
+    if (
+      details.name !== profile.name ||
+      details.area !== profile.area ||
+      details.phone !== profile.phone ||
+      details.email !== (profile.email ?? '') ||
+      details.calendar !== profile.calendar
+    )
+      return details;
+  }
   function submit(next: 'finish' | 'connectCalendar') {
-    const save: Request[] = changed ? [{ action: 'save', tag, ...details }] : [];
+    if (!form.current?.reportValidity()) return;
+    const details = changes(form.current);
+    const save: Request[] = details ? [{ action: 'save', tag, ...details }] : [];
     void run([...save, { action: next, tag }], 'saved');
   }
   return (
     <form
+      ref={form}
+      autoComplete="on"
+      onChange={(event) => setChanged(!!changes(event.currentTarget))}
       onSubmit={(event) => {
         event.preventDefault();
         submit('finish');
@@ -135,42 +173,59 @@ function Preferences({
     >
       <Progress step={2} />
       <h1 tabIndex={-1}>Make Hugo yours</h1>
-      <p>
-        All fields are optional. Once you confirm a booking in your DM, Hugo can share your contact details
-        with the shop.
-      </p>
+      <p>Everything’s optional. I’ll ask in chat before sharing your details for a booking.</p>
       <fieldset disabled={busy}>
         <label>
           Name{' '}
           <input
+            name="name"
             maxLength={70}
             autoComplete="name"
             placeholder="Your booking name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
+            defaultValue={profile.name}
+          />
+        </label>
+        <label>
+          Email{' '}
+          <input
+            name="email"
+            type="email"
+            maxLength={254}
+            autoComplete="email"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder="For confirmations"
+            defaultValue={profile.email}
           />
         </label>
         <label>
           Phone number{' '}
           <input
+            name="phone"
             type="tel"
             autoComplete="tel"
             placeholder="US or Canada"
             maxLength={28}
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
+            defaultValue={profile.phone}
           />
         </label>
         <label>
           City or neighbourhood{' '}
           <input
+            name="city"
             autoComplete="address-level2"
             maxLength={60}
             placeholder="Where to look for nearby spots"
-            value={area}
-            onChange={(e) => setArea(e.target.value)}
+            defaultValue={profile.area}
           />
         </label>
+        <details className={s.autofill}>
+          <summary>Use Autofill or 1Password</summary>
+          <p>
+            Tap a field and choose your contact card. In 1Password, choose an Identity. Review the filled
+            details before saving. Hugo never sees your vault or passwords.
+          </p>
+        </details>
         <section className={s.calendar}>
           <h2>
             <CalendarDays aria-hidden /> Google Calendar{' '}
@@ -184,7 +239,7 @@ function Preferences({
           {connected ? (
             <>
               <label className={s.check}>
-                <input type="checkbox" checked={calendar} onChange={(e) => setCalendar(e.target.checked)} />
+                <input name="calendar" type="checkbox" defaultChecked={profile.calendar} />
                 Add confirmed haircuts automatically
               </label>
               <button
@@ -203,12 +258,9 @@ function Preferences({
             <p>To connect, DM Hugo “setup link” and open the new link in Safari or Chrome.</p>
           ) : (
             <>
-              <p>
-                Check for conflicts when you ask and add confirmed haircuts. Review Google access through
-                Composio.
-              </p>
+              <p>Check for conflicts and add confirmed bookings through Composio.</p>
               <button type="button" onClick={() => submit('connectCalendar')} className={s.text}>
-                {changed ? 'Save details & connect' : 'Connect Google Calendar'} <ChevronRight />
+                Save &amp; connect Google Calendar <ChevronRight />
               </button>
             </>
           )}
@@ -234,7 +286,7 @@ function Preferences({
             <button type="button" onClick={() => void run([{ action: 'finish', tag }], 'skipped')}>
               {changed ? 'Discard changes' : 'Close setup'}
             </button>
-            {(profile.name || profile.area || profile.phone || connected) && (
+            {(profile.name || profile.area || profile.phone || profile.email || connected) && (
               <button type="button" className={s.danger} onClick={() => setForget(true)}>
                 Forget my details
               </button>
@@ -369,14 +421,16 @@ export function Connect() {
         <>
           <h1 tabIndex={-1}>Set up Hugo</h1>
           <p>
-            Want to connect Google Calendar? Open this private link in Safari or Chrome so Google can verify
-            you.
+            Save your booking details here, or open this private link in Safari or Chrome to add Google
+            Calendar too.
           </p>
-          <CopyButton link />
-          <p className={s.note}>Paste it in your browser within 10 minutes. Keep the link to yourself.</p>
-          <button type="button" disabled={busy} className={s.alt} onClick={() => open(true)}>
+          <button type="button" disabled={busy} className={s.primary} onClick={() => open(true)}>
             Continue here without Calendar
           </button>
+          <div className={s.external}>
+            <CopyButton link />
+            <p className={s.note}>Paste it in your browser within 10 minutes. Keep the link to yourself.</p>
+          </div>
         </>
       )}
       {screen.state === 'pending' && (
@@ -384,14 +438,14 @@ export function Connect() {
           <Progress step={1} />
           <h1 tabIndex={-1}>Link your chat</h1>
           <p>
-            Send this message to <strong>@hugothedog.co</strong> in your private Instagram chat. Then come
-            back here.
+            Paste and send this message to <strong>@hugothedog.co</strong> in your private Instagram chat.
+            Then come back here.
           </p>
           <div className={s.code}>
             <code dir="ltr">link {screen.code}</code>
             <CopyButton code={'link ' + screen.code} />
           </div>
-          <Instagram newTab label="Open Instagram" />
+          <Instagram pairing={screen.code} label="Copy & open Instagram" />
           {!error && (
             <p role="status" className={s.wait}>
               <LoaderCircle className={s.spin} /> Waiting for your DM…
@@ -437,7 +491,7 @@ export function Connect() {
           </h1>
           <p>
             {screen.state === 'saved'
-              ? 'Try asking Hugo “Book me a haircut tomorrow afternoon.”'
+              ? 'Try “book me a haircut tomorrow afternoon.” To change your details, DM “set up Hugo” anytime.'
               : 'You can still chat with Hugo. DM “setup link” to come back anytime.'}
           </p>
           <Instagram />
