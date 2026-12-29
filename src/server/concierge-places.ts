@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { localHaircuts, type LocalBookingPlace } from './local-booking-places';
 import { publicCitation } from './hugo-links';
 import { resolveRestaurant } from './reservation-directory';
 import { setmoreShop } from './salon-setmore';
@@ -63,6 +64,22 @@ export function reviewed(query: string, area: string): ConciergePlace | undefine
       requiresConfirmation: true,
     };
   }
+  const shops = localHaircuts(query, area);
+  if (
+    shops.length === 1 &&
+    !/^(?:barbers?|barber ?shops?|hair salons?|hair ?cuts?|men['’]?s hair ?cuts?|hairdressers?)$/i.test(query)
+  )
+    return localPlace(shops[0]);
+}
+
+function localPlace(p: LocalBookingPlace): ConciergePlace {
+  return {
+    name: p.name,
+    address: p.address,
+    website: p.website,
+    source: 'reviewed',
+    requiresConfirmation: true,
+  };
 }
 
 const requestFields = [
@@ -159,8 +176,20 @@ export async function findConciergePlaces(query: string, area = ''): Promise<Con
     location = area.trim().replace(/ +/g, ' ');
   const known = reviewed(business, location);
   if (known) return [known];
+  // A valid provider result, including an empty set or a closed business,
+  // is authoritative. Local suggestions are only an outage fallback.
+  const listed = await googlePlaces(business, location);
+  return listed ?? localHaircuts(business, location).slice(0, 3).map(localPlace);
+}
+
+export async function searchGooglePlaces(query: string, area = ''): Promise<ConciergePlace[]> {
+  if (query.length > 96 || area.length > 60 || !safePart(query) || (area && !safePart(area))) return [];
+  return (await googlePlaces(query.trim().replace(/ +/g, ' '), area.trim().replace(/ +/g, ' '))) ?? [];
+}
+
+async function googlePlaces(business: string, location: string): Promise<ConciergePlace[] | undefined> {
   const key = apiKey();
-  if (!key) return [];
+  if (!key) return;
   try {
     const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
       method: 'POST',
@@ -178,7 +207,7 @@ export async function findConciergePlaces(query: string, area = ''): Promise<Con
         languageCode: 'en',
       }),
     });
-    if (!response.ok || !/^application\/json\b/i.test(response.headers.get('content-type') ?? '')) return [];
+    if (!response.ok || !/^application\/json\b/i.test(response.headers.get('content-type') ?? '')) return;
     const rows = z.object({ places: z.array(z.unknown()).max(3) }).safeParse(await response.json())
       .data?.places;
     const choices: ConciergePlace[] = [];
@@ -188,6 +217,6 @@ export async function findConciergePlaces(query: string, area = ''): Promise<Con
     }
     return choices;
   } catch {
-    return [];
+    return;
   }
 }

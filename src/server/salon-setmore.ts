@@ -36,7 +36,7 @@ export function setmoreSlotURL(slot: Pick<SalonSlot, 'id' | 'start'>) {
 
 // This public calendar uses POST for a read-only GraphQL query. Pin the
 // exact operation, tenant and service. Checkout has a separate network policy.
-const getSlots =
+export const getSlots =
   `query GetSlots($allStaff: Boolean, $companyId: ID!, $durationMins: Int!, $endDateISO: String!, $serviceIds: [ID!]!, $staffId: ID, $startDateISO: String!, $timeZone: String!) {
  slots(
  where: {companyId: $companyId, durationMins: $durationMins, endDateISO: $endDateISO, serviceIds: $serviceIds, staffId: $staffId, startDateISO: $startDateISO, timeZone: $timeZone, allStaff: $allStaff}

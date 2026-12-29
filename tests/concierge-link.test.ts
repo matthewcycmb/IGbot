@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { afterEach, beforeEach } from 'node:test';
+import { bookingRoute } from '../src/server/booking-dispatch';
 import { matchMerchantLink } from '../src/server/concierge-link';
+import type { Thread } from '../src/server/db';
+import { salonStep } from '../src/server/salon-flow';
 
 const original = process.env;
 const venue = {
@@ -15,6 +18,14 @@ const venue = {
   durationMinutes: 90,
 };
 const plan = { venueId: venue.id, service: venue.service };
+const shop = {
+  ...venue,
+  id: 'north',
+  name: 'North Cuts',
+  service: 'haircut',
+  url: 'https://north.samplefixtures.ca/appointments',
+  submitUrl: 'https://north.samplefixtures.ca/book',
+};
 beforeEach(() => {
   process.env = {
     NODE_ENV: 'test',
@@ -25,6 +36,74 @@ beforeEach(() => {
 });
 afterEach(() => {
   process.env = original;
+});
+
+test('an exact guest URL routes the named service into the ordinary quote flow without submitting', (t) => {
+  const blocked = () => assert.fail('No remote requests or checkout during routing');
+  t.mock.method(globalThis, 'fetch', blocked);
+  const { submitUrl: _, ...home } = shop;
+  const discovered = { ...home, navigate: true, discoverSubmit: true };
+  process.env.HUGO_WEB_AGENT = '1';
+  for (const merchant of [shop, discovered, { ...shop, service: 'oil change' }]) {
+    process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([venue, merchant]);
+    const text = 'hugo book me a ' + merchant.service + ' tomorrow afternoon ' + merchant.url;
+    const route = bookingRoute(text);
+    assert(route?.method === 'browser', text);
+    assert.deepEqual(route.plan, { venueId: merchant.id, service: merchant.service });
+    const eligible: string[] = [];
+    const result = salonStep(
+      {} as Thread,
+      { id: 'request', text, at: '2099-01-02T18:00:00.000Z', senderId: 'guest' },
+      text,
+      [],
+      'guest',
+      merchant.timeZone,
+      undefined,
+      {
+        ready: (v) => {
+          eligible.push(v.id);
+          return true;
+        },
+        book: blocked,
+        busy: blocked,
+        find: blocked,
+        add: blocked,
+      },
+      undefined,
+      route.plan,
+    );
+    assert('search' in result, JSON.stringify(result));
+    assert.deepEqual(eligible, [merchant.id]);
+  }
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([discovered]);
+  process.env.HUGO_WEB_AGENT = '0';
+  assert.equal(matchMerchantLink('book a haircut tomorrow afternoon ' + shop.url), undefined);
+});
+
+test('a service link cannot supply missing intent, override a constraint or authorize another venue', () => {
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([shop]);
+  for (const request of [
+    'book a table',
+    'book a haircut and beard trim',
+    'book a haircutter',
+    'book a haircut in Surrey',
+    'reserve a haircut with Alex',
+    'book an appointment',
+    'book a haircut for two',
+    'book us a haircut',
+    'book a haircut tomorrow Friday',
+    'book a haircut at 5pm 7pm',
+    'book a haircut under $25',
+    'book a haircut if available',
+    'book a haircut at Other Cuts',
+    'remind me to book a haircut',
+  ])
+    assert.equal(matchMerchantLink(request + ' ' + shop.url), undefined, request);
+  const text = 'book a haircut tomorrow at 3pm ';
+  for (const url of [shop.submitUrl, shop.url + '/', shop.url + '?token=secret', shop.url + ' ' + venue.url])
+    assert.equal(matchMerchantLink(text + url), undefined, url);
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([shop, { ...shop, id: 'other', service: 'massage' }]);
+  assert.equal(matchMerchantLink(text + shop.url), undefined);
 });
 
 test('a guest page URL selects only an approved restaurant for the normal quote flow', (t) => {

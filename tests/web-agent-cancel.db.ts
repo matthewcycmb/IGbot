@@ -79,8 +79,16 @@ test('an approved private DM can cancel only its own verified booking, once even
   await db().query(await readFile(new URL('../scripts/schema.sql', import.meta.url), 'utf8'));
   const account = '17841400000000001';
   const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-  for (const peer of ['9007199254740993', '9007199254740994']) {
-    const lost = peer.endsWith('4');
+  const discovered: ConciergeVenue = { ...studio, navigate: true, discoverSubmit: true };
+  delete discovered.submitUrl;
+  process.env.HUGO_WEB_AGENT = '1';
+  for (const [peer, venue, lost] of [
+    ['9007199254740993', studio, false],
+    ['9007199254740994', studio, true],
+    ['9007199254740996', discovered, false],
+    ['9007199254740997', discovered, true],
+  ] as const) {
+    process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([venue]);
     const chat = metaChatId(account, peer),
       actor = mac('reservation-actor', peer);
     const senderId = mac('participant', JSON.stringify([chat, peer]));
@@ -101,7 +109,7 @@ test('an approved private DM can cancel only its own verified booking, once even
         browserPlan: { venueId: studio.id, service: studio.service },
         timeZone: studio.timeZone,
         window: { from: '2099-01-02T20:00:00.000Z', until: '2099-01-03T00:00:00.000Z' },
-        offer: { venue: studio, slot },
+        offer: { venue, slot },
         contact,
         addCalendar: true,
         delivery: { prompt: { id: 'offer', text: 'Book it?' } },
@@ -117,7 +125,7 @@ test('an approved private DM can cancel only its own verified booking, once even
         add: current,
         book: async (_venue, s, guest, before) => {
           assert(await before());
-          return { status: 'confirmed', reference: confirmation(bookingPage, studio, s, undefined, guest) };
+          return { status: 'confirmed', reference: confirmation(bookingPage, venue, s, undefined, guest) };
         },
       },
     );
@@ -167,10 +175,18 @@ test('an approved private DM can cancel only its own verified booking, once even
       assert(!d.question.includes('STU-19'));
       assert(!validWebCancel({ ...d, reference: 'STU-18' }, thread));
       assert(!validWebCancel(d, { ...thread, stopped: true }));
-      process.env.HUGO_CANCEL_VENUES = config.replace('/cancel', '/different');
+      process.env.HUGO_CANCEL_VENUES = config.replace('/cancel', '/bookings/cancel');
       assert(!validWebCancel(d, thread));
       assert.equal(await begin(), undefined);
       process.env.HUGO_CANCEL_VENUES = config;
+      if (venue.discoverSubmit) {
+        process.env.HUGO_WEB_AGENT = '0';
+        assert(!validWebCancel(d, thread));
+        process.env.HUGO_WEB_AGENT = '1';
+        process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio]);
+        assert(!validWebCancel(d, thread), 'switching checkout mode invalidates the booking proof');
+        process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([venue]);
+      }
 
       const prompt: Message = {
         id: 'question',
@@ -243,6 +259,16 @@ test('an approved private DM can cancel only its own verified booking, once even
       let checks = 0;
       assert.match(await submit(remote, async () => ++checks < 2), /didn’t send/);
       assert.equal(reads, 1);
+      if (venue.discoverSubmit) {
+        let calls = 0;
+        const revokeAfterRead = async () => {
+          if (++calls === 2) process.env.HUGO_CANCEL_VENUES = config.replace('/cancel', '/bookings/cancel');
+          return true;
+        };
+        assert.match(await submit(remote, revokeAfterRead), /didn’t send/);
+        assert.equal(reads, 2);
+        process.env.HUGO_CANCEL_VENUES = config;
+      }
       assert.equal(writes, 0);
       const ordered = [remote[0], { ...remote[1], id: 'earlier', text: 'hi' }, ...remote.slice(1)];
       const results = await Promise.all([submit(ordered), submit(remote, current, other)]);
@@ -260,7 +286,7 @@ test('an approved private DM can cancel only its own verified booking, once even
     }
   }
   await t.test(
-    'signed DM, booking receipt, exact cancellation approval and a fresh merchant receipt',
+    'signed DM, discovered guest checkout, exact cancellation approval and a fresh merchant receipt',
     async (tc) => {
       const peer = '9007199254740995',
         secret = randomBytes(32).toString('hex'),
@@ -274,6 +300,8 @@ test('an approved private DM can cancel only its own verified booking, once even
         META_APP_SECRET: secret,
         META_VERIFY_TOKEN: randomBytes(32).toString('hex'),
         HUGO_PERSONAL_SETUP: '1',
+        HUGO_WEB_AGENT: '1',
+        HUGO_CONCIERGE_VENUES: JSON.stringify([discovered]),
         APP_ORIGIN: 'https://bot.example',
       });
       await db().query(
@@ -355,7 +383,7 @@ test('an approved private DM can cancel only its own verified booking, once even
           },
         ],
         book: async (v, s, guest, before) => {
-          assert.equal(v.id, studio.id);
+          assert.deepEqual(v, discovered);
           assert.deepEqual(guest, { name: 'Casey Vale', phone: '+16045550123' });
           assert(await before());
           bookings++;

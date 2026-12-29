@@ -28,6 +28,24 @@ const routes = z
     }),
   )
   .max(100);
+function separateCancellation(venue: ConciergeVenue, endpoint: URL) {
+  if (
+    endpoint.origin !== new URL(venue.url).origin ||
+    endpoint.pathname === '/' ||
+    endpoint.href === venue.url ||
+    endpoint.href === venue.submitUrl
+  )
+    return false;
+  // With a discovered checkout there's no fixed submitUrl to compare.
+  // Require a dedicated cancellation endpoint outside the guest POST grammar.
+  // The operator must still approve its exact URL separately for this venue.
+  return (
+    !venue.discoverSubmit ||
+    /\/(?:cancel(?:lation|[-_](?:booking|appointment|reservation))?|(?:booking|appointment|reservation)[-_]cancel(?:lation)?)\/?$/i.test(
+      endpoint.pathname,
+    )
+  );
+}
 function destination(venueId: string) {
   if (metaMode() !== 'active' || process.env.HUGO_CONCIERGE !== '1') return;
   const raw = process.env.HUGO_CANCEL_VENUES;
@@ -38,14 +56,7 @@ function destination(venueId: string) {
     const venue = conciergeVenues().find((v) => v.id === venueId);
     if (!venue || matches.length !== 1) return;
     const url = new URL(matches[0].url);
-    if (
-      url.href !== matches[0].url ||
-      url.origin !== new URL(venue.url).origin ||
-      url.pathname === '/' ||
-      url.href === venue.url ||
-      url.href === venue.submitUrl
-    )
-      return;
+    if (url.href !== matches[0].url || !separateCancellation(venue, url)) return;
     return { venue, url: url.href };
   } catch {
     return;
@@ -374,7 +385,7 @@ export function cancellationField(source: string, venue: ConciergeVenue, url: st
   const endpoint = new URL(url);
   check(
     validFormURL(url) &&
-      endpoint.origin === new URL(venue.url).origin &&
+      separateCancellation(venue, endpoint) &&
       (action === url || action === endpoint.pathname) &&
       attribute(form, 'method')?.toLowerCase() === 'post' &&
       (attribute(form, 'enctype') ?? 'application/x-www-form-urlencoded') ===

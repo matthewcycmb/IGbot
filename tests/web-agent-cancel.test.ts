@@ -68,6 +68,25 @@ test('only the exact reviewed same-origin cancellation form can collect a bookin
   assert.throws(() => cancellationField(form.replace('/cancel', other), studio, other));
 });
 
+test('a discovered checkout cannot double as the cancellation endpoint', () => {
+  const venue: ConciergeVenue = { ...studio, navigate: true, discoverSubmit: true };
+  delete venue.submitUrl;
+  const field = (path: string) =>
+    cancellationField(form.replace('/cancel', path), venue, new URL(path, venue.url).href);
+  for (const path of ['/cancel', '/bookings/cancel', '/en-ca/guest/cancel-reservation']) {
+    assert.equal(field(path), 'booking_reference');
+  }
+  for (const path of [
+    '/book',
+    '/guest/appointments/create',
+    '/reserve',
+    '/en-us/online/bookings/submit',
+    '/manage',
+  ]) {
+    assert.throws(() => field(path), /Unsupported/, path);
+  }
+});
+
 test('a cancellation receipt must unambiguously identify the right merchant, location, action and reference', () => {
   assert(verifyCancellation(receipt, studio, 'STU-19'));
   assert(

@@ -12,8 +12,8 @@ import { bookingReference } from './salon-types';
 import { BrowserCapacityError, tableBrowser } from './table-browser';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonWindow } from './salon-types';
 
-// The operator approves a service, its starting page and its POST destination.
-// Only explicitly opted-in venues may discover the public availability path.
+// The operator approves a service, its starting page and either a fixed
+// POST destination or discovery of a same-origin native guest booking form.
 // No selectors, field names or browsing instructions come from chat or a model.
 const label = z
   .string()
@@ -31,6 +31,7 @@ const merchant = z
     url: endpoint,
     submitUrl: endpoint.optional(),
     navigate: z.boolean().optional(),
+    discoverSubmit: z.boolean().optional(),
     durationMinutes: z.int().min(5).max(480),
     currency: z.enum(['CAD', 'USD']),
     timeZone: z
@@ -45,7 +46,13 @@ const merchant = z
         }
       }),
   })
-  .refine((v) => (v.submitUrl ? URL.parse(v.submitUrl)?.origin === URL.parse(v.url)?.origin : !v.navigate));
+  .refine((v) =>
+    v.discoverSubmit
+      ? v.navigate === true && !v.submitUrl
+      : v.submitUrl
+        ? URL.parse(v.submitUrl)?.origin === URL.parse(v.url)?.origin
+        : !v.navigate,
+  );
 export type ConciergeVenue = z.infer<typeof merchant>;
 
 export function conciergeVenues(): ConciergeVenue[] {
@@ -304,7 +311,7 @@ export function readBookingForm(endpoint: string): View {
   for (const el of omitted) el.hidden = true;
   const summary = document.body.innerText;
   for (const el of omitted) el.hidden = false;
-  return { summary: summary.replace(/\s+/g, ' ').trim(), controls, choices, cta };
+  return { summary: summary.replace(/[^\S\n]+/g, ' ').trim(), controls, choices, cta };
 }
 
 const key = (name: string) => name.toLowerCase().replace(/[_-]/g, '');
@@ -363,11 +370,24 @@ function fields(view: View, v: ConciergeVenue, date: string, party?: number) {
   return { slot: result.slot, name: result.name, phone: result.phone };
 }
 
-export function listing(view: View, v: ConciergeVenue, date: string, party?: number, discovered?: string) {
+export function listing(
+  view: View,
+  v: ConciergeVenue,
+  date: string,
+  party?: number,
+  discovered?: string,
+  action?: string,
+) {
   if (v.navigate)
     requireMatch(
       discovered && validFormURL(discovered) && new URL(discovered).origin === new URL(v.url).origin,
     );
+  if (v.discoverSubmit) {
+    requireMatch(v.navigate && !v.submitUrl && action && guestAction(action, new URL(v.url)) === action);
+    // Reject an otherwise plausible venue heading followed by a different
+    // location, service or staff assignment anywhere in the actual offer.
+    checkSummaryDetails(view.summary, v, null);
+  }
   identity(view.summary, v, date, party);
   requireMatch(!/\b(?:\d{1,2}:\d\d|\d{1,2}\s*[ap]m|noon|midnight)\b/i.test(view.summary));
   policy(view.summary);
@@ -416,6 +436,7 @@ export function listing(view: View, v: ConciergeVenue, date: string, party?: num
           v.url,
           v.submitUrl,
           ...(v.navigate ? [discovered] : []),
+          ...(v.discoverSubmit ? [v.name, v.area, action, view.cta] : []),
           v.service,
           v.staff,
           v.timeZone,
@@ -459,13 +480,28 @@ export function rehearseBooking(view: View, offer: ReturnType<typeof listing>, r
   return { body, controls, value: choice.value, placeholder };
 }
 
+// A native booking form on a reviewed single-merchant origin may publish
+// its own guest POST. Accept only canonical booking routes. Even a same-
+// origin URL can't introduce an account, a record ID, a tenant or a query.
+function guestAction(raw: string, page: URL) {
+  const target = URL.parse(raw, page);
+  requireMatch(target && target.origin === page.origin && validFormURL(target.href));
+  requireMatch(raw === target.href || raw === target.pathname || raw === target.pathname.slice(1));
+  requireMatch(
+    /^\/(?:(?:en|en-ca|en-us)\/)?(?:(?:guest|online)\/)?(?:book|reserve|(?:bookings?|reservations?|appointments?)(?:\/(?:book|create|reserve|submit))?)\/?$/i.test(
+      target.pathname,
+    ),
+  );
+  return target.href;
+}
+
 // A matching POST URL alone could be a login or a newsletter form. Don't
 // append a user's date or party size unless the page has one scheduling
 // form and no competing action. The filtered form is checked again in Chromium.
-function schedulingForm(html: string, url: URL, endpoint: string) {
+function schedulingForm(html: string, url: URL, expected?: string) {
   requireMatch(Buffer.byteLength(html) <= 128 * 1024 && html.split('<', 3001).length <= 3000);
-  let seen = false,
-    schedule = false;
+  let action: string | undefined;
+  let schedule = false;
   function inspect(node: Tree.ChildNode, inside = false, depth = 0) {
     requireMatch(depth < 64);
     if (!('tagName' in node)) return;
@@ -477,14 +513,23 @@ function schedulingForm(html: string, url: URL, endpoint: string) {
           ['form', 'formaction', 'formmethod', 'formenctype', 'formtarget'].includes(a.name),
         ),
     );
-    if (tag === 'form') {
+    if (!expected) {
       requireMatch(
-        !seen &&
-          attr('method')?.toLowerCase() === 'post' &&
-          !!attr('action') &&
-          URL.parse(attr('action')!, url)?.href === endpoint,
+        !node.attrs.some((a) => a.name.startsWith('on')) &&
+          !['iframe', 'object', 'embed', 'template', 'script'].includes(tag) &&
+          !(tag === 'meta' && attr('http-equiv') !== undefined),
       );
-      seen = true;
+    }
+    if (tag === 'form') {
+      const raw = attr('action');
+      requireMatch(!action && attr('method')?.toLowerCase() === 'post' && raw);
+      if (expected) requireMatch(URL.parse(raw, url)?.href === expected);
+      else
+        requireMatch(
+          !attr('target') &&
+            (!attr('enctype') || attr('enctype')?.toLowerCase() === 'application/x-www-form-urlencoded'),
+        );
+      action = expected ?? guestAction(raw, url);
       inside = true;
     }
     if (attr('hidden') !== undefined || attr('inert') !== undefined || attr('aria-hidden') === 'true') return;
@@ -500,24 +545,29 @@ function schedulingForm(html: string, url: URL, endpoint: string) {
     }
     for (const child of node.childNodes) inspect(child, inside, depth + 1);
   }
-  for (const node of parse(html).childNodes) inspect(node);
-  requireMatch(seen && schedule);
+  const page = parse(html, {
+    onParseError(error) {
+      if (!expected) requireMatch(error.code !== 'duplicate-attribute');
+    },
+  });
+  for (const node of page.childNodes) inspect(node);
+  requireMatch(action && schedule);
+  return action;
 }
 
 // Re-discover on every quote and checkout. The terminal page is only
-// evidence of where to look. Never use its unfiltered slots or infer a
-// new submit destination, even if it belongs to the very same business.
+// evidence of where to look. Never use its unfiltered price or slots.
 async function availability(v: ConciergeVenue) {
   const home = new URL(v.url);
-  if (!v.navigate) return home;
-  requireMatch(v.submitUrl);
+  if (!v.navigate) return { url: home, endpoint: v.submitUrl ?? v.url };
+  requireMatch(v.submitUrl || v.discoverSubmit);
   const { navigateBooking } = await import('./web-agent');
   const page = await navigateBooking(home, { goal: 'availability', target: v.submitUrl });
   requireMatch(
     page && approved(v) && page.url.origin === new URL(v.url).origin && validFormURL(page.url.href),
   );
-  schedulingForm(page.html, page.url, v.submitUrl);
-  return new URL(page.url);
+  const endpoint = schedulingForm(page.html, page.url, v.submitUrl);
+  return { url: new URL(page.url), endpoint };
 }
 
 async function inspect(v: ConciergeVenue, when: string, party?: number, request?: SalonSlot) {
@@ -529,11 +579,10 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
       : restaurant(v) && Number.isInteger(party) && party > 0 && party <= 99,
   );
   const date = dayOf(v, when);
-  const url = await availability(v);
+  const { url, endpoint } = await availability(v);
   const discovered = v.navigate ? url.href : undefined;
   url.searchParams.set('date', date);
   if (party) url.searchParams.set('party_size', String(party));
-  const endpoint = v.submitUrl ?? v.url;
   const [opened, html] = await Promise.allSettled([engine.open(url.hostname), documentHtml(url)]);
   if (opened.status !== 'fulfilled') {
     if (opened.reason instanceof BrowserCapacityError) throw opened.reason;
@@ -542,6 +591,7 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
   const session = opened.value;
   try {
     requireMatch(html.status === 'fulfilled' && session.sessionId);
+    if (v.discoverSubmit) requireMatch(schedulingForm(html.value, url) === endpoint);
     const page = await session.browser.newPage({
       javaScriptEnabled: false,
       offline: true,
@@ -579,7 +629,7 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
     const view = await inspectForm(page, endpoint);
     requireMatch(loaded && !blocked && page.url() === url.href);
 
-    const offer = listing(view, v, date, party, discovered);
+    const offer = listing(view, v, date, party, discovered, endpoint);
     if (!request) return { slots: offer.slots.map((s) => s.slot) };
     const rehearsal = rehearseBooking(view, offer, request);
     if (!rehearsal) return { slots: [] };
@@ -600,7 +650,7 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
     expected = body.toString();
     await form.getByRole('button', { name: view.cta, exact: true }).click();
     requireMatch(clicked && !blocked && page.url() === endpoint);
-    return { slots: [], verified: { body, name: controls.name.name, phone: controls.phone.name } };
+    return { slots: [], verified: { body, name: controls.name.name, phone: controls.phone.name, endpoint } };
   } finally {
     await session.close().catch(() => {});
   }
@@ -626,7 +676,7 @@ export async function findConciergeSlots(
 // A venue heading can still be present when the actual booking summary
 // assigns a different branch or provider. Check every explicit field, even
 // when a matching value already appeared elsewhere on the page.
-function receiptDetails(rows: string, v: ConciergeVenue, guest?: SalonContact) {
+function checkSummaryDetails(rows: string, v: ConciergeVenue, guest?: SalonContact | null) {
   const copy = rows.split('\n').map(normalized).join('\n');
   const check = (labels: RegExp, expected?: string) => {
     for (const m of copy.matchAll(labels)) {
@@ -649,6 +699,9 @@ function receiptDetails(rows: string, v: ConciergeVenue, guest?: SalonContact) {
     );
     check(/\bwith +/g, v.staff);
   }
+  // A quote contains unfilled contact labels. Only a receipt can identify
+  // the guest, and any guest details shown there must match the submission.
+  if (guest === null) return;
   check(
     /\b(?:(?:guest|customer|client|attendee|contact)(?: name)?|full name) *(?::|=| is |\n)|(?:^|[.;·|] *)name *(?::|=| is |\n)/gm,
     guest?.name,
@@ -745,7 +798,7 @@ export function confirmation(
     ),
   ];
   requireMatch(codes.length === 1 && bookingReference(codes[0][1]));
-  receiptDetails(rows, v, guest);
+  checkSummaryDetails(rows, v, guest);
   const date = dayOf(v, slot.start);
   // Keep the end of a numeric reference separate from a following
   // "Guest name" label so it cannot be parsed as a party size.
@@ -771,9 +824,14 @@ export async function bookConciergeSlot(
     if (!verified) return { status: 'unavailable' };
     verified.body.set(verified.name, contact.name);
     verified.body.set(verified.phone, contact.phone);
-    const endpoint = new URL(v.submitUrl ?? v.url);
+    const endpoint = new URL(verified.endpoint);
+    const validEndpoint = () =>
+      v.discoverSubmit
+        ? guestAction(endpoint.href, new URL(v.url)) === endpoint.href
+        : endpoint.href === (v.submitUrl ?? v.url);
+    requireMatch(validEndpoint());
     requireMatch(Date.now() < approval.expires && approved(v) && (await beforeSubmit()));
-    requireMatch(Date.now() < approval.expires && approved(v) && endpoint.href === (v.submitUrl ?? v.url));
+    requireMatch(Date.now() < approval.expires && approved(v) && validEndpoint());
     const html = await documentHtml(endpoint, { body: verified.body.toString(), id: randomUUID(), approval });
     requireMatch(approval.dispatched);
     return { status: 'confirmed', reference: confirmation(html, v, slot, party, contact) };

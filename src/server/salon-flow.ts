@@ -7,6 +7,8 @@ import {
   placeLink,
   type BrowserPlan,
 } from './concierge-routing';
+import { nearbyOpening, nearbyShops } from './local-haircut-flow';
+import type { localAvailability } from './local-availability';
 import { placesConfigured } from './concierge-places';
 import {
   bookingTiers,
@@ -46,6 +48,7 @@ export type SalonTools = {
   ready: (venue: SalonVenue) => boolean;
   find: typeof findSalonSlots;
   publicSlots?: typeof publicHaircutSlots;
+  localSlots?: typeof localAvailability;
   book: typeof bookSalonSlot;
   busy: typeof salonBusy;
   add: typeof addSalonEvent;
@@ -112,7 +115,7 @@ export type SalonDraft = {
   question?: string;
   delivery?: { prompt: { id: string; text: string } };
 };
-export type SalonAnswer = { text: string; draft?: SalonDraft };
+export type SalonAnswer = { text: string; draft?: SalonDraft; browserPage?: string };
 type Search = { search: () => Promise<SalonAnswer> };
 
 function ask(d: SalonDraft, text: string, expect?: SalonDraft['expect']): SalonAnswer {
@@ -433,6 +436,25 @@ export function salonStep(
     matchesArea.push(publicShop);
   }
   if (!matchesArea.length) {
+    const local = nearbyShops(thread, d.barber, d.area);
+    if (local.length) {
+      if (d.barber && local.length > 1)
+        return ask(d, 'Which location, ' + local.map((p) => p.area).join(' or ') + '?', 'area');
+      if (d.timeZone !== 'America/Vancouver') {
+        d.timeZone = 'America/Vancouver';
+        delete d.window;
+        return ask(d, 'What day and time works in ' + local[0].area + ' local time?');
+      }
+      // The directory doesn't establish appointment duration. Don't
+      // silently ignore a request to check for calendar conflicts.
+      if (d.checkCalendar)
+        return ask(
+          { ...d, skipCalendarPrompt: true },
+          'I can’t verify how long this cut takes. Want me to look without checking your calendar?',
+        );
+      const window = d.window;
+      return { search: () => nearbyOpening(thread, actor, local, window, tools.localSlots) };
+    }
     const area = d.area && areaReply(d.area);
     if (
       process.env.HUGO_CONCIERGE === '1' &&

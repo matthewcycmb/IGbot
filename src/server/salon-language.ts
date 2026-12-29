@@ -2,6 +2,7 @@ import { Temporal } from '@js-temporal/polyfill';
 import { parse } from 'chrono-node';
 import { localZone } from '../zone';
 import { appointmentInstant } from './appointment-plan';
+import { localHaircuts } from './local-booking-places';
 import { areaReply } from './bot-location';
 import { answerFields, formCheckIn, type FormDraft } from './form-fields';
 import { multipleBookings, suspicious } from './hugo-safety';
@@ -185,6 +186,20 @@ function preference(text: string, expect: Context['expect'], turn: Turn) {
     )
   )
     turn.nearby = true;
+  // "in" can be part of the shop's name. Resolve a full known
+  // suffix before interpreting its words as location prepositions.
+  const suffix = /\b(?:at|with|barber:|barber is|i prefer) (.+)$/i.exec(s);
+  const complete = suffix?.[1] ?? (expect === 'preference' ? s : '');
+  const exact = complete && localHaircuts(complete);
+  if (
+    exact &&
+    exact.length === 1 &&
+    !/\b(?:near|in|around|close to) /i.test(s.slice(0, suffix?.index ?? 0))
+  ) {
+    turn.barber = exact[0].name;
+    if (complete.toLowerCase().endsWith(' ' + exact[0].area.toLowerCase())) turn.area = exact[0].area;
+    return;
+  }
   const location = /\b(?:in|near|around|close to) (?!for |me\b|here\b)(.+?)(?= with |$)/i.exec(s);
   const shop =
     /\b(?:at|with|barber:|barber is|i prefer) (?:barber )?(.+?)(?= (?:near|in|around|close to) |$)/i.exec(s);
@@ -195,7 +210,14 @@ function preference(text: string, expect: Context['expect'], turn: Turn) {
     ) &&
     !formCheckIn(v);
   if (location && valid(location[1])) turn.area = areaReply(location[1]) ?? location[1];
-  if (shop && valid(shop[1])) turn.barber = shop[1];
+  // Only treat a bare shop + area reply or a punctuated name as a
+  // preference when it identifies a known branch. Never drop a place
+  // constraint and silently default to another nearby shop.
+  const named =
+    shop?.[1] ?? (expect === 'preference' ? s.split(/ (?:near|in|around|close to) /i)[0] : undefined);
+  if (named && localHaircuts(named).length && !/^(?:barber|hair ?cut|hair salon)$/i.test(named))
+    turn.barber = named;
+  else if (shop && valid(shop[1])) turn.barber = shop[1];
   if (!turn.nearby && !location && !shop && (expect === 'area' || expect === 'preference') && valid(s)) {
     const area = areaReply(s);
     if (area || expect === 'area' || /\b(?:centre|center|mall|downtown|station)\b/i.test(s))

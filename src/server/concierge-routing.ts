@@ -1,3 +1,4 @@
+import { localHaircuts } from './local-booking-places';
 import { areaReply } from './bot-location';
 import { conciergeVenues, type ConciergeVenue } from './concierge-browser';
 import { discoverBooking } from './concierge-discovery';
@@ -62,7 +63,12 @@ export function reviewedAddress(text: string) {
   if (match) return match.name + ' is at ' + match.address + '.';
 }
 function contains(s: string, name: string) {
-  return (' ' + s.replace(/[,!?]/g, ' ') + ' ').includes(' ' + clean(name) + ' ');
+  const words = (v: string) =>
+    v
+      .replace(/[.,!?]+(?=\s|$)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  return (' ' + words(s) + ' ').includes(' ' + words(clean(name)) + ' ');
 }
 const booking =
   /^(?:(?:hey )?hugo[, ]+)?(?:(?:can|could|will) (?:you|u) |please )?(?:book|reserve|schedule|get me|make (?:me )?an? appointment)\b/i;
@@ -123,7 +129,13 @@ export function placeSearch(text: string) {
     );
   if (!m) return;
   const area = areaReply(m[2]) ?? (m[2] === 'robson' ? 'Robson' : undefined);
-  if (!area || (!placesConfigured() && !['100 stars', 'korean place'].includes(m[1]))) return;
+  if (
+    !area ||
+    (!placesConfigured() &&
+      !['100 stars', 'korean place'].includes(m[1]) &&
+      !(process.env.HUGO_LOCAL_HAIRCUTS === '1' && localHaircuts(m[1], area).length))
+  )
+    return;
   return { search: () => placeLink(m[1], area) };
 }
 export async function placeLink(query: string, area: string) {

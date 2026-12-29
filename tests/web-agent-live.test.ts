@@ -323,3 +323,24 @@ test(
     assert.deepEqual(calls, ['start', 'release']);
   },
 );
+
+test('directory Live View is opt-in, pinned to exact official entry URLs and rechecked at redemption', async (t) => {
+  const { state, redeem } = fixture(t);
+  const { localBookingPlaces } = await import('../src/server/local-booking-places');
+  assert.equal(await createHandoff(localBookingPlaces[0].website), undefined);
+  process.env.HUGO_LOCAL_LIVE_VIEW = '1';
+  for (const p of localBookingPlaces) {
+    if (p.website === p.bookingUrl) {
+      assert.equal(await createHandoff(p.website), undefined);
+      continue;
+    }
+    const link = await createHandoff(p.website);
+    assert(link, p.website);
+    assert.equal(await createHandoff(p.website + 'other'), undefined);
+    assert.equal(await createHandoff(p.bookingUrl), undefined);
+    delete process.env.HUGO_LOCAL_LIVE_VIEW;
+    assert.equal(await redeem(new URL(link).hash.slice(1)), undefined);
+    process.env.HUGO_LOCAL_LIVE_VIEW = '1';
+  }
+  assert.equal(state.started, 0);
+});

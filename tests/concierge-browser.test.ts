@@ -49,6 +49,8 @@ const cafeHome: ConciergeVenue = {
   url: 'https://cafe.samplefixtures.ca/',
   submitUrl: 'https://cafe.samplefixtures.ca/reservations',
 };
+const guestStudio: ConciergeVenue = { ...studioHome, discoverSubmit: true };
+delete guestStudio.submitUrl;
 const range = { from: '2099-01-02T20:00:00.000Z', until: '2099-01-03T00:00:00.000Z' };
 const start = '2099-01-02T22:00:00.000Z';
 const contact = { name: 'Casey Vale', phone: '+16045550123' };
@@ -101,6 +103,9 @@ test('an approved URL, same-origin endpoint, service, credentials and full match
     [{ ...studio, navigate: true, submitUrl: cafe.url }],
     [{ ...cafe, navigate: true }],
     [{ ...studio, navigate: 'true' }],
+    [{ ...guestStudio, navigate: false }],
+    [{ ...guestStudio, discoverSubmit: 'yes' }],
+    [{ ...guestStudio, submitUrl: studioHome.submitUrl }],
     [{ ...studio, url: 'https://127.0.0.1/booking' }],
     [{ ...studio, url: studio.url + '?token=abc' }],
   ]) {
@@ -115,6 +120,11 @@ test('an approved URL, same-origin endpoint, service, credentials and full match
   process.env.HUGO_WEB_AGENT = '1';
   assert.deepEqual(conciergeVenues(), [home, cafe]);
   await assert.rejects(findConciergeSlots({ ...home, navigate: false }, range));
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([guestStudio]);
+  assert(conciergeReady(guestStudio));
+  assert(!conciergeReady(home));
+  process.env.HUGO_WEB_AGENT = '0';
+  assert(!conciergeReady(guestStudio));
   process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio]);
   delete process.env.BROWSERBASE_API_KEY;
   assert(!conciergeReady(studio));
@@ -523,6 +533,106 @@ test(
         pages.clear();
       },
     );
+    await t.test('a reviewed guest site can publish its own POST endpoint, bound to each quote', async () => {
+      process.env.HUGO_WEB_AGENT = '1';
+      const home = guestStudio;
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([home]);
+      const listing = home.url + 'appointments';
+      const filtered = listing + '?date=2099-01-02';
+      const published = home.url + 'guest/appointments/create';
+      const initial = [claims, submissions.length, clicks.length];
+      pageHTML = html
+        .replace('<script src="/app.js"></script>', '')
+        .replace('/book', '/guest/appointments/create');
+      pages.set(home.url, '<a href="/appointments">Book now</a>');
+      pages.set(listing, pageHTML);
+      pages.set(filtered, pageHTML.replace('/guest/appointments/create', published));
+      confirmation = receipt;
+      const [quote] = await findConciergeSlots(home, range);
+      assert.equal(quote.priceCents, 2500);
+      assert.deepEqual(lookups.slice(-3), [home.url, listing, filtered]);
+      assert.deepEqual([claims, submissions.length, clicks.length], initial);
+      const checkout = () => bookConciergeSlot(home, quote, contact, claim);
+      for (const destination of [
+        '//other.samplefixtures.ca/book',
+        'https://studio.samplefixtures.ca.other.ca/book',
+        'https://other@studio.samplefixtures.ca/book',
+        'http://studio.samplefixtures.ca/book',
+        '/booking/../book',
+        '/admin/appointments/create',
+        '/api/payment/book',
+        '/cancel',
+        '/guest/appointments/delete',
+        '/booking/42',
+        '/send',
+        '/submit',
+        '/book?redirect=elsewhere',
+        '/book#fragment',
+        '/b%6fok',
+        '/book\\appointments',
+        'javascript:submit()',
+      ]) {
+        pages.set(listing, pageHTML.replace('/guest/appointments/create', destination));
+        assert.deepEqual(await checkout(), { status: 'failed' }, destination);
+        assert.equal(lookups.at(-1), listing, 'untrusted action must not receive a date');
+      }
+      for (const page of [
+        pageHTML.replace('method="POST"', 'method="GET"'),
+        pageHTML.replace('method="POST"', 'method="POST" action="/book"'),
+        pageHTML.replace('type="submit"', 'formaction="/book" type="submit"'),
+        pageHTML.replace('type="submit"', 'onclick="send()" type="submit"'),
+        pageHTML.replace('type="tel"', 'type="password"'),
+        pageHTML + '<form method="post" action="/book"></form>',
+      ]) {
+        pages.set(listing, page);
+        assert.deepEqual(await checkout(), { status: 'failed' });
+        assert.equal(lookups.at(-1), listing);
+      }
+      const changed = pageHTML.replace('/guest/appointments/create', '/book');
+      pages.set(listing, pageHTML);
+      pages.set(filtered, changed);
+      assert.deepEqual(
+        await checkout(),
+        { status: 'failed' },
+        'the filtered form disagrees with the entry page',
+      );
+      pages.set(listing, changed);
+      assert.deepEqual(
+        await checkout(),
+        { status: 'unavailable' },
+        'a different valid action requires a fresh quote',
+      );
+      pages.set(listing, pageHTML);
+      pages.set(filtered, pageHTML.replace('$25', '$30'));
+      assert.deepEqual(await checkout(), { status: 'unavailable' });
+      pages.set(filtered, pageHTML.replace('No fees.', 'A deposit is required.'));
+      assert.deepEqual(await checkout(), { status: 'failed' });
+      for (const mismatch of ['Location: Burnaby', 'Service: Massage', 'Instructor: Taylor']) {
+        pages.set(filtered, pageHTML.replace('No fees.', 'No fees. ' + mismatch));
+        await assert.rejects(findConciergeSlots(home, range), /Unverified booking page/);
+      }
+      assert.deepEqual([claims, submissions.length, clicks.length], initial);
+      pages.set(filtered, pageHTML);
+      assert.deepEqual(await bookConciergeSlot(home, quote, contact, async () => false), {
+        status: 'failed',
+      });
+      assert.deepEqual(
+        await bookConciergeSlot(home, quote, contact, async () => {
+          process.env.HUGO_WEB_AGENT = '0';
+          return true;
+        }),
+        { status: 'failed' },
+      );
+      process.env.HUGO_WEB_AGENT = '1';
+      assert.equal(submissions.length, initial[1]);
+      assert.deepEqual(await checkout(), { status: 'confirmed', reference: 'STU-19' });
+      assert.equal(submissions.at(-1)?.endpoint, published);
+      assert.equal(submissions.at(-1)?.body, submissions[0].body);
+      confirmation = receipt.replace('3pm', '4pm');
+      assert.deepEqual(await checkout(), { status: 'uncertain' });
+      assert.equal(submissions.length, initial[1] + 2);
+      pages.clear();
+    });
     await t.test('only the final verified restaurant page receives the date and party filters', async () => {
       process.env.HUGO_WEB_AGENT = '1';
       const home = cafeHome;

@@ -1,5 +1,6 @@
 import type { Browser } from 'playwright';
 import { z } from 'zod';
+import { localBookingPlaces } from './local-booking-places';
 import { bookingPageURL } from './booking-page';
 import { directMessages, mac, open, origin, seal, token } from './config';
 import { controlDb } from './db';
@@ -37,7 +38,11 @@ function destination(raw: string) {
     !site ||
     (site.href !== raw && site.href !== raw + '/') ||
     site.origin === base.origin ||
-    !process.env.HUGO_LIVE_VIEW_HOSTS?.split(',').some((h) => h.trim().toLowerCase() === site.hostname)
+    !(
+      process.env.HUGO_LIVE_VIEW_HOSTS?.split(',').some((h) => h.trim().toLowerCase() === site.hostname) ||
+      (process.env.HUGO_LOCAL_LIVE_VIEW === '1' &&
+        localBookingPlaces.some((p) => p.website !== p.bookingUrl && p.website === site.href))
+    )
   )
     return;
   return site;

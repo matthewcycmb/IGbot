@@ -18,12 +18,23 @@ Apply [the handoff table migration](../scripts/web-agent-live.sql) in the worker
 | --- | --- |
 | BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID | Sessions for Stagehand, public rendering and Live View. Stagehand uses the Browserbase model gateway. |
 | HUGO_WEB_RENDER_HOSTS | Comma-separated exact public hostnames reviewed for read-only rendering. Pages requiring third-party widgets or cookies may need a direct link. |
+| HUGO_LOCAL_HAIRCUTS | Set to 1 to search the reviewed directory from private haircut requests. A business with several branches prompts for a location. |
+| HUGO_LOCAL_AVAILABILITY | Set to 1 for bounded public calendar checks. Unsupported calendars fall back to the reviewed booking link. |
+| HUGO_LOCAL_LIVE_VIEW | Set to 1 to accept the exact first-party entry pages in the directory. A storefront that only has a shared scheduler remains a direct link. |
 | HUGO_LIVE_VIEW_HOSTS | Independently reviewed hostnames for manual takeover. No wildcards or arbitrary redirects. |
 | HUGO_BROWSER_USE_ENABLED, BROWSER_USE_API_KEY and HUGO_BROWSER_USE_POLICY_ID | Set the flag to 1 and supply a Browser Use Cloud key for v4 runs and session cleanup. Configure a deny-all network policy for the hosted agent. With no policy ID the optional browser-only integration uses separate browser credentials and the local screenshot selector. |
-| HUGO_CONCIERGE_VENUES | See [merchant configuration](hugo-concierge.md). For multi-page discovery set `navigate` to true, `url` to the canonical public entry point and `submitUrl` to the exact reviewed POST endpoint on the same origin. Confirm support for a server-rendered schedule before enabling it. |
+| HUGO_CONCIERGE_VENUES | See [merchant configuration](hugo-concierge.md). For multi-page discovery set `navigate` to true, `url` to the canonical public entry point and `submitUrl` to the exact reviewed POST endpoint on the same origin. On a reviewed single-merchant origin, you can instead omit `submitUrl` and set `discoverSubmit` to true for a native guest form. Confirm support for a server-rendered schedule before enabling it. |
 | HUGO_CANCEL_VENUES | Optional JSON array of objects with `venueId` and `url`. Use a distinct same-origin endpoint with the supported no-fee cancellation form. It must be configured when Hugo books. |
 
-Browser sessions and model calls can incur separate costs. The hosted Browser Use run sets a $0.02 model and search threshold. That threshold excludes browser time. The standard browser job limits remain in effect. To disable new agent journeys, turn off HUGO_WEB_AGENT. Clear the corresponding host list to revoke unredeemed invitations and disable HUGO_BROWSER_USE_ENABLED to stop fallback runs.
+Browser sessions and model calls can incur separate costs. The hosted Browser Use run sets a $0.02 model and search threshold. That threshold excludes browser time. The standard browser job limits remain in effect. To disable new agent journeys, turn off HUGO_WEB_AGENT. Turn off HUGO_LOCAL_LIVE_VIEW and clear the corresponding host list to revoke unredeemed invitations and disable HUGO_BROWSER_USE_ENABLED to stop fallback runs.
+
+### Booking from a public entry page
+
+A business can publish its own form action on an authorized site. Hugo requires one native scheduling form and a canonical, same-origin guest booking route. Hugo rechecks the filtered result, binds the route to the quote, and repeats discovery after approval. A changed price, service, staff member, time, policy or route invalidates the quote. A pasted URL can identify an exact approved entry page. It cannot authorize a new origin. Keep cancellation on its own approved endpoint.
+
+The directory is separate from the write configuration. A public time requires a fresh service, price, date and location match. If Hugo cannot verify the time, the customer gets the reviewed scheduler link. Live View starts on the business website. If checkout switches domains, the customer should use the direct link.
+
+See the [local verification report](hugo-local-checkout.md) for coverage, commands and test boundaries.
 
 ### Taking over
 

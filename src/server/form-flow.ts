@@ -363,7 +363,10 @@ export async function formTurn(
     const persist = async (client: PoolClient, answer: SalonAnswer): Promise<Reply> => {
       if (!answer.draft) {
         if (row) await remove(client, row.id);
-        return safeReply(answer.text);
+        return {
+          ...safeReply(answer.text),
+          ...(answer.browserPage && !t.is_group && { browserPage: answer.browserPage }),
+        };
       }
       const id = row?.id ?? randomUUID();
       const submit = !!answer.draft.delivery;
