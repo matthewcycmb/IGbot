@@ -1,6 +1,6 @@
 # Hugo private DM and capacity verification
 
-> **Later verification** · [Read the repeated delivery tests and launch limits](readiness.md). The live group connection was healthy at the latest check. Earlier availability and performance figures below describe their original samples.
+> **Capacity update** · [See the current limits and deployed recovery tests](expansion.md). Earlier measurements below describe the previous configuration.
 
 December 28, 2026, 21:56 UTC
 

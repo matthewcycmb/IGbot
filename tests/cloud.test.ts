@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { GET } from '../src/app/api/hugo-run/route';
+import { GET, POST } from '../src/app/api/hugo-run/route';
 import { cloudActive } from '../src/server/cloud-control';
-import { CloudWake } from '../src/server/cloud';
+import { CloudWake, workerDeployment } from '../src/server/cloud';
 import { botHandle } from '../src/server/config';
 import { addressedText } from '../src/server/bot-address';
 import { hugoReady } from '../src/server/hugo-monitor';
@@ -60,6 +60,44 @@ test('cron requires a strong bearer secret and active production configuration',
   await check('Bearer ' + process.env.CRON_SECRET, 503);
   process.env.CRON_SECRET = 'weak';
   await check('Bearer weak', 401);
+});
+
+test('worker handoffs reject stale deployments, previews, wrong domains and missing auth', async () => {
+  const domain = 'hugo-instagram.vercel.app';
+  const production = {
+    ...process.env,
+    NODE_ENV: 'production' as const,
+    APP_ORIGIN: 'https://' + domain,
+    VERCEL: '1',
+    VERCEL_ENV: 'production',
+    VERCEL_PROJECT_PRODUCTION_URL: domain,
+    VERCEL_DEPLOYMENT_ID: 'dpl_fixture',
+  };
+  const reject = async (deployment: string, authorization = 'Bearer ' + process.env.CRON_SECRET) => {
+    const res = await POST(
+      new Request(production.APP_ORIGIN + '/api/hugo-run', {
+        method: 'POST',
+        headers: { authorization, 'x-hugo-deployment': deployment },
+      }),
+    );
+    assert.equal(res.status, 401);
+  };
+  process.env = production;
+  assert.equal(workerDeployment(), 'dpl_fixture');
+  await reject('dpl_old');
+  await reject('dpl_fixture', '');
+  for (const [key, value] of Object.entries({
+    VERCEL_ENV: 'preview',
+    VERCEL: '0',
+    VERCEL_PROJECT_PRODUCTION_URL: 'other.vercel.app',
+    APP_ORIGIN: 'https://other.vercel.app',
+    NODE_ENV: 'test',
+    HUGO_CLOUD: '0',
+  })) {
+    process.env = { ...production, [key]: value };
+    assert.equal(workerDeployment(), undefined);
+    await reject('dpl_fixture');
+  }
 });
 
 test('a misconfigured worker is never reported as ready', async () => {

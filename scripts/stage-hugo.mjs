@@ -19,6 +19,10 @@ if (readdirSync(dest).some((k) => !allowed.has(k) || lstatSync(join(dest, k)).is
   throw Error('Unexpected deployment file');
 const checks = join(dest, 'scripts');
 const synthetic = process.argv.includes('--paid-synthetic');
+const sustained = process.argv.includes('--sustained');
+const routed = process.argv.includes('--routed');
+if (routed && (!sustained || !synthetic)) throw Error('Expected --paid-synthetic --sustained --routed');
+if (sustained && !synthetic) throw Error('A sustained model check requires --paid-synthetic');
 const probe = synthetic ? 'hugo-throughput.ts' : 'check-hugo-routing.ts';
 if (
   existsSync(checks) &&
@@ -53,7 +57,7 @@ if (process.argv.includes('--check-routing') || synthetic) {
   mkdirSync(checks, { recursive: true });
   cpSync(source, join(checks, probe));
   const mode = synthetic
-    ? ' --paid-synthetic'
+    ? ' --paid-synthetic' + (sustained ? ' --sustained' : '') + (routed ? ' --routed' : '')
     : process.argv.includes('--parallel-pair')
       ? ' --parallel-pair'
       : '';

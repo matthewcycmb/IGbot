@@ -1,7 +1,8 @@
 import { checkFollowUp, followUpDelays, type FollowUpTarget } from './late-reply';
 import { inspectWhileChoosing } from './waitlist-preview';
 import { checkPendingAction } from './action-status';
-import { cloudActive } from './cloud-control';
+import { cloudActive, inCloud } from './cloud-control';
+import { origin } from './config';
 import { enforcementActive } from './enforcement';
 import { db } from './db';
 import { deliverNext } from './deliver';
@@ -20,10 +21,12 @@ import { runMonitor } from './hugo-monitor';
 import type { BotAI } from './bot-ai';
 import { discoverNext, processNext, type Client } from './process';
 import { checkMetaRoute } from './meta-routing';
+import { withTypingDrain } from './meta-typing';
 import { recoverConnection } from './recover';
 import {
   claimWorkers,
   instanceWorkerLimit,
+  workerDemand,
   workerStartDelay,
   refreshWorker,
   releaseWorker,
@@ -61,7 +64,8 @@ export async function queuedWork() {
       SELECT bool_or(due<=now()) AS due,
         ceil(extract(epoch FROM (min(due) FILTER (WHERE due>now())-now()))*1000)::int AS delay
       FROM (
-        SELECT run_at AS due, 6 AS horizon FROM events WHERE body IS NOT NULL AND run_at<now()+interval '6 seconds'
+        SELECT run_at AS due, CASE WHEN ai_claim IS NOT NULL THEN 65 ELSE 6 END AS horizon
+          FROM events WHERE body IS NOT NULL AND run_at<now()+interval '65 seconds'
         UNION ALL SELECT run_at, 6 FROM bot_direct_probes WHERE run_at<now()+interval '6 seconds'
         UNION ALL SELECT run_at, 6 FROM chat_routes WHERE NOT verified AND proof IS NOT NULL AND run_at<now()+interval '6 seconds'
         -- The previous minute's cron can wake at the requested instant instead
@@ -75,7 +79,10 @@ export async function queuedWork() {
 
 // The same persisted queue powers both post-response work and scheduled
 // recovery. Existing row locks and committed send claims enforce exclusivity.
-export async function drainCloud(
+export function drainCloud(...args: Parameters<typeof drainQueue>) {
+  return withTypingDrain(() => drainQueue(...args));
+}
+async function drainQueue(
   api: Client,
   deadline: number,
   onQuestion?: (target: FollowUpTarget) => void,
@@ -154,21 +161,94 @@ async function followQuestion(api: Instagram, target: FollowUpTarget, deadline: 
 let allocating: Promise<Promise<void>[]> | undefined;
 async function allocate(deadline: number) {
   const free = instanceWorkerLimit() - lanes.size;
-  if (!free || Date.now() >= deadline || !(await canWork())) return [];
+  if (free <= 0 || Date.now() >= deadline || !(await canWork())) return [];
   const leases = await claimWorkers(free);
   return leases.map((lease) => runLane(deadline, lease));
 }
 
-export async function wakeCloud(deadline = Date.now() + 100000) {
-  for (const lane of lanes.keys()) lane.signal();
-  if (lanes.size >= instanceWorkerLimit()) return;
-  const started = await (allocating ??= allocate(deadline).finally(() => {
+async function startLanes(deadline: number) {
+  if (lanes.size >= instanceWorkerLimit()) return [];
+  return (allocating ??= allocate(deadline).finally(() => {
     allocating = undefined;
   }));
+}
+async function settleLanes(started: Promise<void>[]) {
   // Wait for every lane even if a sibling fails. An early callback return
   // lets the serverless runtime suspend unrelated in-flight work.
   const results = await Promise.allSettled(started);
   if (results.some((r) => r.status === 'rejected')) console.warn('Hugo worker interrupted, queue retained');
+}
+
+export async function wakeCloud(deadline = Date.now() + 100000) {
+  for (const lane of lanes.keys()) lane.signal();
+  await settleLanes(await startLanes(deadline));
+}
+
+const production = 'hugo-instagram.vercel.app';
+export function workerDeployment() {
+  if (
+    inCloud() &&
+    process.env.NODE_ENV === 'production' &&
+    process.env.VERCEL === '1' &&
+    process.env.VERCEL_ENV === 'production' &&
+    process.env.VERCEL_PROJECT_PRODUCTION_URL === production &&
+    origin() === 'https://' + production
+  )
+    return process.env.VERCEL_DEPLOYMENT_ID;
+}
+
+// Only the authenticated minute tick can invite sibling invocations. A POST
+// never runs maintenance, relays another request or carries conversation data.
+async function requestWorker() {
+  const deployment = workerDeployment();
+  const secret = process.env.CRON_SECRET;
+  if (!deployment || !secret || secret.length < 32) return;
+  try {
+    const response = await fetch('https://' + production + '/api/hugo-run', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + secret, 'x-hugo-deployment': deployment },
+      signal: AbortSignal.timeout(4000),
+      redirect: 'error',
+      cache: 'no-store',
+    });
+    if (response.status === 202) return;
+  } catch {
+    // A later tick can recover any remaining work. Never retry this request.
+  }
+  console.warn('Hugo worker wake unavailable');
+}
+
+// The cron runs every minute. A webhook worker can be near its deadline
+// when the tick arrives. Recheck while work is queued so a released or
+// expired lease can be replaced without waiting another minute.
+export async function recoverWorkers(deadline: number, primary = false) {
+  const running: Promise<void>[] = [];
+  const width = instanceWorkerLimit();
+  let remaining = primary ? Math.min(2, Math.ceil(workerLimit() / width) - 1) : 0;
+  for (const lane of lanes.keys()) lane.signal();
+  try {
+    running.push(settleLanes(await startLanes(deadline)));
+    while (Date.now() + 2000 < deadline && (await canWork())) {
+      const demand = await workerDemand();
+      if (!demand.ready) {
+        // A crashed invocation can leave both the worker slot and its AI
+        // reservation occupied. In that case no lane owns the usual timer.
+        if (!primary || demand.free) break;
+        const { delay } = await queuedWork();
+        if (!delay || Date.now() + delay + 2000 >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, delay + 15));
+        continue;
+      }
+      const spare = Math.max(0, demand.free - (width - lanes.size));
+      const extra = Math.min(remaining, Math.ceil(spare / width), Math.ceil(demand.ready / width) - 1);
+      for (let i = 0; i < extra; i++) running.push(requestWorker());
+      remaining -= extra;
+      if (demand.free && lanes.size < width) running.push(settleLanes(await startLanes(deadline)));
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  } finally {
+    await Promise.all(running);
+  }
 }
 
 async function runLane(deadline: number, lease: Lease) {
@@ -245,6 +325,8 @@ export async function chatUpdated(hint: NonNullable<ReturnType<typeof parseChatU
 }
 
 export async function cloudTick() {
+  // Reserve the remainder of the 180s route for settling in-flight work.
+  const deadline = Date.now() + 100000;
   if (!(await cloudActive())) return false;
   const api = new Instagram(process.env.UNIPILE_API_KEY!);
   await runMonitor().catch(() => console.warn('Hugo monitoring unavailable'));
@@ -253,9 +335,9 @@ export async function cloudTick() {
     await recoverConnection(api);
     await checkMetaRoute().catch(() => console.warn('Meta route check unavailable'));
     await Promise.all([
-      wakeCloud(),
+      recoverWorkers(deadline, true),
       checkPendingAction(api).then(async (checked) => {
-        if (checked) await wakeCloud();
+        if (checked) await wakeCloud(deadline);
       }),
     ]);
   }

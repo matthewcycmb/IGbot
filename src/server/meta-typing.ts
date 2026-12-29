@@ -1,8 +1,22 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { allowed, controlDb, owner, transaction, type Owner, type Thread } from './db';
 import { channelOwner, isMetaChat } from './meta-config';
 import { MetaError } from './meta-client';
 import { metaRecipient } from './meta-routing';
 import { graph, recordGraphFailure } from './meta-transport';
+
+// Serverless runtimes can freeze a worker the instant its invocation
+// settles. Never leave a typing action holding the shared send lock.
+// Wait only on shutdown, so the actual reply can still finish first.
+const pending = new AsyncLocalStorage<Set<Promise<void>>>();
+export async function withTypingDrain(run: () => Promise<void>) {
+  const tasks = new Set<Promise<void>>();
+  try {
+    await pending.run(tasks, run);
+  } finally {
+    await Promise.allSettled(tasks);
+  }
+}
 
 // Native actions are optional. Skip instant replies, never hold the model or
 // delivery open for animation, and never translate a failed action into a DM.
@@ -12,7 +26,18 @@ export function beginMetaTyping(o: Owner, t: Thread, claim?: string) {
   let active = false;
   let busy = false;
   let pulses = 0;
-  let timer = setTimeout(() => void pulse(), 180);
+  const tasks = pending.getStore();
+  function launch() {
+    const task = pulse();
+    if (tasks) {
+      tasks.add(task);
+      void task.then(
+        () => tasks.delete(task),
+        () => tasks.delete(task),
+      );
+    }
+  }
+  let timer = setTimeout(launch, 180);
   timer.unref();
 
   async function pulse() {
@@ -45,7 +70,7 @@ export function beginMetaTyping(o: Owner, t: Thread, claim?: string) {
       await graph(o).typing(target.id, target.last, on, () => on !== done);
       active = on;
       if (on && !done && ++pulses < 4) {
-        timer = setTimeout(() => void pulse(), 8000);
+        timer = setTimeout(launch, 8000);
         timer.unref();
       }
     } catch (error) {
@@ -56,13 +81,13 @@ export function beginMetaTyping(o: Owner, t: Thread, claim?: string) {
         await recordGraphFailure(o, error).catch(() => console.warn('Hugo restriction check failed'));
     } finally {
       busy = false;
-      if (done && active) void pulse();
+      if (done && active) await pulse();
     }
   }
 
   return () => {
     done = true;
     clearTimeout(timer);
-    if (active && !busy) void pulse();
+    if (active && !busy) launch();
   };
 }

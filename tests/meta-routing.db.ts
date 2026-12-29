@@ -9,7 +9,7 @@ import type { RemoteMessage } from '../src/provider';
 import { hugoReady, monitorSnapshot } from '../src/server/hugo-monitor';
 import { resetAfterGap, status as dashboard } from '../src/server/account';
 import { createBotAI, type BotAI, type BotInput } from '../src/server/bot-ai';
-import { CloudWake, drainCloud, wakeCloud } from '../src/server/cloud';
+import { CloudWake, drainCloud, recoverWorkers, wakeCloud } from '../src/server/cloud';
 import { mac } from '../src/server/config';
 import { clearData, configureDirectMessages, controlDb, db, owner, transaction } from '../src/server/db';
 import { deliverNext } from '../src/server/deliver';
@@ -324,6 +324,54 @@ describe('official private inbox and Unipile groups', () => {
       },
     );
   }
+  test(
+    'a worker sends immediately but settles typing before the invocation freezes',
+    { timeout: 6000 },
+    async () => {
+      process.env.META_LOGIN = 'unified';
+      await activate();
+      await webhook([entry('idle-in-transaction', 'how do we play charades?')]);
+      const started = Promise.withResolvers<void>(),
+        finish = Promise.withResolvers<Response>();
+      actionResult = async () => {
+        if (actions.length === 1) {
+          started.resolve();
+          return Response.json({ recipient_id: peer });
+        }
+        return finish.promise;
+      };
+      let ended = false;
+      const work = drainCloud(api, Date.now() + 4000, undefined, undefined, undefined, false, {
+        ...ai,
+        async decide(input) {
+          await started.promise;
+          return ai.decide(input);
+        },
+      }).finally(() => {
+        ended = true;
+      });
+      try {
+        for (let i = 0; i < 200 && (!graphSends.length || actions.length < 2); i++)
+          await new Promise((r) => setTimeout(r, 10));
+        assert.equal(graphSends.length, 1);
+        assert.equal(actions.length, 2);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(ended, false);
+      } finally {
+        finish.resolve(Response.json({ recipient_id: peer }));
+        await work;
+      }
+      assert(ended);
+      assert.equal(
+        (
+          await db().query(
+            'select count(*)::int as n from bot_provider_calls where completed_at is null and not held',
+          )
+        ).rows[0].n,
+        0,
+      );
+    },
+  );
   test('quick answers and verified stops do not emit delayed typing actions', async () => {
     await activate();
     await webhook([entry('quick')]);
@@ -543,6 +591,107 @@ describe('official private inbox and Unipile groups', () => {
       await db().query('UPDATE bot_cloud_control SET enabled=false');
     }
   });
+  for (const orphanedAI of [false, true])
+    test(
+      'a cron overlapping a full worker pool reclaims an expired slot and ' +
+        (orphanedAI ? 'an abandoned AI claim' : 'a queued message'),
+      async () => {
+        const { claimWorkers, refreshWorker, releaseWorker, workerDemand } =
+          await import('../src/server/worker-leases');
+        await activate();
+        await webhook([entry('handoff')]);
+        const previous = process.env;
+        await db().query('UPDATE bot_cloud_control SET enabled=true');
+        process.env = {
+          ...previous,
+          HUGO_CLOUD: '1',
+          HUGO_ACCOUNT_ID: account,
+          BOT_EXCLUDED_USER: 'other',
+          OPENAI_API_KEY: 'fake',
+          HUGO_MAX_WORKERS: '1',
+        };
+        const [held] = await claimWorkers(1);
+        try {
+          assert.deepEqual(await workerDemand(), { ready: 1, free: 0 });
+          await db().query(
+            "UPDATE bot_worker_leases SET expires_at=clock_timestamp()+interval '500 milliseconds' WHERE slot=$1",
+            [held.slot],
+          );
+          if (orphanedAI) {
+            await db().query(
+              "UPDATE events SET ai_claim=gen_random_uuid(),run_at=clock_timestamp()+interval '750 milliseconds' WHERE body IS NOT NULL",
+            );
+            assert.deepEqual(await workerDemand(), { ready: 0, free: 0 });
+          }
+          await recoverWorkers(Date.now() + 8000, true);
+          assert.equal(await refreshWorker(held), false);
+          assert.deepEqual(await workerDemand(), { ready: 0, free: 1 });
+          assert.deepEqual(
+            graphSends.map((s) => s.recipient.id),
+            [peer],
+          );
+        } finally {
+          process.env = previous;
+          await releaseWorker(held);
+          await db().query('UPDATE bot_cloud_control SET enabled=false');
+        }
+      },
+    );
+
+  test('only the primary tick requests additional workers, at most two, and only for a backlog', async (t) => {
+    await activate();
+    await webhook(Array.from({ length: 6 }, (_, i) => entry('handoff-' + i, 'hugo', String(300 + i))));
+    const previous = process.env;
+    const wakes: Request[] = [];
+    t.mock.method(globalThis, 'fetch', (input: string, init: RequestInit) => {
+      if (input === 'https://hugo-instagram.vercel.app/api/hugo-run') {
+        wakes.push(new Request(input, init));
+        return Promise.resolve(new Response(null, { status: 202 }));
+      }
+      return graphFetch(input, init);
+    });
+    await db().query('UPDATE bot_cloud_control SET enabled=true');
+    process.env = {
+      ...previous,
+      NODE_ENV: 'production',
+      HUGO_CLOUD: '1',
+      HUGO_ACCOUNT_ID: account,
+      BOT_EXCLUDED_USER: 'other',
+      OPENAI_API_KEY: 'fake',
+      HUGO_MAX_WORKERS: '6',
+      HUGO_INSTANCE_WORKERS: '1',
+      CRON_SECRET: 'c'.repeat(40),
+      APP_ORIGIN: 'https://hugo-instagram.vercel.app',
+      VERCEL: '1',
+      VERCEL_ENV: 'production',
+      VERCEL_PROJECT_PRODUCTION_URL: 'hugo-instagram.vercel.app',
+      VERCEL_DEPLOYMENT_ID: 'dpl_fixture',
+    };
+    try {
+      await recoverWorkers(Date.now() + 6000, true);
+      assert.equal(wakes.length, 2);
+      for (const wake of wakes) {
+        assert.equal(wake.method, 'POST');
+        assert.equal(wake.headers.get('authorization'), 'Bearer ' + process.env.CRON_SECRET);
+        assert.equal(wake.headers.get('x-hugo-deployment'), 'dpl_fixture');
+        assert.equal(wake.redirect, 'error');
+        assert.equal(await wake.text(), '');
+      }
+      assert.equal(graphSends.length, 6);
+      await recoverWorkers(Date.now() + 6000, true);
+      assert.equal(wakes.length, 2);
+      process.env.HUGO_CLOUD = '0';
+      await webhook(Array.from({ length: 4 }, (_, i) => entry('child-' + i, 'hugo', String(410 + i))));
+      process.env.HUGO_CLOUD = '1';
+      await recoverWorkers(Date.now() + 6000);
+      assert.equal(wakes.length, 2);
+      assert.equal(graphSends.length, 10);
+    } finally {
+      process.env = previous;
+      await db().query('UPDATE bot_cloud_control SET enabled=false');
+    }
+  });
+
   test('an idle instance leaves the timer to slot one on another instance', async (t) => {
     const { claimWorkers, releaseWorker } = await import('../src/server/worker-leases');
     await activate();

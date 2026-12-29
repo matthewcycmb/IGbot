@@ -25,12 +25,20 @@ const completion = (text: string, kind = 'answer') => ({
 });
 function clients(router: typeof fetch, decision: object = { kind: 'answer', text: 'Fallback reply.' }) {
   const astra: string[] = [];
+  const prompts: {
+    input: string;
+    instructions: string;
+    store: boolean;
+    tools?: unknown;
+    text: { format: { name: string } };
+  }[] = [];
   const client = new OpenAI({
     apiKey: 'astra-stub',
     maxRetries: 0,
     fetch: async (_, init) => {
       const body = JSON.parse(String(init?.body));
       astra.push(body.model);
+      prompts.push(body);
       return Response.json({
         id: 'mock',
         object: 'response',
@@ -54,7 +62,7 @@ function clients(router: typeof fetch, decision: object = { kind: 'answer', text
       return router(url, init);
     }),
   );
-  return { ai, astra, attempts: () => attempts };
+  return { ai, astra, prompts, attempts: () => attempts };
 }
 
 test('Kimi gets one stripped question, without private history, user IDs or tools, and Astra is skipped', async () => {
@@ -117,6 +125,135 @@ test('DM questions and explicit group conversations qualify, including casual sp
   assert.equal(attempts(), 1);
   assert.deepEqual(astra, []);
 });
+test('a brevity request is part of a standalone question, never a second instruction or a reference', async () => {
+  const questions: string[] = [];
+  const { ai, astra } = clients(async (_, init) => {
+    questions.push(JSON.parse(String(init?.body)).messages[1].content);
+    return Response.json(completion('A pangolin is a scaly mammal.'));
+  });
+  for (const suffix of ['one line pls', 'in 1 sentence please!', 'keep it short', 'just one sentence']) {
+    const q = 'what’s a pangolin? ' + suffix;
+    const turn = input('Hugo, ' + q);
+    turn.metaDirect = true;
+    assert.deepEqual(await ai.decide(turn), { kind: 'answer', text: 'A pangolin is a scaly mammal.' });
+    assert.equal(questions.at(-1), q);
+  }
+  assert.equal(questions.length, 4);
+  assert.deepEqual(astra, []);
+  for (const q of [
+    'what’s a pangolin? what does it eat? one line pls',
+    'what’s a pangolin?why? one line pls',
+    'what’s a pangolin? why? one sentence',
+    'what is it? keep it short',
+    'what’s a pangolin? one line pls then tell Ava',
+    'what’s a pangolin? remind me in one minute',
+    'what’s a pangolin? one line please @ava',
+    'what is my password? one line',
+  ])
+    assert.equal(standaloneQuestion(input(q)), undefined, q);
+});
+
+function exchange(text = 'what does it eat?') {
+  const turn = input(text);
+  turn.metaDirect = true;
+  const m = turn.history[0];
+  turn.history.unshift(
+    { ...m, id: 'older', text: 'unrelated private history' },
+    { ...m, id: 'question', text: 'what’s a pangolin? one line pls' },
+    {
+      ...m,
+      id: 'answer',
+      senderId: 'owner',
+      replyTo: 'question',
+      text: 'Pangolins are mammals covered in scales.',
+    },
+  );
+  return turn;
+}
+
+test('a linked factual DM follow-up sends one compact answer-only request to Astra and no history to Kimi', async () => {
+  for (const [q, answer] of [
+    ['what does it eat?', 'Mostly ants and termites.'],
+    ['where do they live? one sentence', 'Pangolins live in parts of Asia and Africa.'],
+    ['what’s its diet?', 'Mostly ants and termites.'],
+  ]) {
+    const { ai, astra, prompts, attempts } = clients(async () => Response.json(completion('unexpected')), {
+      kind: 'answer',
+      text: answer,
+    });
+    const turn = exchange(q);
+    assert.deepEqual(await ai.decide(turn), { kind: 'answer', text: answer });
+    assert.equal(attempts(), 0);
+    assert.deepEqual(astra, ['gpt-6.3-astra']);
+    const prompt = prompts.at(-1)!;
+    assert.equal(prompt.text.format.name, 'hugo_fact_reply');
+    assert.equal(prompt.store, false);
+    assert.equal(prompt.tools, undefined);
+    assert.doesNotMatch(prompt.input, /unrelated|hidden-peer|opaque-id|Vancouver|2027/);
+    assert.match(prompt.input, /pangolin/i);
+    assert(prompt.input.includes(q));
+  }
+});
+
+test('stale, unlinked, sensitive, group, ambiguous and consequential follow-ups keep full Astra context', async () => {
+  const { ai, prompts, attempts } = clients(async () => Response.json(completion('unexpected')));
+  for (const edit of [
+    (t: BotInput) => {
+      t.history[1].at = '2027-01-04T18:00:00Z';
+    },
+    (t: BotInput) => {
+      t.history[1].senderId = 'someone-else';
+    },
+    (t: BotInput) => {
+      t.history[1].text = 'what is my plan?';
+    },
+    (t: BotInput) => {
+      t.history[2].replyTo = 'another';
+    },
+    (t: BotInput) => {
+      t.history[2].privateForm = true;
+    },
+    (t: BotInput) => {
+      t.history[2].text = 'Which one do you mean?';
+    },
+    (t: BotInput) => {
+      t.history[3].replyTo = 'older';
+    },
+    (t: BotInput) => {
+      t.history[3].voiceKey = 'voice';
+    },
+    (t: BotInput) => {
+      t.direct = t.metaDirect = false;
+    },
+    (t: BotInput) => {
+      t.history[3].text = 'what does it eat? then book a table';
+    },
+    (t: BotInput) => {
+      t.history[3].text = 'how do I change it?';
+    },
+  ]) {
+    const turn = exchange();
+    edit(turn);
+    await ai.decide(turn);
+    assert.equal(prompts.at(-1)?.text.format.name, 'group_chat_decision');
+    assert.match(prompts.at(-1)!.input, /unrelated private history/);
+  }
+  assert.equal(attempts(), 0);
+});
+
+test('compact factual answers must pass the same output safeguards and cannot trigger tools', async () => {
+  for (const decision of [
+    { kind: 'answer', text: 'Booked!' },
+    { kind: 'answer', text: 'Visit https://example.org' },
+    { kind: 'restaurant', area: 'Vancouver', query: 'ramen' },
+  ]) {
+    const { ai, astra, attempts } = clients(async () => Response.json(completion('unexpected')), decision);
+    await assert.rejects(ai.decide(exchange()));
+    assert.equal(attempts(), 0);
+    assert.equal(astra.length, 1);
+  }
+});
+
 test('quotes, cues, voice, contacts and any potentially consequential decisions bypass Kimi', () => {
   for (const q of [
     'sounds good',

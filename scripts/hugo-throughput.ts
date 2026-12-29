@@ -1,5 +1,6 @@
 // Explicit paid, bounded synthetic probe. No account data, chat history,
-// database access, external tools, fallback retries or Instagram calls.
+// database access, external tools or Instagram calls. --routed exercises
+// the real single fallback, with independent model budgets.
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import OpenAI from 'openai';
@@ -27,11 +28,159 @@ const prompt = [
   ['what is a capybara?', /rodent/i],
   ['what is photosynthesis?', /light|sun/i],
 ] as const;
+async function routedProbe() {
+  const start = performance.now();
+  let valid = 0,
+    failed = 0,
+    skipped = 0,
+    peak = 0,
+    busy = 0,
+    modelTimeouts = 0;
+  const times: number[] = [];
+  const dispatch = (route: Route) => async (url: RequestInfo | URL, init?: RequestInit) => {
+    const s = stats[route];
+    assert.equal(
+      String(url),
+      route === 'kimi'
+        ? 'https://openrouter.ai/api/v1/chat/completions'
+        : 'https://api.openai.com/v1/responses',
+    );
+    const body = JSON.parse(String(init?.body));
+    assert(!body.tools);
+    assert.equal(body.model, route === 'kimi' ? 'moonshotai/kimi-k3.2-flash' : botModel());
+    assert(!s.throttled && !s.unknownCost && s.started < (route === 'kimi' ? 720 : 15));
+    s.started++;
+    let r: Response;
+    try {
+      r = await fetch(url, { ...init, redirect: 'error' });
+    } catch (e) {
+      s.failed++;
+      if ((e as Error).name === 'TimeoutError') modelTimeouts++;
+      throw e;
+    }
+    if ([402, 429].includes(r.status)) s.throttled++;
+    if (!r.ok) {
+      s.failed++;
+      throw Error('provider failed');
+    }
+    const data = await r.clone().json();
+    const usage = route === 'kimi' ? kimiUsage(data.usage) : estimateUsage(data);
+    if (usage.usd === null) s.unknownCost++;
+    else s.usd += usage.usd;
+    return r;
+  };
+  const client = new OpenAI({ maxRetries: 0, timeout: 10000, fetch: dispatch('astra') });
+  const ai = createBotAI(client, undefined, kimiChat(process.env.OPENROUTER_API_KEY!, dispatch('kimi')));
+  const sample = async (i: number) => {
+    const begin = performance.now();
+    peak = Math.max(peak, ++busy);
+    try {
+      const [q, expected] = prompt[i % prompt.length];
+      const now = new Date().toISOString();
+      const result = await ai.decide({
+        handle: 'hugo',
+        addressed: true,
+        direct: true,
+        metaDirect: true,
+        now,
+        timeZone: 'America/Vancouver',
+        history: [
+          { id: 'synthetic', senderId: 'synthetic', text: q + (i % 2 ? ' one line pls' : ''), at: now },
+        ],
+      });
+      assert(result.kind === 'answer' && expected.test(result.text));
+      valid++;
+    } catch {
+      failed++;
+    } finally {
+      busy--;
+      times.push(Math.round(performance.now() - begin));
+    }
+  };
+  const jobs: Promise<void>[] = [];
+  for (let i = 0; i < 720; i++) {
+    const due = start + (i * 1000) / 6;
+    await sleep(Math.max(0, due - performance.now()));
+    if (
+      failed >= 3 ||
+      stats.astra.started >= 15 ||
+      stats.kimi.failed > 15 ||
+      stats.astra.usd + stats.kimi.usd >= 0.55 ||
+      Object.values(stats).some((s) => s.throttled || s.unknownCost)
+    )
+      break;
+    if (busy >= 16 || performance.now() - due > 165) {
+      skipped++;
+      continue;
+    }
+    jobs.push(sample(i));
+  }
+  await Promise.all(jobs);
+  times.sort((a, b) => a - b);
+  const counts = ({ started, throttled, unknownCost, usd, failed }: ReturnType<typeof stat>) => ({
+    started,
+    throttled,
+    unknownCost,
+    usd: +usd.toFixed(6),
+    failed,
+  });
+  console.log(
+    JSON.stringify({
+      routed: true,
+      target: 720,
+      elapsedMs: Math.ceil(performance.now() - start),
+      peak,
+      valid,
+      failed,
+      skipped,
+      modelTimeouts,
+      p50: times[Math.ceil(times.length * 0.5) - 1],
+      p95: times[Math.ceil(times.length * 0.95) - 1],
+      max: times.at(-1),
+      kimi: counts(stats.kimi),
+      astra: counts(stats.astra),
+    }),
+  );
+  if (
+    valid !== 720 ||
+    stats.kimi.started !== 720 ||
+    Object.values(stats).some((s) => s.throttled || s.unknownCost)
+  )
+    process.exitCode = 1;
+}
 async function main() {
-  assert(process.argv.length === 3 && process.argv[2] === '--paid-synthetic');
+  const sustained = process.argv[3] === '--sustained';
+  const routed = sustained && process.argv[4] === '--routed';
+  assert(process.argv.length === (routed ? 5 : sustained ? 4 : 3) && process.argv[2] === '--paid-synthetic');
   assert(process.env.APPROVED_SCOPE === 'bot' && process.env.HUGO_KIMI_ENABLED === '1');
   assert(process.env.OPENAI_API_KEY && process.env.OPENROUTER_API_KEY);
   assert.equal(botModel(), 'gpt-6.3-astra');
+  if (sustained) {
+    // Do not log balances, key labels or provider payloads in deployment logs.
+    const read = async (path: 'key' | 'credits') => {
+      const r = await fetch('https://openrouter.ai/api/v1/' + path, {
+        headers: { Authorization: 'Bearer ' + process.env.OPENROUTER_API_KEY },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) return;
+      return (await r.json()).data;
+    };
+    const key = await read('key');
+    assert(key && (key.limit === null || key.limit_remaining >= 1), 'Insufficient Kimi key balance');
+    const account = await read('credits');
+    const available = account ? account.total_credits - account.total_usage : null;
+    if (available !== null) assert(available >= 1);
+    const headroom = Math.min(available ?? Infinity, key.limit_remaining ?? Infinity);
+    console.log(
+      JSON.stringify({
+        keyChecked: true,
+        accountChecked: !!account,
+        kimiAtLeastTwoDollars: Number.isFinite(headroom) ? headroom >= 2 : null,
+      }),
+    );
+  }
+  if (routed) return routedProbe();
   const start = performance.now();
   let peak = 0,
     busy = 0,
@@ -115,20 +264,35 @@ async function main() {
       s.ms.push(Math.round(performance.now() - now));
     }
   };
-  // One minute at 2 routine calls and one plan decision per second. Never
-  // catch up in a burst after a stall. Stop on quota or repeated failures.
+  // The two-minute ramp keeps the same 60 paid Astra decisions. Test
+  // synthetic chat throughput independently of any live Instagram inbox.
   const jobs: Promise<void>[] = [];
-  for (let i = 0; i < 180; i++) {
-    const due = start + (i * 1000) / 3;
-    await sleep(Math.max(0, due - performance.now()));
-    if (stats.astra.usd + stats.kimi.usd >= 1) break;
-    const health = stats[i % 3 === 0 ? 'astra' : 'kimi'];
-    if (health.throttled || health.failed >= 4 || health.unknownCost >= 3) continue;
-    if (busy >= 12 || performance.now() - due > 500) {
-      ++missed;
-      continue;
+  const seconds = sustained ? 120 : 60;
+  const ramp = sustained ? [3, 6, 9] : [2];
+  let target = 0;
+  for (let t = 0; t < seconds; t++) {
+    const routine = ramp[Math.floor((t * ramp.length) / seconds)];
+    const plan = !sustained || t % 2 === 0;
+    target += routine;
+    const count = routine + Number(plan);
+    for (let j = 0; j < count; j++) {
+      const due = start + (t + j / count) * 1000;
+      await sleep(Math.max(0, due - performance.now()));
+      const route = plan && !j ? 'astra' : 'kimi';
+      const health = stats[route];
+      if (
+        stats.astra.usd + stats.kimi.usd >= (sustained ? 1.15 : 1) ||
+        health.throttled ||
+        health.failed >= 4 ||
+        health.unknownCost ||
+        busy >= (sustained ? 20 : 12) ||
+        performance.now() - due > 1000 / count
+      ) {
+        ++missed;
+        continue;
+      }
+      jobs.push(sample(route, health.started));
     }
-    jobs.push(sample(i % 3 === 0 ? 'astra' : 'kimi', i));
   }
   await Promise.all(jobs);
   const summary = ({ ms, ...s }: ReturnType<typeof stat>) => {
@@ -143,6 +307,9 @@ async function main() {
   };
   console.log(
     JSON.stringify({
+      seconds,
+      routinePerSecond: ramp,
+      target,
       elapsedMs: Math.ceil(performance.now() - start),
       missed,
       peak,
@@ -150,7 +317,7 @@ async function main() {
       astra: summary(stats.astra),
     }),
   );
-  if (missed || stats.astra.valid !== 60 || stats.kimi.valid !== 120) process.exitCode = 1;
+  if (missed || stats.astra.valid !== 60 || stats.kimi.valid !== target) process.exitCode = 1;
 }
 main().catch(() => {
   console.error('Check synthetic command and both model configurations.');

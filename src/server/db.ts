@@ -134,16 +134,26 @@ export function allowed(o: Owner, t: Thread) {
 
 export async function transaction<T>(fn: (c: PoolClient) => Promise<T>, pool: Pool = db()) {
   const c = await pool.connect();
+  const control = pool === globalDb.igbotControl;
+  let broken = false;
+  const disconnected = () => {
+    broken = true;
+  };
+  c.on('error', disconnected);
   try {
-    await c.query('BEGIN');
+    // Control transactions only perform short SQL checks. A terminated
+    // invocation must not strand an account-wide advisory lock in the pooler.
+    // SET LOCAL leaves the next transaction and longer form operations alone.
+    await c.query(control ? "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '2s'" : 'BEGIN');
     const result = await fn(c);
     await c.query('COMMIT');
     return result;
   } catch (error) {
-    await c.query('ROLLBACK');
+    if (!broken) await c.query('ROLLBACK').catch(disconnected);
     throw error;
   } finally {
-    c.release();
+    c.off('error', disconnected);
+    c.release(broken);
   }
 }
 export async function owner(c: PoolClient | Pool = db(), lock: boolean | 'share' = false) {

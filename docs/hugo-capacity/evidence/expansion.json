@@ -1,0 +1,219 @@
+{
+  "date": "2026-12-28",
+  "zone": "America/Vancouver",
+  "qa": [
+    {
+      "name": "Conversations",
+      "status": "passed",
+      "passed": 131
+    },
+    {
+      "name": "Unit tests",
+      "status": "passed",
+      "passed": 438
+    },
+    {
+      "name": "100,000 conversations",
+      "status": "passed",
+      "passed": 100000
+    },
+    {
+      "name": "Delivery and database",
+      "status": "passed",
+      "passed": 496
+    },
+    {
+      "name": "Production build and types",
+      "status": "passed"
+    },
+    {
+      "name": "Phone and desktop",
+      "status": "passed",
+      "passed": 49
+    }
+  ],
+  "paidSynthetic": {
+    "direct": {
+      "seconds": 120,
+      "routinePerSecond": [
+        3,
+        6,
+        9
+      ],
+      "target": 720,
+      "elapsedMs": 119889,
+      "missed": 391,
+      "peak": 10,
+      "kimi": {
+        "started": 329,
+        "valid": 325,
+        "throttled": 0,
+        "quota": 0,
+        "failed": 4,
+        "wrong": 0,
+        "unknownCost": 0,
+        "usd": 0.045403,
+        "p50": 995,
+        "p95": 1508,
+        "max": 2502
+      },
+      "astra": {
+        "started": 60,
+        "valid": 60,
+        "throttled": 0,
+        "quota": 0,
+        "failed": 0,
+        "wrong": 0,
+        "unknownCost": 0,
+        "usd": 0.87312,
+        "p50": 1710,
+        "p95": 2040,
+        "max": 2934
+      }
+    },
+    "routed": {
+      "routed": true,
+      "target": 720,
+      "elapsedMs": 120800,
+      "peak": 9,
+      "valid": 720,
+      "failed": 0,
+      "skipped": 0,
+      "modelTimeouts": 4,
+      "p50": 953,
+      "p95": 1258,
+      "max": 4974,
+      "kimi": {
+        "started": 720,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.096831,
+        "failed": 4
+      },
+      "astra": {
+        "started": 4,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.051008,
+        "failed": 0
+      }
+    }
+  },
+  "cloud": {
+    "notes": "Separate signed synthetic ingress, real deployed worker functions and isolated schema on managed PostgreSQL, injected model and Meta transport. Receipts checked by peer. Timings cover completed replies only. No user data.",
+    "initial": 37,
+    "perSecond": 12,
+    "seconds": 100,
+    "replays": 10,
+    "modelMs": 1200,
+    "sendMs": 850,
+    "runs": [
+      {
+        "slots": 36,
+        "config": "Initial run, lock stalled",
+        "arrivals": 1237,
+        "pending": 762,
+        "incomplete": 14,
+        "sent": 461,
+        "receipts": 461,
+        "active": 0,
+        "held": 88,
+        "attempts": 461,
+        "expired": 0,
+        "admitted": 476,
+        "matched": 461,
+        "replyMs": {
+          "avg": null,
+          "p50": 2904,
+          "p95": 10694,
+          "p99": 11202,
+          "max": 11280
+        }
+      },
+      {
+        "slots": 36,
+        "config": "After correction",
+        "arrivals": 1237,
+        "pending": 0,
+        "incomplete": 0,
+        "sent": 1237,
+        "receipts": 1237,
+        "active": 0,
+        "held": 116,
+        "attempts": 1237,
+        "expired": 0,
+        "admitted": 1237,
+        "matched": 1237,
+        "replyMs": {
+          "avg": 3101,
+          "p50": 2955,
+          "p95": 4052,
+          "p99": 6070,
+          "max": 77601
+        }
+      },
+      {
+        "slots": 24,
+        "config": "After correction with 24 slots",
+        "arrivals": 1237,
+        "pending": 0,
+        "incomplete": 0,
+        "sent": 1237,
+        "receipts": 1237,
+        "active": 0,
+        "held": 60,
+        "attempts": 1237,
+        "expired": 0,
+        "admitted": 1237,
+        "matched": 1237,
+        "replyMs": {
+          "avg": 4746,
+          "p50": 3367,
+          "p95": 9724,
+          "p99": 10565,
+          "max": 77387
+        }
+      },
+      {
+        "slots": 30,
+        "config": "After correction with 30 slots and longer third worker invocation",
+        "arrivals": 1237,
+        "pending": 0,
+        "incomplete": 0,
+        "sent": 1237,
+        "receipts": 1237,
+        "active": 0,
+        "held": 133,
+        "attempts": 1237,
+        "expired": 0,
+        "admitted": 1237,
+        "matched": 1237,
+        "replyMs": {
+          "avg": 3074,
+          "p50": 2948,
+          "p95": 4022,
+          "p99": 5618,
+          "max": 77781
+        },
+        "withinThreeSeconds": 687,
+        "recovered": 1,
+        "heldText": 0
+      }
+    ]
+  },
+  "privateBrowser": {
+    "messages": 3,
+    "uniqueReceipts": 3,
+    "repliesVisible": 3,
+    "receiptMs": [
+      4145,
+      5319,
+      1662
+    ],
+    "route": [
+      "kimi",
+      "astra",
+      "no model"
+    ]
+  }
+}

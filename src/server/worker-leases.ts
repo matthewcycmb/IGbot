@@ -9,6 +9,28 @@ export function workerLimit() {
 }
 
 export type Lease = { slot: number; claim: string };
+const backlog = `(SELECT chat_id FROM events WHERE body IS NOT NULL AND run_at<=now()
+       ORDER BY run_at,occurred_at LIMIT 128)
+      UNION ALL
+      (SELECT chat_id FROM deliveries WHERE status='pending' AND greatest(due_at,defer_until)<=now()
+       ORDER BY greatest(due_at,defer_until) LIMIT 128)
+      UNION ALL
+      (SELECT chat_id FROM bot_direct_probes WHERE run_at<=now() LIMIT 128)`;
+
+// A bounded sample only decides whether to keep the cron awake. Actual
+// capacity is always claimed under row locks, never from this snapshot.
+export async function workerDemand() {
+  return (
+    await controlDb().query<{ ready: number; free: number }>(
+      `WITH backlog AS (${backlog})
+       SELECT count(DISTINCT chat_id)::int AS ready,
+         (SELECT count(*)::int FROM bot_worker_leases WHERE slot<=$1 AND expires_at<=now()) AS free
+       FROM backlog`,
+      [workerLimit()],
+    )
+  ).rows[0];
+}
+
 export async function claimWorkers(free: number): Promise<Lease[]> {
   if (!Number.isInteger(free) || free <= 0) return [];
   const limit = workerLimit();
@@ -17,15 +39,7 @@ export async function claimWorkers(free: number): Promise<Lease[]> {
   // Row claims are atomic across cold starts, webhook functions and cron.
   return (
     await controlDb().query<Lease>(
-      `WITH backlog AS (
-      (SELECT chat_id FROM events WHERE body IS NOT NULL AND run_at<=now()
-       ORDER BY run_at,occurred_at LIMIT 64)
-      UNION ALL
-      (SELECT chat_id FROM deliveries WHERE status='pending' AND greatest(due_at,defer_until)<=now()
-       ORDER BY greatest(due_at,defer_until) LIMIT 64)
-      UNION ALL
-      (SELECT chat_id FROM bot_direct_probes WHERE run_at<=now() LIMIT 64)
-    ), available AS (
+      `WITH backlog AS (${backlog}), available AS (
       SELECT slot FROM bot_worker_leases WHERE slot <= $1 AND expires_at<=now()
         ORDER BY slot LIMIT (SELECT least($2::int,greatest(1,count(DISTINCT chat_id))) FROM backlog)
         FOR UPDATE SKIP LOCKED
