@@ -6,6 +6,7 @@ import { liveOpenTableSearch } from './opentable';
 import { partyCount } from './form-fields';
 import { parseSalonTurn } from './salon-language';
 import { multipleBookings, suspicious } from './hugo-safety';
+import { nonTableRequest } from './concierge-routing';
 
 type Search = { search: () => Promise<string> };
 const clean = (s: string) => s.trim().toLowerCase().replaceAll('’', "'").replace(/ +/g, ' ');
@@ -29,7 +30,8 @@ function names(text: string, labels: string[]) {
 }
 
 function restaurant(text: string, now: string): Search | undefined {
-  if (!/\b(?:open ?table|tables?|reservation|dinner|lunch|brunch)\b/.test(text)) return;
+  if (nonTableRequest(text) || !/\b(?:open ?table|tables?|reservation|dinner|lunch|brunch)\b/.test(text))
+    return;
   const ot = liveOpenTableSearch();
   if (!ot) return;
   const selected = names(text, ot.venues);

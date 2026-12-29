@@ -7,6 +7,46 @@ import { multipleBookings, suspicious } from './hugo-safety';
 
 export type BrowserPlan = { venueId: string; service: string; party?: number };
 export const dining = (service: string) => /^(?:restaurant|dining|table)$/i.test(service);
+// A restaurant name plus "dinner" doesn't always mean a table. Recheck at
+// follow-up too, before a party size, contact or approval can advance a draft.
+const takeaway =
+  /\b(?:pick ?up|take ?(?:out|away)|carry ?out|to go|deliver(?:y|ies|ed|ing)?|drop ?off|door ?dash|uber ?eats|skip ?the ?dishes)\b/;
+const cinema = /\b(?:movies?|cinema|cineplex|show ?times?|screenings?)\b/;
+const wording = (text: string) =>
+  clean(text)
+    .replace(/[\p{Pd}\s]+/gu, ' ')
+    .replace(/\b(?:want|need|like) to go to\b/g, '');
+export function nonTableRequest(text: string) {
+  const q = wording(text);
+  return takeaway.test(q) || cinema.test(q) || /\btickets?\b/.test(q);
+}
+
+// Keep actual purchases outside the table reservation and generic shopping
+// flows. Public menu or showtime questions still go to the read-only tools.
+export function purchaseHandoff(text: string) {
+  const q = wording(text);
+  if (
+    !/^(?:(?:hey )?hugo[, ]+)?(?:(?:can|could|would|will) (?:you|u) )?(?:(?:please|pls) )?(?:order|buy|purchase|book|reserve|get (?:me|us)|grab (?:me|us))\b/.test(
+      q,
+    ) ||
+    /\b(?:if|maybe|unless|never|not|don't|cancel|remind\w*|already|status|waitlist|menu|link|address|phone|prices?|hours?|show ?times?|flight|hotel|ride|taxi|airport|haircut|appointment)\b|https?:/.test(
+      q,
+    )
+  )
+    return;
+  if (cinema.test(q) && /\b(?:tickets?|seats?)\b/.test(q))
+    return (
+      'I can check showtimes. You’ll need to pick seats and finish checkout on the cinema’s site.' +
+      (/\bcineplex\b/.test(q) ? '\nhttps://www.cineplex.com/' : '')
+    );
+  if (
+    takeaway.test(q) &&
+    /\b(?:take ?(?:out|away)|carry ?out|dinner|lunch|brunch|breakfast|meal|food|pizza|sushi|burgers?|tacos?|noodles|ramen|wings|coffee|sandwich(?:es)?|door ?dash|uber ?eats|skip ?the ?dishes)\b/.test(
+      q,
+    )
+  )
+    return 'I can help find the menu. You’ll need to place the order on the restaurant’s site or delivery app.';
+}
 export function merchants() {
   return process.env.HUGO_CONCIERGE === '1' ? conciergeVenues() : [];
 }
@@ -41,7 +81,9 @@ export function matchBrowserPlan(text: string): BrowserPlan | undefined {
   const matches = merchants().filter(
     (v) =>
       contains(s, v.name) &&
-      (dining(v.service) ? /\b(?:dinner|lunch|table|reservation|brunch)\b/.test(s) : contains(s, v.service)),
+      (dining(v.service)
+        ? !nonTableRequest(s) && /\b(?:dinner|lunch|table|reservation|brunch)\b/.test(s)
+        : contains(s, v.service)),
   );
   if (matches.length !== 1) return;
   const venue = matches[0];

@@ -48,6 +48,7 @@ function configure(t: TestContext) {
     BROWSERBASE_PROJECT_ID: projectId,
     BROWSERBASE_API_KEY: 'fictional-private-test-key',
     HUGO_WEB_ENABLED: '1',
+    HUGO_CONCIERGE: '1',
     HUGO_CONCIERGE_VENUES: JSON.stringify([studio, cafe]),
     DEBUG: '',
     PWDEBUG: '',
@@ -75,6 +76,10 @@ test('an approved URL, same-origin endpoint, service, credentials and full match
   }
   await assert.rejects(findConciergeSlots(cafe, range));
   await assert.rejects(findConciergeSlots(cafe, range, 2.5));
+  await assert.rejects(findConciergeSlots(studio, range, 2));
+  process.env.HUGO_CONCIERGE = '0';
+  assert(!conciergeReady(studio));
+  process.env.HUGO_CONCIERGE = '1';
   for (const settings of [
     [studio, studio],
     [{ ...studio, submitUrl: cafe.url }],
@@ -171,7 +176,7 @@ test(
       assert.equal(url, api);
       const settings = JSON.parse(String(init.body)).browserSettings;
       assert.deepEqual(settings.allowedDomains, [
-        pageHTML === restaurant ? 'cafe.example.com' : 'studio.example.com',
+        pageHTML.includes('Sample Bistro') ? 'cafe.example.com' : 'studio.example.com',
       ]);
       assert.equal(settings.recordSession, false);
       assert.equal(settings.logSession, false);
@@ -229,6 +234,24 @@ test(
     const [slot] = slots;
     const book = () => bookConciergeSlot(studio, slot, contact, claim);
     for (pageHTML of [
+      html.replace('No fees.', 'No fees.<span hidden>A deposit is required.</span>'),
+      html.replace('No fees.', 'No fees.<details><summary>More</summary>No-show fee applies.</details>'),
+      html.replace('No fees.', 'No fees.<div style="display:none">No-show charge.</div>'),
+      html.replace('No fees.', 'No fees. This is a takeaway order.'),
+      html.replace('No fees.', 'No fees. 2 movie tickets added to cart.'),
+      html.replace('No fees.', 'No fees. Total 45 EUR.'),
+      html.replace('No fees.', 'No fees. $25-50.'),
+      html.replace('No fees.', 'No fees. -$25.'),
+      html.replace('No fees.', 'No fees. US$25.'),
+      html.replace('No fees.', 'No fees. Free class.'),
+      html.replace('45 minutes', '45 minutes at 8:00pm'),
+      html.replace('45 minutes', '2 hours'),
+      html.replace('January 2, 2099', 'January 2, 2099, moved to January 3, 2099'),
+      html.replace('value="15:00"', 'value="4pm"'),
+      html.replace('value="15:00"', 'value="15:00" label="5pm"'),
+      html.replace('<option value="15:00">', '<optgroup label="Extra deposit"><option value="15:00">'),
+      html.replace('name="full_name"', 'name="full_name" readonly'),
+      html.replace('No fees.', 'No fees. <input type="image" value="Other">'),
       html.replace('No deposit. No fees.', 'No deposit. Cancellation fee of $10.'),
       html.replace('No fees', 'No fees. Payment due now'),
       html.replace('3:00 pm · CAD $25', '3:00 pm · CAD $25 plus fees'),
@@ -236,7 +259,7 @@ test(
       html.replace('3:00 pm · CAD $25', '3:00 pm · CAD $25 per guest'),
       html.replace('4pm', '3pm'),
     ])
-      await assert.rejects(findConciergeSlots(studio, range));
+      await assert.rejects(findConciergeSlots(studio, range), pageHTML);
     for (pageHTML of [
       html.replace('$25', '$35'),
       html.replace('3:00 pm', '3:10 pm'),
@@ -268,6 +291,12 @@ test(
     };
     assert.deepEqual(await bookConciergeSlot(studio, slot, contact, revoke), { status: 'failed' });
     process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio, cafe]);
+    const pause = async () => {
+      process.env.HUGO_CONCIERGE = '0';
+      return true;
+    };
+    assert.deepEqual(await bookConciergeSlot(studio, slot, contact, pause), { status: 'failed' });
+    process.env.HUGO_CONCIERGE = '1';
     assert.deepEqual(await bookConciergeSlot(studio, slot, contact, async () => false), { status: 'failed' });
     assert.equal(submissions.length, 0);
     assert.deepEqual(await book(), { status: 'confirmed', reference: 'STU-19' });
@@ -281,6 +310,15 @@ test(
       mobile: contact.phone,
     });
     for (confirmation of [
+      receipt.replace('Booking confirmed', 'Booking confirmed?'),
+      receipt.replace('Booking confirmed', 'Booking confirmed only after staff approval'),
+      receipt.replace('Booking confirmed', '<dialog>Booking confirmed</dialog>'),
+      receipt.replace('Booking confirmed', 'Booking confirmed subject to availability'),
+      receipt.replace('Booking confirmed', 'Booking confirmed. Awaiting approval.'),
+      receipt + '<p>Balance $25 EUR</p>',
+      receipt + '<p>New appointment January 3, 2099</p>',
+      receipt + '<p>Moved to noon</p>',
+      receipt.replace('STU-19', 'TBD'),
       receipt.replace('3pm', '4pm'),
       receipt.replace('$25', '$26'),
       receipt.replace('Booking confirmed', 'Booking not confirmed'),
@@ -289,7 +327,7 @@ test(
       '<h1>Thank you!</h1>',
     ]) {
       const count: number = submissions.length;
-      assert.deepEqual(await book(), { status: 'uncertain' });
+      assert.deepEqual(await book(), { status: 'uncertain' }, confirmation);
       assert.equal(submissions.length, count + 1);
     }
     dropped = true;
@@ -297,6 +335,18 @@ test(
     assert.deepEqual(await book(), { status: 'uncertain' });
     assert.equal(submissions.length, beforeFailure + 1);
     dropped = false;
+    const partySelect = (label: string) =>
+      restaurant.replace(
+        '<input type="hidden" name="party_size" value="2">',
+        '<select name="party_size"><option value="2" selected>' + label + '</option></select>',
+      );
+    for (pageHTML of [partySelect('3 guests'), partySelect('2 guests, $5 deposit')])
+      await assert.rejects(findConciergeSlots(cafe, range, 2));
+    pageHTML = partySelect('2 guests');
+    assert.deepEqual(
+      (await findConciergeSlots(cafe, range, 2)).map((s) => s.start),
+      [start],
+    );
     pageHTML = restaurant;
     const [table] = await findConciergeSlots(cafe, range, 2);
     assert.equal(table.priceCents, 0);

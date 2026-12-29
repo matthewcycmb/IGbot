@@ -1,5 +1,11 @@
 import { matchMerchantLink } from './concierge-link';
-import { matchBrowserPlan, placeSearch, reviewedAddress, type BrowserPlan } from './concierge-routing';
+import {
+  matchBrowserPlan,
+  placeSearch,
+  purchaseHandoff,
+  reviewedAddress,
+  type BrowserPlan,
+} from './concierge-routing';
 import { partnerRequest } from './concierge-partner';
 import { travelRequest } from './concierge-travel';
 import { scheduleChatReminder } from './chat-reminders';
@@ -497,7 +503,10 @@ export async function formTurn(
         ? scheduleChatReminder(c, t, m, { action: reminder }, timeZone, new Date().toISOString())
         : null;
     const follow =
-      reviewedAddress(text) ?? phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
+      reviewedAddress(text) ??
+      phoneFollowUp(text, context.at(-1)) ??
+      manageBooking(text, context) ??
+      purchaseHandoff(text);
     if (follow) return (await admit()) ? safeReply(follow) : null;
     const plan = matchBrowserPlan(text) ?? matchMerchantLink(text);
     if (plan) return (await admit()) ? haircut(undefined, undefined, plan) : null;

@@ -6,6 +6,8 @@
 
 See [booking and purchase setup](docs/action-providers.md) for available providers, test mode and approval limits. The [conversation design notes](docs/instinct-research.md) explain the group bot’s tone and how to test it.
 
+See [browser booking tests](docs/hugo-booking-tests.md) for the 100,000-case audit and [booking platform access](docs/hugo-booking-access.md) for provider priorities.
+
 See the [connected services guide](docs/tool-connectors.md), [additional app commands](docs/catalog-tools.md), [Astra tests](docs/astra-pilot.md) and [Google integration tests](docs/connected-pilot.md) for the dedicated bot.
 
 ## Personal assistant

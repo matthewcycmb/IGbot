@@ -45,7 +45,10 @@
     "bot:open": "node --env-file=.env.local scripts/bot-mac.mjs open",
     "eval:planner": "tsx --env-file-if-exists=.env.local scripts/eval-planner.ts",
     "pilot:mac": "node --env-file=.env.local scripts/pilot-mac.mjs",
-    "open:pilot": "node --env-file=.env.local scripts/open-pilot.mjs"
+    "open:pilot": "node --env-file=.env.local scripts/open-pilot.mjs",
+    "test:bookings": "node --import tsx scripts/verify-bookings.ts",
+    "test:booking-routes": "node --import tsx --test tests/booking-routes.test.ts",
+    "verify:bookings": "node --import tsx scripts/check-booking-report.ts"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^6.0.0",

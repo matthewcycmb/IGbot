@@ -183,6 +183,24 @@ test(
             if (msg.text().startsWith('form-')) events.push(msg.text());
           });
           page.on('request', (r) => {
+            if (r.method() === 'POST' && r.url() === handler + 'CreateBookings') {
+              // Give the fixture time to try navigating while the independent
+              // reader is still waiting for a slow cloud browser round trip.
+              const read = r.response.bind(r);
+              r.response = async () => {
+                const response = await read();
+                if (response) {
+                  const json = response.json.bind(response);
+                  response.json = async () => {
+                    await new Promise((resolve) => setTimeout(resolve, 100));
+                    const value = await json();
+                    events.push('booking-read');
+                    return value;
+                  };
+                }
+                return response;
+              };
+            }
             if (r.method() === 'GET' && r.url() === setmoreShop.url) events.push('calendar');
             else if (r.method() === 'GET' && r.url() === detailsURL) events.push('details');
             else if (r.method() === 'GET' && r.url() === receiptURL) events.push('receipt');
@@ -284,6 +302,7 @@ test(
       'form-submit',
       'CreateCustomer',
       'CreateBookings',
+      'booking-read',
       'receipt',
     ];
     assert.deepEqual(

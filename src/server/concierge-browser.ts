@@ -46,7 +46,12 @@ const merchant = z
 export type ConciergeVenue = z.infer<typeof merchant>;
 
 export function conciergeVenues(): ConciergeVenue[] {
-  if (process.env.HUGO_WEB_ENABLED !== '1' || !process.env.HUGO_CONCIERGE_VENUES) return [];
+  if (
+    process.env.HUGO_CONCIERGE !== '1' ||
+    process.env.HUGO_WEB_ENABLED !== '1' ||
+    !process.env.HUGO_CONCIERGE_VENUES
+  )
+    return [];
   try {
     const venues = z.array(merchant).max(100).parse(JSON.parse(process.env.HUGO_CONCIERGE_VENUES));
     if (new Set(venues.map((v) => v.id)).size === venues.length) return venues;
@@ -83,10 +88,23 @@ const has = (s: string, part: string) => canonical(s).includes(canonical(part));
 const restaurant = (v: ConciergeVenue) => /^(?:restaurant|table|dining)$/i.test(v.service);
 const dayOf = (v: ConciergeVenue, at: string) =>
   Temporal.Instant.from(at).toZonedDateTimeISO(localZone(v.timeZone, at)).toPlainDate().toString();
+const calendarFormats = (['short', 'long'] as const).map(
+  (month) => new Intl.DateTimeFormat('en-US', { month, year: 'numeric', day: 'numeric', timeZone: 'UTC' }),
+);
 
 // Both the offer and the receipt must identify the requested location,
 // service, date, named staff member and number of guests unambiguously.
 function identity(copy: string, v: ConciergeVenue, date: string, party?: number) {
+  requireMatch(
+    restaurant(v) ? !!party && Number.isInteger(party) && party > 0 && party <= 99 : party === undefined,
+  );
+  // A booking slot does not describe items, delivery instructions, seat
+  // inventory or a payment. Matching a venue name cannot authorize those.
+  requireMatch(
+    !/\b(?:shopping cart|cart|basket|check[- ]?out|add to bag|order|buy|take[- ]?(?:out|away)|delivery|tickets?|seats?|purchase|upsell|add[- ]?on)\b/i.test(
+      copy,
+    ),
+  );
   requireMatch(has(copy, v.name) && has(copy, v.area));
   requireMatch(has(copy, v.service) || (restaurant(v) && /\b(?:table|reservation|dining)\b/i.test(copy)));
   if (v.staff) requireMatch(has(copy, v.staff));
@@ -97,17 +115,17 @@ function identity(copy: string, v: ConciergeVenue, date: string, party?: number)
   ];
   requireMatch(!party || guests.length);
   requireMatch(guests.every((m) => Number(m[1] ?? m[2]) === (party ?? 1)));
-  const utc = new Date(date + 'T12:00Z');
-  const dates = [
-    date,
-    ...(['short', 'long'] as const).map((month) =>
-      utc.toLocaleDateString('en-US', { month, year: 'numeric', day: 'numeric', timeZone: 'UTC' }),
-    ),
-  ];
-  requireMatch(dates.some((s) => has(copy, s)));
-  requireMatch([...copy.matchAll(/\b\d{4}-\d\d-\d\d\b/g)].every((m) => m[0] === date));
-  for (const m of copy.matchAll(/\b(\d+)\s*(?:mins?|minutes?)\b/gi))
-    requireMatch(Number(m[1]) === v.durationMinutes);
+  const stated = copy.match(
+    /\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?) \d{1,2}(?:,? \d{4})?)\b/gi,
+  );
+  requireMatch(stated);
+  for (const value of stated) {
+    if (value === date) continue;
+    const utc = new Date(date + 'T12:00Z');
+    requireMatch(calendarFormats.some((fmt) => canonical(value) === canonical(fmt.format(utc))));
+  }
+  for (const m of copy.matchAll(/\b(\d+(?:\.\d+)?)\s*(mins?|minutes?|hrs?|hours?)\b/gi))
+    requireMatch(Number(m[1]) * (/^h/i.test(m[2]) ? 60 : 1) === v.durationMinutes);
 }
 
 function policy(copy: string) {
@@ -137,28 +155,36 @@ function policy(copy: string) {
 // Dollars must be exact. Never convert a package estimate, a price range,
 // an alternate currency or a per-person rate into a total.
 function amount(copy: string, v: ConciergeVenue) {
-  const matches = [
-    ...copy.matchAll(/(?:(CAD|USD)\s*)?\$\s*(\d{1,4})(?:\.(\d\d))?(?![\d.,]\d|\d)(?:\s*(CAD|USD)\b)?/gi),
-  ];
+  const money =
+    /(?<![\p{L}\p{N}−-])(?:(CAD|USD)\s*)?\$\s*(\d{1,4})(?:\.(\d\d))?(?![\d.,]\d|\d)(?:\s*(CAD|USD)\b)?/giu;
+  const matches = [...copy.matchAll(money)];
+  const remaining = copy.replace(money, ' ');
+  requireMatch(
+    !/\p{Sc}|\b(?:usd|cad|eur|gbp|aud|nzd|jpy|cny|hkd|sgd|mxn|dollars?|cents?)\b/iu.test(remaining),
+  );
+  const free = /\b(?:free reservation|reservation free|free of charge|free admission|free class)\b/i.test(
+    copy,
+  );
   if (!matches.length) {
-    requireMatch(!copy.includes('$'));
-    if (/\b(?:free reservation|reservation free|free of charge|free admission|free class)\b/i.test(copy))
-      return 0;
+    if (free) return 0;
     return;
   }
   requireMatch(
     matches.length === copy.split('$').length - 1 &&
-      !/\b(?:from|per|each|starting at|up to)\b|\/\s*(?:pp|person|guest)/i.test(copy),
+      !/\b(?:from|per|each|starting at|up to)\b|\/\s*(?:pp|person|guest)|\$\s*\d+(?:\.\d+)?\s*(?:CAD|USD)?\s*(?:[-–—+]|\bto\b)\s*\$?\d/i.test(
+        copy,
+      ),
   );
   const prices = matches.map((m) => {
     for (const currency of [m[1], m[4]]) if (currency) requireMatch(currency.toUpperCase() === v.currency);
     return Number(m[2]) * 100 + Number(m[3] ?? 0);
   });
-  requireMatch(prices.every((n) => n === prices[0] && n <= 100000));
+  requireMatch(prices.every((n) => n === prices[0] && n <= 100000 && (!free || n === 0)));
   return prices[0];
 }
 
 function hour(copy: string) {
+  requireMatch(!/\b(?:noon|midnight|utc|gmt|[pecm][ds]t)\b/i.test(copy));
   const times = [
     ...copy.matchAll(/\b(?:(\d{1,2})(?::([0-5]\d))?\s*([ap]m)\b|([01]\d|2[0-3]):([0-5]\d)\b)/gi),
   ];
@@ -171,87 +197,110 @@ function hour(copy: string) {
 
 type Control = { name: string; type: string; value: string };
 type Choice = { value: string; label: string; datetime?: string };
-type View = { summary: string; controls: Control[]; choices: Choice[]; cta: string };
+export type View = { summary: string; controls: Control[]; choices: Choice[]; cta: string };
 
 // Inspect static, server-rendered pages in an isolated browser. Scripts,
 // subresources, external POST overrides and any second submitter are blocked.
 async function inspectForm(page: Page, endpoint: string): Promise<View> {
-  return page.evaluate((endpoint) => {
-    const form = document.forms[0];
-    if (
-      !form ||
-      document.forms.length !== 1 ||
-      form.action !== endpoint ||
-      form.method !== 'post' ||
-      form.enctype !== 'application/x-www-form-urlencoded' ||
-      document.querySelector(
-        'iframe,object,embed,base,meta[http-equiv],[form],[formaction],[formenctype],[formmethod],[formtarget],[target],[novalidate],[formnovalidate],textarea,[contenteditable],input[type="password"],input[type="checkbox"]',
-      )
+  return page.evaluate(readBookingForm, endpoint);
+}
+
+// Serialized by Playwright. Keep all DOM logic self-contained here.
+export function readBookingForm(endpoint: string): View {
+  const form = document.forms[0];
+  if (
+    !form ||
+    document.forms.length !== 1 ||
+    form.action !== endpoint ||
+    form.method !== 'post' ||
+    form.enctype !== 'application/x-www-form-urlencoded' ||
+    document.querySelector(
+      'iframe,object,embed,base,meta[http-equiv],[form],[formaction],[formenctype],[formmethod],[formtarget],[target],[novalidate],[formnovalidate],textarea,[contenteditable],input[type="password"],input[type="checkbox"],input[type="image"],[readonly],style,[style],link[rel~="stylesheet"],template',
     )
+  )
+    throw Error();
+  const controls: Control[] = [];
+  const choices: Choice[] = [];
+  let cta = '';
+  const hidden = '[hidden],[inert],[aria-hidden=true]';
+  // innerText alone omits collapsed terms and supplemental charges.
+  for (const node of document.body.querySelectorAll(
+    hidden + ',details:not([open]),dialog:not([open]),[popover]',
+  )) {
+    if (!(node instanceof HTMLOptionElement) && node.textContent?.trim()) throw Error();
+  }
+  // The summary excludes select controls. Never silently drop extra
+  // conditions on an option group or a selected party-size label.
+  if (form.querySelector('optgroup')) throw Error();
+  const radioLabels = new Set<HTMLLabelElement>();
+  for (const el of form.elements) {
+    if (el instanceof HTMLFieldSetElement) continue;
+    if (!(
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLSelectElement ||
+      el instanceof HTMLButtonElement
+    ))
       throw Error();
-    const controls: Control[] = [];
-    const choices: Choice[] = [];
-    let cta = '';
-    const hidden = '[hidden],[inert],[aria-hidden=true]';
-    const radioLabels = new Set<HTMLLabelElement>();
-    for (const el of form.elements) {
-      if (el instanceof HTMLFieldSetElement) continue;
-      if (!(
-        el instanceof HTMLInputElement ||
-        el instanceof HTMLSelectElement ||
-        el instanceof HTMLButtonElement
-      ))
+    const visible = el.getClientRects().length && !el.closest(hidden);
+    if (el.type === 'submit') {
+      if (cta || el.name || el.matches(':disabled') || !visible) throw Error();
+      cta = el instanceof HTMLInputElement ? el.value : el.innerText.trim();
+      if (!cta) throw Error();
+      continue;
+    }
+    if (!el.name || (!visible && el.type !== 'hidden') || (el.type !== 'radio' && el.matches(':disabled')))
+      throw Error();
+    const field = { name: el.name, type: el.type, value: el.value };
+    if (el instanceof HTMLInputElement && el.type === 'radio') {
+      const label = el.labels?.[0];
+      if (
+        !label ||
+        el.labels?.length !== 1 ||
+        !label.getClientRects().length ||
+        label.closest(hidden) ||
+        !el.hasAttribute('value') ||
+        radioLabels.has(label)
+      )
         throw Error();
-      const visible = el.getClientRects().length && !el.closest(hidden);
-      if (el.type === 'submit') {
-        if (cta || el.name || el.matches(':disabled') || !visible) throw Error();
-        cta = el instanceof HTMLInputElement ? el.value : el.innerText.trim();
-        if (!cta) throw Error();
-        continue;
-      }
-      if (!el.name || (!visible && el.type !== 'hidden') || (el.type !== 'radio' && el.matches(':disabled')))
-        throw Error();
-      const field = { name: el.name, type: el.type, value: el.value };
-      if (el instanceof HTMLInputElement && el.type === 'radio') {
-        const label = el.labels?.[0];
+      radioLabels.add(label);
+      if (!el.matches(':disabled'))
+        choices.push({
+          value: el.value,
+          label: label.innerText.trim(),
+          datetime: label.querySelector('time')?.dateTime || undefined,
+        });
+      if (!controls.some((f) => f.type === 'radio' && f.name === el.name)) controls.push(field);
+    } else {
+      if (
+        el instanceof HTMLSelectElement &&
+        /^(?:appointment[_-]?)?(?:time|slot)(?:[_-]?id)?$/i.test(el.name)
+      ) {
+        for (const opt of el.options) {
+          if (opt.label.trim() !== opt.text.trim()) throw Error();
+          if (opt.value && !opt.matches(':disabled') && !opt.hidden)
+            choices.push({ value: opt.value, label: opt.text.trim() });
+        }
+      } else if (el instanceof HTMLSelectElement) {
+        const selected = el.selectedOptions[0];
         if (
-          !label ||
-          el.labels?.length !== 1 ||
-          !label.getClientRects().length ||
-          label.closest(hidden) ||
-          !el.hasAttribute('value') ||
-          radioLabels.has(label)
+          !selected ||
+          selected.hidden ||
+          selected.matches(':disabled') ||
+          !/^\d+(?: (?:guests?|people|persons?))?$/i.test(selected.label.trim()) ||
+          selected.label.trim().split(' ')[0] !== selected.value
         )
           throw Error();
-        radioLabels.add(label);
-        if (!el.matches(':disabled'))
-          choices.push({
-            value: el.value,
-            label: label.innerText.trim(),
-            datetime: label.querySelector('time')?.dateTime || undefined,
-          });
-        if (!controls.some((f) => f.type === 'radio' && f.name === el.name)) controls.push(field);
-      } else {
-        if (
-          el instanceof HTMLSelectElement &&
-          /^(?:appointment[_-]?)?(?:time|slot)(?:[_-]?id)?$/i.test(el.name)
-        ) {
-          for (const opt of el.options) {
-            if (opt.value && !opt.matches(':disabled') && !opt.hidden)
-              choices.push({ value: opt.value, label: opt.text.trim() });
-          }
-        }
-        controls.push(field);
       }
+      controls.push(field);
     }
-    // Read the visible page excluding the choices, which have their own
-    // per-slot price. Never mistake the first option for a common price.
-    const omitted = [...radioLabels, ...form.querySelectorAll('select')];
-    for (const el of omitted) el.hidden = true;
-    const summary = document.body.innerText;
-    for (const el of omitted) el.hidden = false;
-    return { summary: summary.replace(/\s+/g, ' ').trim(), controls, choices, cta };
-  }, endpoint);
+  }
+  // Read the visible page excluding the choices, which have their own
+  // per-slot price. Never mistake the first option for a common price.
+  const omitted = [...radioLabels, ...form.querySelectorAll('select')];
+  for (const el of omitted) el.hidden = true;
+  const summary = document.body.innerText;
+  for (const el of omitted) el.hidden = false;
+  return { summary: summary.replace(/\s+/g, ' ').trim(), controls, choices, cta };
 }
 
 const key = (name: string) => name.toLowerCase().replace(/[_-]/g, '');
@@ -310,8 +359,9 @@ function fields(view: View, v: ConciergeVenue, date: string, party?: number) {
   return { slot: result.slot, name: result.name, phone: result.phone };
 }
 
-function listing(view: View, v: ConciergeVenue, date: string, party?: number) {
+export function listing(view: View, v: ConciergeVenue, date: string, party?: number) {
   identity(view.summary, v, date, party);
+  requireMatch(!/\b(?:\d{1,2}:\d\d|\d{1,2}\s*[ap]m|noon|midnight)\b/i.test(view.summary));
   policy(view.summary);
   const common = amount(view.summary, v);
   const controls = fields(view, v, date, party);
@@ -340,6 +390,11 @@ function listing(view: View, v: ConciergeVenue, date: string, party?: number) {
         !!view.controls.find((c) => aliases.date.test(key(c.name))) &&
           (choice.value === at || choice.value === at + ':00'),
       );
+    } else if (/^\d{1,2}(?::\d\d)?[ap]m$/i.test(choice.value)) {
+      requireMatch(!!view.controls.find((c) => aliases.date.test(key(c.name))) && hour(choice.value) === at);
+    } else if (/^\d{1,2}:\d\d|^\d{4}-\d\d-\d\d$/i.test(choice.value)) {
+      // Reject ambiguous clock-like identifiers, including offsets with no date.
+      throw Error('Ambiguous slot value');
     }
     const amountHere = amount(text, v);
     const priceCents = amountHere ?? common;
@@ -370,10 +425,39 @@ function listing(view: View, v: ConciergeVenue, date: string, party?: number) {
   return { controls, slots };
 }
 
+// Both the live isolated browser and the offline checks must bind the
+// freshly observed page to exactly the same offer and encoded fields.
+export function rehearseBooking(view: View, offer: ReturnType<typeof listing>, request: SalonSlot) {
+  const { controls, slots } = offer;
+  const choice = slots.find(
+    ({ slot }) =>
+      slot.id === request.id && slot.start === request.start && slot.priceCents === request.priceCents,
+  );
+  if (!choice) return;
+  const body = new URLSearchParams();
+  for (const c of view.controls) {
+    const value =
+      c === controls.name
+        ? placeholder.name
+        : c === controls.phone
+          ? placeholder.phone
+          : c === controls.slot
+            ? choice.value
+            : c.value;
+    body.append(c.name, value);
+  }
+
+  return { body, controls, value: choice.value, placeholder };
+}
+
 async function inspect(v: ConciergeVenue, when: string, party?: number, request?: SalonSlot) {
   const engine = driver();
   requireMatch(engine && approved(v));
-  requireMatch(party === undefined ? !restaurant(v) : Number.isInteger(party) && party > 0 && party <= 99);
+  requireMatch(
+    party === undefined
+      ? !restaurant(v)
+      : restaurant(v) && Number.isInteger(party) && party > 0 && party <= 99,
+  );
   const date = dayOf(v, when);
   const url = new URL(v.url);
   url.searchParams.set('date', date);
@@ -420,36 +504,23 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
     await page.goto(url.href);
     const view = await inspectForm(page, endpoint);
     requireMatch(loaded && !blocked && page.url() === url.href);
-    const { controls, slots } = listing(view, v, date, party);
-    if (!request) return { slots: slots.map((s) => s.slot) };
-    const choice = slots.find(
-      ({ slot }) =>
-        slot.id === request.id && slot.start === request.start && slot.priceCents === request.priceCents,
-    );
-    if (!choice) return { slots: [] };
+
+    const offer = listing(view, v, date, party);
+    if (!request) return { slots: offer.slots.map((s) => s.slot) };
+    const rehearsal = rehearseBooking(view, offer, request);
+    if (!rehearsal) return { slots: [] };
+    const { controls, body, value } = rehearsal;
     // Rehearse this exact booking offline with synthetic inputs. Only relay
     // the checked body after the durable claim. No client data in Browserbase.
     const form = page.locator('form');
     const input = (name: string) => form.locator('[name="' + name + '"]');
     if (controls.slot.type === 'radio')
       await input(controls.slot.name)
-        .and(page.locator('input[value="' + choice.value + '"]'))
+        .and(page.locator('input[value="' + value + '"]'))
         .check();
-    else await input(controls.slot.name).selectOption({ value: choice.value });
+    else await input(controls.slot.name).selectOption({ value: value });
     await input(controls.name.name).fill(placeholder.name);
     await input(controls.phone.name).fill(placeholder.phone);
-    const body = new URLSearchParams();
-    for (const c of view.controls) {
-      const value =
-        c === controls.name
-          ? placeholder.name
-          : c === controls.phone
-            ? placeholder.phone
-            : c === controls.slot
-              ? choice.value
-              : c.value;
-      body.append(c.name, value);
-    }
     const valid = await form.evaluate((el) => el instanceof HTMLFormElement && el.checkValidity());
     requireMatch(valid && !blocked && page.url() === url.href);
     expected = body.toString();
@@ -480,17 +551,30 @@ export async function findConciergeSlots(
 
 // Do not send a receipt containing a customer's data back to the browser
 // or a model. Only a unique reference on an unambiguous confirmation counts.
-function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: number) {
+export function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: number) {
   function read(node: Tree.ChildNode, depth: number): string {
     requireMatch(depth < 50);
     if ('value' in node) return node.value;
     if (!('tagName' in node) || node.tagName === 'head') return '';
     requireMatch(
-      !['form', 'input', 'script', 'style', 'iframe', 'template', 'noscript', 'button', 'svg'].includes(
-        node.tagName,
-      ),
+      ![
+        'form',
+        'input',
+        'script',
+        'style',
+        'iframe',
+        'template',
+        'noscript',
+        'button',
+        'svg',
+        'dialog',
+        'details',
+        'popover',
+      ].includes(node.tagName),
     );
-    requireMatch(!node.attrs.some((a) => ['hidden', 'inert', 'style', 'aria-hidden'].includes(a.name)));
+    requireMatch(
+      !node.attrs.some((a) => ['hidden', 'inert', 'style', 'aria-hidden', 'popover'].includes(a.name)),
+    );
     return node.childNodes.map((child) => read(child, depth + 1)).join(' ');
   }
   requireMatch(html.split('<', 3001).length <= 3000);
@@ -505,7 +589,7 @@ function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: 
     ),
   );
   requireMatch(
-    !/\b(?:not|cannot|couldn.t|pending|declin\w*|cancel\w*|void|fail\w*|expired|tentative|waitlist|unsuccessful|error|unavailable|deposit|fees?|requires?|payment|unconfirmed)\b/i.test(
+    !/\b(?:not|cannot|couldn.t|pending|declin\w*|cancel\w*|void|fail\w*|expired|tentative|wait[- ]?list|unsuccessful|error|unavailable|deposit|fees?|requires?|payment|unconfirmed|awaiting|approval|if|unless|when|once|subject to|provisional|on hold|reschedul\w*|moved to|rejected|refunded)\b|confirmed\s*\?/i.test(
       text,
     ),
   );
@@ -514,7 +598,9 @@ function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: 
       /\b(?:confirmation(?: number| code| id)?|(?:booking )?reference)\s*(?:[:#]\s*)+([\w-]{1,64})(?=[.\s]|$)/gi,
     ),
   ];
-  requireMatch(codes.length === 1);
+  requireMatch(
+    codes.length === 1 && !/^(?:TBD|TBC|pending|none|null|undefined|unknown|n-a|-+)$/i.test(codes[0][1]),
+  );
   const date = dayOf(v, slot.start);
   identity(text, v, date, party);
   requireMatch(

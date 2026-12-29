@@ -187,7 +187,9 @@ async function returnedID(r: Request, slot?: SalonSlot): Promise<string | undefi
       !reply.headers()['content-type']?.includes('application/json')
     )
       return;
-    const { errors, data } = await Promise.race([reply.json(), timeout]);
+    const payload = await Promise.race([reply.json(), timeout]);
+    if (!payload) return;
+    const { errors, data } = payload;
     if (errors?.length || !data) return;
     const result = data.createBookings;
     const rows = result?.bookings;
@@ -272,6 +274,22 @@ export async function bookSetmoreGuest(
       );
     let loaded = false,
       checkout = url;
+    // Chrome can discard a response body as soon as the next navigation starts.
+    // Let our independent reader finish before the UI handles this one response.
+    // Neither the payload nor the verdict crosses this boundary.
+    await page.exposeFunction('__hugoBookingRead', async () => {
+      await state.booking;
+    });
+    await page.addInitScript((endpoint: string) => {
+      const original = window.fetch;
+      window.fetch = async function (...args: Parameters<typeof fetch>) {
+        const response = await original.apply(window, args);
+        if (response.ok && response.url === endpoint) {
+          await (window as unknown as { __hugoBookingRead: () => Promise<void> }).__hugoBookingRead();
+        }
+        return response;
+      };
+    }, handler + 'CreateBookings');
     await page.route('**/*', async (route) => {
       const r = route.request();
       try {

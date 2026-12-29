@@ -9,6 +9,7 @@ import { vapiVenues, voiceDestination } from './concierge-vapi';
 import { type PhoneTools, phoneEnabled, whenCall } from './concierge-jobs';
 import { resolveRestaurant } from './reservation-directory';
 import { multipleBookings, suspicious } from './hugo-safety';
+import { nonTableRequest } from './concierge-routing';
 
 export type PhonePlan = {
   destination: string;
@@ -52,7 +53,11 @@ export function phoneIntent(text: string): PhonePlan | undefined {
   });
   if (matches.length !== 1) return;
   const { place, service } = matches[0];
-  if (service === 'restaurant' && !/\b(?:table|reservation|dinner|lunch|brunch)\b/.test(s)) return;
+  if (
+    service === 'restaurant' &&
+    (nonTableRequest(s) || !/\b(?:table|reservation|dinner|lunch|brunch)\b/.test(s))
+  )
+    return;
   if (service !== 'restaurant' && !s.includes(service)) return;
   const destination = voiceDestination(place, service);
   if (!destination) return;
@@ -118,6 +123,8 @@ export function phoneTurn(
   tools?: PhoneTools,
 ): SalonAnswer {
   const label = phoneLabel(plan.place);
+  if (plan.service === 'restaurant' && nonTableRequest(text))
+    return { text: 'Got it, I stopped the table request. No call made.' };
   if (!previous?.phonePlan && /\b(?:phone number|number (?:for|to)|contact (?:details|info))\b/i.test(text))
     return { text: contactInfo(plan.place) };
   if (!phoneEnabled(tools)) return { text: unavailable(plan.place) };

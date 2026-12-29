@@ -4,7 +4,14 @@ import {
   bookConciergeSlot,
   type ConciergeVenue,
 } from './concierge-browser';
-import { merchants, merchantTurn, dining, placeLink, type BrowserPlan } from './concierge-routing';
+import {
+  merchants,
+  merchantTurn,
+  dining,
+  nonTableRequest,
+  placeLink,
+  type BrowserPlan,
+} from './concierge-routing';
 import { placesConfigured } from './concierge-places';
 import { isDeepStrictEqual } from 'node:util';
 import { localZone } from '../zone';
@@ -243,6 +250,8 @@ export function salonStep(
   if (d.browserPlan && !merchant)
     return { text: 'I can’t book that business directly right now. Nothing booked.' };
   if (merchant) {
+    if (dining(merchant.service) && nonTableRequest(text))
+      return { text: 'Got it, I stopped the table request. Nothing booked.' };
     d.timeZone = merchant.timeZone;
     d.barber = merchant.name;
     d.area = merchant.area;

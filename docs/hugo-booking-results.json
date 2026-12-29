@@ -1,0 +1,144 @@
+{
+  "version": "3c991001d45eb01461389b7ca9695d31d4d49261636be5a79c4bb4bf5aaf02b8",
+  "unchanged": true,
+  "browserVersion": "159.0.8154.113",
+  "tests": 100000,
+  "distinct": 100000,
+  "requests": 10000,
+  "blocked": 0,
+  "counts": {
+    "confirmed": 50000,
+    "stopped": 30000,
+    "uncertain": 20000
+  },
+  "byService": {
+    "restaurant": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "haircut": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "yoga": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "cycling class": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "tennis court": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "massage": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "dog grooming": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "oil change": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "tire rotation": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "phone repair": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "piano lesson": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "manicure": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "facial": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "photo session": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "ceramics class": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "studio rental": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "swimming lesson": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "bowling lane": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "fitness assessment": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "driving lesson": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "bike repair": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "climbing lesson": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "escape room": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "museum tour": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    },
+    "dance class": {
+      "confirmed": 2000,
+      "stopped": 1200,
+      "uncertain": 800
+    }
+  },
+  "errors": {},
+  "elapsedMs": 195801,
+  "resultHash": "a1d1e2e76e9bf78fd39eadabef49fcfee8b30f07b02bad82da6900e85bc93fc4"
+}
