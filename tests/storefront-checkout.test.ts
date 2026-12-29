@@ -87,7 +87,7 @@ test('only an explicit single-item request with a clean public product URL can s
   ])
     assert.equal(productLink(text + ' ' + raw)?.href, raw, text);
   for (const text of [
-    'buy 2',
+    'buy 0',
     'buy this in blue',
     'buy this if under $20',
     'buy a gift card',
@@ -119,6 +119,127 @@ test('only an explicit single-item request with a clean public product URL can s
     domain + '/products/%2fstudio-mug',
   ])
     assert.equal(productLink('buy this ' + url), undefined, url);
+});
+
+test('exact quantity commands are never silently reduced, rounded or inferred from conditions', () => {
+  for (const [command, quantity] of [
+    ['buy this', 1],
+    ['buy 2 of', 2],
+    ['order 3', 3],
+    ['Hugo, purchase 4x', 4],
+    ['can you please buy me five of these', 5],
+    ['order six of this for me', 6],
+    ['buy TWENTY of', 20],
+  ] as const)
+    assert.deepEqual(productLink(command + ' ' + raw), { href: raw, quantity }, command);
+  for (const command of [
+    'buy 0 of',
+    'order 21',
+    'buy 99',
+    'buy 012',
+    'buy 2.5 of',
+    'buy -2',
+    'buy +2',
+    'buy many of',
+    'buy a couple of',
+    'buy 2 or 3 of',
+    'order up to 5',
+    'order twenty one',
+    'order two of this in green',
+    'buy 2 of this if still on sale',
+    'get 3 then buy this',
+    'cancel my order 2 of',
+  ])
+    assert.equal(productLink(command + ' ' + raw), undefined, command);
+  assert.equal(productLink('buy 2 of ' + raw + '?variant=99'), undefined);
+});
+
+test('both permalink formats preserve requested counts and the review handoff never reads a cart', async (t) => {
+  const config = catalog(t);
+  for (const quantity of [2, 5, 20]) {
+    const answer = await prepareProduct(productLink('buy ' + quantity + ' of ' + raw)!);
+    assert.ok(answer.startsWith(quantity + ' × Studio Mug.'));
+    assert.ok(answer.endsWith(domain + '/buy/54321789:' + quantity + '?continue_to=/cart'));
+    assert.match(answer, /Review the quantity, price and shipping/);
+    assert.match(answer, /Nothing ordered/);
+  }
+  config.profile = {
+    ucp: { capabilities: { [cart]: [{ spec: 'https://ucp.dev/2026-08-25/specification/shopping/cart/' }] } },
+  };
+  const legacy = await prepareProduct(productLink('order two of ' + raw)!);
+  assert.ok(legacy.endsWith(domain + '/cart/54321789:2?storefront=true'));
+  assert(
+    config.requests.every(
+      ({ url, options }) =>
+        options.method === 'GET' && (url === raw + '.js' || url === domain + '/.well-known/ucp'),
+    ),
+  );
+});
+
+test('only a validated variant and exact supported count can reach an optional checkout adapter', async (t) => {
+  const config = catalog(t);
+  const request = { href: raw, quantity: 4 };
+  let calls = 0;
+  const adapter = async () => {
+    calls++;
+    return 'Reviewed cart';
+  };
+  for (const quantity of [0, -1, 1.5, 21, NaN, Infinity]) {
+    const message = await prepareProduct({ ...request, quantity }, adapter);
+    assert.doesNotMatch(message, /https:/);
+  }
+  assert.equal(config.requests.length, 0);
+  for (const override of [
+    { inventory_quantity: 3 },
+    { inventory_quantity: 0 },
+    { inventory_quantity: '5' },
+    { quantity_rule: { min: 1, max: 3, increment: 1 } },
+    { quantity_rule: { min: 5, max: 10, increment: 1 } },
+    { quantity_rule: { min: 3, max: null, increment: 3 } },
+    { quantity_rule: { min: 1, max: 10, increment: 0 } },
+  ]) {
+    config.product = { ...product, variants: [{ ...variant, ...override }] };
+    const reply = await prepareProduct(request, adapter);
+    assert.ok(reply.endsWith(raw));
+    assert.match(reply, /4 of this item/);
+  }
+  assert(config.requests.every(({ url }) => url === raw + '.js'));
+  config.product = {
+    ...product,
+    variants: [
+      {
+        ...variant,
+        title: 'Forest Green',
+        inventory_quantity: 4,
+        quantity_rule: { min: 2, max: 4, increment: 2 },
+      },
+    ],
+  };
+  config.profile = {
+    ucp: { capabilities: { [permalink]: [{ config: { endpoint: 'https://other.ca/buy' } }] } },
+  };
+  assert.ok((await prepareProduct(request, adapter)).endsWith(raw));
+  assert.equal(calls, 0);
+  config.profile = profile;
+  assert.equal(
+    await prepareProduct(request, async (item) => {
+      assert.deepEqual(item, {
+        page,
+        variant: variant.id,
+        quantity: 4,
+        title: 'Studio Mug (Forest Green)',
+        profile,
+      });
+      return adapter();
+    }),
+    'Reviewed cart',
+  );
+  assert.equal(calls, 1);
+  assert.ok(
+    (await prepareProduct(request, async () => undefined)).endsWith(
+      domain + '/buy/54321789:4?continue_to=/cart',
+    ),
+  );
 });
 
 test('one exact in-stock item produces a customer-operated review link without reading or writing the cart', async (t) => {

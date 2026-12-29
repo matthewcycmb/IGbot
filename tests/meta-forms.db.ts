@@ -1,5 +1,8 @@
 // Signed DMs through the real queue. Graph, Unipile and the waitlist are offline fixtures.
 import assert from 'node:assert/strict';
+import https, { type RequestOptions } from 'node:https';
+import { Resolver } from 'node:dns/promises';
+import { Readable, Writable } from 'node:stream';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -549,6 +552,168 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
     assert.doesNotMatch(JSON.stringify(history(thread)), /Casey|5550123/);
   }
+  await t.test(
+    'customer can resume a verified merchant cart once, without giving Hugo a payment or login',
+    async (tc) => {
+      const env = { ...process.env };
+      tc.after(() => {
+        process.env = env;
+      });
+      await reset();
+      Object.assign(process.env, {
+        HUGO_WEB_AGENT: '1',
+        HUGO_CONCIERGE: '1',
+        APP_ORIGIN: 'https://hugo.bot',
+      });
+      const { POST: openCart } = await import('../src/app/cart/route');
+      const item = {
+        id: 7860,
+        handle: 'raspberry-dandy',
+        url: '/products/raspberry-dandy',
+        price: 1250,
+        title: 'Raspberry Dandy',
+        available: true,
+        variants: [
+          { id: 12345, title: 'Default Title', available: true, price: 1250, requires_shipping: true },
+        ],
+      };
+      const version = '2026-08-25',
+        profile = {
+          ucp: {
+            version,
+            services: {
+              'dev.ucp.shopping': [
+                { version, transport: 'mcp', endpoint: 'https://example-jam.myshopify.com/api/ucp/mcp' },
+              ],
+            },
+            capabilities: {
+              'dev.ucp.shopping.cart': [
+                { version, spec: 'https://ucp.dev/' + version + '/specification/shopping/cart/' },
+              ],
+            },
+          },
+        };
+      tc.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.216.34']);
+      tc.mock.method(
+        https,
+        'request',
+        (url: URL, options: RequestOptions, respond: (r: Readable) => void) => {
+          assert.equal(url.origin, 'https://eastvanjam.com');
+          assert.equal(options.method, 'GET');
+          return new Writable({
+            final(done) {
+              const data = url.pathname === '/.well-known/ucp' ? profile : item;
+              respond(
+                Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]), {
+                  statusCode: 200,
+                  headers: { 'content-type': 'application/json' },
+                }),
+              );
+              done();
+            },
+          });
+        },
+      );
+      const meta = globalThis.fetch;
+      const checkoutUrl = 'https://eastvanjam.com/cart/c/fixture01?key=onlyfortest';
+      let carts = 0,
+        host = 'eastvanjam.com',
+        current = item.title;
+      tc.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+        if (new URL(input).hostname === 'graph.facebook.com') return meta(input, init);
+        assert.equal(String(input), 'https://example-jam.myshopify.com/api/2026-10/graphql.json');
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.credentials, 'omit');
+        const { query, variables } = JSON.parse(String(init.body));
+        if (query.includes('HugoFind')) {
+          assert.deepEqual(variables, { term: 'raspberry dandy' });
+          return Response.json({
+            data: {
+              products: { nodes: [{ handle: item.handle, title: current, availableForSale: true }] },
+            },
+          });
+        }
+        if (query.includes('HugoItem')) {
+          assert.deepEqual(variables, { handle: item.handle });
+          return Response.json({
+            data: {
+              shop: { primaryDomain: { host } },
+              product: {
+                title: current,
+                availableForSale: true,
+                variants: { nodes: [{ id: 'gid://shopify/ProductVariant/12345', availableForSale: true }] },
+              },
+            },
+          });
+        }
+        assert.match(query, /cartCreate/);
+        assert.deepEqual(variables, {
+          lines: [{ merchandiseId: 'gid://shopify/ProductVariant/12345', quantity: 2 }],
+        });
+        carts++;
+        return Response.json({
+          data: {
+            cartCreate: {
+              warnings: [],
+              userErrors: [],
+              cart: {
+                checkoutUrl,
+                totalQuantity: 2,
+                lines: {
+                  nodes: [
+                    {
+                      quantity: 2,
+                      merchandise: {
+                        id: variables.lines[0].merchandiseId,
+                        availableForSale: true,
+                        product: { handle: item.handle },
+                      },
+                    },
+                  ],
+                },
+                cost: { subtotalAmount: { amount: '25', currencyCode: 'CAD' } },
+              },
+            },
+          },
+        });
+      });
+      const result = await turn('hugo order me two raspberry dandy from east van jam');
+      assert.match(result, /2 × Raspberry Dandy.*\$25\.00 CAD/);
+      assert.doesNotMatch(result, /onlyfortest|ordered|paid|confirmed/i);
+      const value = result.split('/cart#')[1];
+      assert.match(value, /^[\w-]{43}$/);
+      const chat = metaChatId(account, peer),
+        getHistory = async () =>
+          history((await db().query('SELECT * FROM threads WHERE id=$1', [chat])).rows[0]);
+      assert(!JSON.stringify(await getHistory()).includes(value));
+      function redeem(v: string, origin = 'https://hugo.bot') {
+        return openCart(
+          new Request('https://hugo.bot/cart', {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify(v),
+          }),
+        );
+      }
+      assert.equal((await redeem(value, 'https://other.example')).status, 410);
+      const responses = await Promise.all([redeem(value), redeem(value)]);
+      assert.deepEqual(responses.map((r) => r.status).sort(), [200, 410]);
+      assert.deepEqual(await responses.find((r) => r.ok)!.json(), { url: checkoutUrl });
+      current = 'Different jam in an old listing';
+      assert.match(await turn('buy two raspberry dandy from east van jam'), /buy 2 of/);
+      current = item.title;
+      host = 'other.example';
+      assert.match(await turn('buy 1 of https://eastvanjam.com/products/raspberry-dandy'), /couldn’t verify/);
+      assert.equal(carts, 1);
+      host = 'eastvanjam.com';
+      const revoked = await turn('buy 2 of https://eastvanjam.com/products/raspberry-dandy');
+      assert.match(revoked, /cart#/);
+      await db().query('UPDATE threads SET stopped=true WHERE id=$1', [chat]);
+      assert.equal((await redeem(revoked.split('/cart#')[1])).status, 410);
+      assert.equal(carts, 2);
+      await noDraft();
+    },
+  );
   await t.test('fixed merchant checkout, verified payment and separate pickup acceptance', async (tc) => {
     const env = { ...process.env };
     tc.after(() => {

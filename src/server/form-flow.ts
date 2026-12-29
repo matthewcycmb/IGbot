@@ -11,7 +11,8 @@ import {
   allowedTestChat,
   type TestOrder,
 } from './practice-order';
-import { productLink, prepareProduct } from './storefront-checkout';
+import { fillCart, locateItem, namedProduct, shareCart } from './merchant-cart';
+import { productLink } from './storefront-checkout';
 import {
   continueLinked,
   finishLinked,
@@ -921,15 +922,22 @@ export async function formTurn(
     const test = beginTestOrder(m.text, t.id);
     if (test) return (await admit()) ? persistLink(c, test) : null;
     const product = productLink(text);
-    if (product) {
+    const named = !product && process.env.HUGO_GUEST_CARTS !== '0' ? namedProduct(text) : undefined;
+    if (product || named) {
       if (!(await admit())) return null;
       return {
         sources: [],
         run: async () => {
-          const message = await prepareProduct(product).catch(
-            () => 'I couldn’t verify that item. Nothing ordered.\n' + product.href,
-          );
-          return async () => safeReply(message);
+          const order = product ?? (named && (await locateItem(named).catch(() => undefined)));
+          if (!order)
+            return async () =>
+              safeReply(
+                `I couldn’t match that exact item. Can you send “buy ${named?.quantity ?? 1} of” followed by the product link?`,
+              );
+          const result = await fillCart(order).catch(() => ({
+            text: 'I couldn’t verify that item. Nothing ordered.',
+          }));
+          return async (client) => safeReply(await shareCart(client, t.id, m.id, m.senderId, result));
         },
       };
     }

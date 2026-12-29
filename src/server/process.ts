@@ -2,7 +2,7 @@ import { isSetupRequest, setupEnabled, setupTurn } from './personal-setup';
 import { randomUUID } from 'node:crypto';
 import { channelOwner, isMetaChat } from './meta-config';
 import { metaRecipient } from './meta-routing';
-import { MetaError } from './meta-client';
+import { hasPrivateCartLink, MetaError } from './meta-client';
 import { beginMetaTyping } from './meta-typing';
 import { recordTaskReport, type TaskReason } from './task-reports';
 import { leaseMs, startTurnHeartbeat } from './worker-leases';
@@ -298,6 +298,7 @@ type ExpiryStage = 'inbox_expired' | 'inference_expired';
 function containsCredential(text: string) {
   const value = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
   return (
+    hasPrivateCartLink(value) ||
     /(?:\/|%2f)(?:connect|reminder|assist|checkout)(?:#|%23)[\w-]{16,}/i.test(value) ||
     /\b(?:link|(?:setup|pairing|verification|link)\s*code)[\s:#-]*(?:is\s+)?\d(?:[\s-]?\d){5}/i.test(value) ||
     /^\s*\d{6}[.!?]*\s*$/.test(value)

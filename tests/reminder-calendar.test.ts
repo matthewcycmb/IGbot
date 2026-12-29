@@ -66,3 +66,36 @@ test('cancel aliases stay explicit', () => {
   ])
     assert(!isChatReminderCancellation(command));
 });
+
+test('a yes only accepts a recent trusted private reminder question', () => {
+  const offer = {
+    id: 'offer',
+    senderId: 'owner',
+    text: 'Want a calendar alert and an email reminder?',
+    at,
+    replyTo: 'src',
+    reminderOffer: 'both' as const,
+  };
+  const reply = { id: 'answer', senderId: 'peer', at, text: 'yes' };
+  const args = ['igbot', 'UTC', false, true, undefined] as const;
+  assert.equal(reminderRequest([offer, reply], ...args)?.offerId, 'src');
+  assert.equal(
+    reminderRequest([{ ...offer, reminderOffer: 'calendar' }, reply], ...args)?.action.kind,
+    'calendar',
+  );
+  assert.equal(reminderRequest([{ ...offer, reminderOffer: 'email' }, reply], ...args)?.action.kind, 'email');
+  assert.equal(reminderRequest([offer, reply], 'igbot', 'UTC', true, true, undefined), undefined);
+  assert.equal(reminderRequest([{ ...offer, reminderOffer: undefined }, reply], ...args), undefined);
+  assert.equal(reminderRequest([{ ...offer, senderId: 'peer' }, reply], ...args), undefined);
+  assert.equal(
+    reminderRequest([offer, { ...reply, at: new Date(Date.parse(at) + 300000).toISOString() }], ...args),
+    undefined,
+  );
+  assert.equal(reminderRequest([offer, { ...reply, voiceKey: 'voice' }], ...args), undefined);
+  assert.equal(reminderRequest([offer, { ...reply, text: 'yes but not email' }], ...args), undefined);
+  assert.equal(reminderRequest([offer, { ...reply, replyTo: 'other' }], ...args), undefined);
+  assert.equal(
+    reminderRequest([offer, { ...reply, id: 'other', text: 'what about dinner?' }, reply], ...args),
+    undefined,
+  );
+});

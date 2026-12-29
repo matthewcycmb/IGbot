@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { after, before, beforeEach, describe, test } from 'node:test';
+import { after, before, beforeEach, describe, test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { BotAI, BotDecision } from '../src/server/bot-ai';
 import { mac, open, seal } from '../src/server/config';
@@ -15,7 +15,7 @@ import { ingest } from '../src/server/inbox';
 import { metaBinding, metaChatId } from '../src/server/meta-config';
 import { ingestMeta } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
-import { draftAssistant } from '../src/server/group-bot';
+import { draftAssistant, type BotReply } from '../src/server/group-bot';
 import { botActivity } from '../src/server/hugo-monitor';
 import { pendingSupport } from '../src/server/support';
 import { control } from '../src/server/account';
@@ -244,20 +244,29 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     );
     assert.deepEqual(await replies(), []);
   });
-  test('copied browser takeover and payment links never reach the model or request history', async () => {
-    const token = 'private'.repeat(8);
-    for (const page of ['checkout', 'assist']) {
-      for (const path of ['/' + page + '#', '%2F' + page + '%23']) {
-        assert(await send(1, 'link-' + path, 'Explain https://bot.example' + path + token));
-        assert(
-          await processNext(api, {
-            ...model,
-            async decide() {
-              return assert.fail('Link sent to model');
-            },
-          }),
-        );
-      }
+  test('copied takeover, payment and cart links never reach the model or request history', async () => {
+    const token = 'p'.repeat(43);
+    const checkout = 'https://store.example/cart/c/fixture01?key=' + token;
+    const links = [
+      ...['checkout', 'assist', 'cart'].flatMap((page) => {
+        const link = 'https://bot.example/' + page + '#' + token;
+        return [link, encodeURIComponent(link)];
+      }),
+      checkout,
+      'https://wrapper.example/?u=' + encodeURIComponent(checkout),
+      encodeURIComponent(encodeURIComponent(checkout)),
+      checkout.replace('/cart/', '/ca\u200brt/'),
+    ];
+    for (const [index, link] of links.entries()) {
+      assert(await send(1, 'link-' + index, 'Explain ' + link));
+      assert(
+        await processNext(api, {
+          ...model,
+          async decide() {
+            return assert.fail('Link sent to model');
+          },
+        }),
+      );
     }
     assert.deepEqual(await replies(), []);
     assert.equal((await db().query('SELECT 1 FROM threads WHERE history IS NOT NULL')).rowCount, 0);
@@ -344,6 +353,99 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     });
     beforeEach(async () => {
       await db().query('TRUNCATE bot_customer_profiles,bot_receipt_mail_limits');
+    });
+    function conversation(t: TestContext) {
+      let receipt = 0;
+      t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({ recipient_id: '1', message_id: 'mid.' + ++receipt }),
+      );
+      return async (id: string, text: string) => {
+        assert(await send(1, id, text));
+        assert(await processNext(api, model));
+        const {
+          rows: [raw],
+        } = await db().query(
+          "SELECT * FROM deliveries WHERE kind='reply' AND status='pending' AND plan_id=$1",
+          [id],
+        );
+        assert(raw, 'missing reply for ' + id);
+        const answer = open<BotReply>(raw.chat_id, raw.reply_body);
+        assert(await deliverNext(api));
+        const sent = await db().query(
+          "SELECT 1 FROM deliveries WHERE kind='reply' AND plan_id=$1 AND status='sent'",
+          [id],
+        );
+        assert.equal(sent.rowCount, 1);
+        return answer;
+      };
+    }
+    async function pendingReminder(id: string) {
+      const {
+        rows: [raw],
+      } = await db().query(
+        "SELECT * FROM deliveries WHERE kind='chat_reminder' AND status='pending' AND plan_id=$1",
+        [id],
+      );
+      return raw ? open<ChatReminder>(raw.chat_id, raw.reply_body) : undefined;
+    }
+    for (const answer of ['yes', 'both', 'just email', 'calendar only', 'no']) {
+      test('a short reply to the latest offer selects only the requested channels: ' + answer, async (t) => {
+        await verify();
+        const ask = conversation(t);
+        await ask('other', 'remind me in 4 days to water my plants');
+        const prompt = await ask('request', 'remind me in 3 days to finish my project');
+        assert.match(prompt.text, /Want a calendar alert and an email reminder to finish your project\?/);
+        assert.equal(prompt.reminderOffer, 'both');
+        const reply = await ask('answer', answer);
+        const untouched = await pendingReminder('other');
+        assert(untouched && !untouched.email && !untouched.calendar);
+        const saved = await pendingReminder('request');
+        if (answer === 'no') {
+          assert.match(reply.text, /won’t set/);
+          assert.equal(saved, undefined);
+          return;
+        }
+        assert(saved && !saved.offerId);
+        assert.equal(!!saved.email?.acknowledged, answer !== 'calendar only');
+        assert.equal(!!saved.calendar, answer !== 'just email');
+        if (saved.calendar) {
+          const ics = await reminderCalendar(reply.text.split('/reminder#')[1]);
+          assert(ics);
+          assert.match(ics, /BEGIN:VALARM/);
+          assert.match(ics, /SUMMARY:finish your project/);
+        } else assert.doesNotMatch(reply.text, /\/reminder#/);
+      });
+    }
+    test('without a verified address, both grants a calendar link and offers setup separately', async (t) => {
+      const ask = conversation(t);
+      await ask('request', 'remind me in 3 days to stretch');
+      const reply = await ask('both', 'yeah please');
+      assert.match(reply.text, /want the setup link\?/i);
+      assert.equal(reply.reminderOffer, 'setup');
+      assert.equal(reply.setupToken, undefined);
+      const key = reply.text.split('/reminder#')[1];
+      assert(await reminderCalendar(key));
+      const invite = await ask('setup', 'yes');
+      assert(invite.setupToken && invite.plainSetupLink);
+      assert.doesNotMatch(invite.text, /\/reminder#/);
+      await verify();
+      assert.equal((await pendingReminder('request'))?.email, undefined);
+      await ask('grant', 'email reminder');
+      assert((await pendingReminder('request'))?.email?.acknowledged);
+      assert(await reminderCalendar(key));
+    });
+    test('asking for both up front and declining setup keeps the calendar grant only', async (t) => {
+      const ask = conversation(t);
+      const reply = await ask('inline', 'remind me by email in 3 days to stretch, add to calendar');
+      assert.equal(reply.reminderOffer, 'setup');
+      const key = reply.text.split('/reminder#')[1];
+      assert(await reminderCalendar(key));
+      const declined = await ask('decline', 'no thank you');
+      assert.equal(declined.setupToken, undefined);
+      assert.match(declined.text, /leave your existing/);
+      const saved = await pendingReminder('inline');
+      assert(saved?.calendar && saved.calendarOnly && !saved.email && !saved.offerId);
+      assert(await reminderCalendar(key));
     });
     test('only an explicit opt-in schedules mail, a duplicate stays single and editing the opt-in cancels it', async () => {
       await verify();

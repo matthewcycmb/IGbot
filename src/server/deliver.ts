@@ -208,10 +208,11 @@ async function rememberSend(
     senderId: 'owner',
     id: receiptId,
     at: sentAt,
-    text: text.replace(/\n?https?:\/\/[^\s/]+\/(?:reminder|assist|checkout|connect)#[\w-]+/gi, ''),
+    text: text.replace(/\n?https?:\/\/[^\s/]+\/(?:reminder|assist|checkout|connect|cart)#[\w-]+/gi, ''),
     replyTo: reply?.quoteId,
     ...(reply?.browserPage && !row.is_group && { browserPage: reply.browserPage }),
     ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
+    ...(reply?.reminderOffer && { reminderOffer: reply.reminderOffer }),
     ...(reply?.form && !reply.form.submit && { privateForm: true as const }),
   });
   await c.query("UPDATE threads SET history=$1,history_until=now()+interval '24 hours' WHERE id=$2", [

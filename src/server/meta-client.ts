@@ -187,10 +187,23 @@ function setupMessages(
   };
 }
 
+// A buyer can paste either Hugo's invitation or the merchant's checkout
+// URL, including inside a link wrapper. Public /cart/variant:count links
+// carry no session and remain usable.
+export function hasPrivateCartLink(text: string) {
+  const path = text
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/%(?:25)?2f/gi, '/')
+    .replace(/%(?:25)?23/gi, '#');
+  return /\/cart(?:#[\w-]{16,}|\/c\/)/i.test(path);
+}
+
 // History may return the private plain-link fallback after a missed webhook.
 // Keep only the original prompt for echo detection, even for an older template.
 function historyText(text: string, self: boolean) {
   if (/\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(text)) return '';
+  if (hasPrivateCartLink(text)) return '';
   if (text.includes('buy.stripe.com/') && text.includes('client_reference_id=')) return '';
   const link = /\/connect#[\w-]{43}/.test(text);
   if (!self) return link ? '' : text;

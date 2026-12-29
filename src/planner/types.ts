@@ -13,6 +13,8 @@ export type Message = {
   // Only a validated public URL, never an invitation or session credential.
   browserPage?: string;
   reminderTimePrompt?: true;
+  // Added only after a reminder question was actually sent in this DM.
+  reminderOffer?: 'calendar' | 'email' | 'both' | 'setup';
 };
 
 export type Plan = {

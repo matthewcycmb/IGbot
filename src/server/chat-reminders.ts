@@ -26,12 +26,14 @@ export type ChatReminder = Pick<BotReply, 'text' | 'quoteId' | 'omitQuote'> & {
   repeatTimes?: string[];
   calendar?: { request: string; expires: number };
   calendarOnly?: boolean;
+  offerId?: string;
   email?: { request: string; grant: string; dueAt: string; zone: string; acknowledged?: true };
   zone?: string;
 };
 type Request = {
-  action: ChatReminderRequest | { kind: 'cancel' } | { kind: 'calendar' } | { kind: 'email' };
+  action: ChatReminderRequest | { kind: 'cancel' } | { kind: 'calendar' | 'email' | 'decline' | 'setup' };
   originalId?: string;
+  offerId?: string;
   calendar?: boolean;
   email?: boolean;
 };
@@ -85,6 +87,30 @@ function restatement(history: Message[], text: string, handle: string, zone: str
     return named;
 }
 
+// A free-standing yes must never enable a channel. The trusted offer lives
+// only in sealed history, and the pending reminder must still match it.
+function channelChoice(text: string, prompt: Message | undefined, m: Message): Request | undefined {
+  if (!prompt?.reminderOffer || prompt.senderId !== 'owner' || !prompt.replyTo || m.voiceKey) return;
+  const age = Date.parse(m.at) - Date.parse(prompt.at);
+  if (!(age >= 0 && age < 300_000)) return;
+  const answer = text
+    .toLowerCase()
+    .replace(/[.! ]+$/, '')
+    .replace(/,? (?:please|pls|thanks|thank you)$/, '')
+    .replace(/^(?:yes|yeah|yea|yep|yup|sure)[, ]+/, '')
+    .replace(/^(?:just|only) (?:the )?/, '')
+    .replace(/ only$/, '');
+  const offerId = prompt.replyTo;
+  if (/^(?:no|nope|nah|neither|skip|never ?mind)$/.test(answer))
+    return { action: { kind: 'decline' }, offerId };
+  let choice = prompt.reminderOffer;
+  if (/^(?:both|both of them|calendar and email|email and calendar)$/.test(answer)) choice = 'both';
+  else if (/^(?:(?:by|via) )?email(?: me| reminder)?$/.test(answer)) choice = 'email';
+  else if (/^(?:calendar(?: alert| link)?|add to calendar)$/.test(answer)) choice = 'calendar';
+  else if (!/^(?:y|yes|yea|yeah|yep|yup|sure|ok|okay|sounds good|go ahead|do it|👍)$/.test(answer)) return;
+  return { action: { kind: choice === 'both' ? 'email' : choice }, calendar: choice === 'both', offerId };
+}
+
 export function reminderRequest(
   history: Message[],
   handle: string,
@@ -96,6 +122,11 @@ export function reminderRequest(
   const m = history.at(-1)!;
   if (command === m.text || m.senderId === 'owner') return;
   const text = (command ?? m.text).trim();
+  const prompt = m.replyTo ? history.find((x) => x.id === m.replyTo) : history.at(-2);
+  if (!group && called) {
+    const choice = channelChoice(text, prompt, m);
+    if (choice) return choice;
+  }
   if (called || /^\/(?:remind|cancel reminder|calendar|email)\b/i.test(text)) {
     if (isChatReminderCancellation(text)) return { action: { kind: 'cancel' } };
     if (/^(?:\/calendar|calendar link|add (?:this |it )?to (?:my )?calendar)[.!?]*$/i.test(text))
@@ -113,7 +144,6 @@ export function reminderRequest(
     if (action) return { action, calendar, email };
   }
   // A bare time belongs only to the person Hugo asked, in this chat.
-  const prompt = m.replyTo ? history.find((x) => x.id === m.replyTo) : history.at(-2);
   if (!prompt?.reminderTimePrompt || prompt.senderId !== 'owner') return;
   const original = history.find((x) => x.id === prompt.replyTo);
   const age = Date.parse(m.at) - Date.parse(prompt.at);
@@ -276,6 +306,9 @@ export function reminderWording({ task, target, cue }: Extract<ChatReminderReque
   return { detail: ' ' + lead + ack.words, due, quote };
 }
 
+const offerEmailSetup =
+  'Save this for your calendar alert. I need a verified email too. Want the setup link?';
+
 // The worker holds the organizer and thread locks. Both the acknowledgement
 // and the future delivery commit together, keyed by the incoming message.
 export async function scheduleChatReminder(
@@ -293,7 +326,7 @@ export async function scheduleChatReminder(
       text: action.text,
       ...(action.missingTime && !originalId && { reminderTimePrompt: true as const }),
     };
-  const wantsEmail = request.email || action.kind === 'email';
+  const wantsEmail = request.email || action.kind === 'email' || action.kind === 'setup';
   const canEmail =
     !thread.is_group &&
     thread.direct_peer === latest.senderId &&
@@ -302,41 +335,68 @@ export async function scheduleChatReminder(
   if (wantsEmail && !canEmail)
     return { text: 'Email reminders aren’t available in this chat. I haven’t set one.' };
   const email = wantsEmail ? await reminderDestination(c, thread) : undefined;
-  if (action.kind === 'email') {
-    const mine = (await matchingReminders(c, thread, latest)).filter((r) => +r.dueAt > Date.parse(now));
-    if (!mine.length) return { text: 'Try “remind me by email tomorrow at 9am to stretch”.' };
-    if (mine.length > 1)
-      return { text: 'Which one? Swipe to reply to my confirmation with “email reminder”.' };
-    const [{ id, pending, dueAt }] = mine;
-    if (!email) return { ...(await reminderEmailInvite(c, thread)), reminderDueAt: dueAt.toISOString() };
-    const timeZone = pending.zone ?? zone;
-    const { day, clock } = stamp(dueAt.toISOString(), latest.at, timeZone);
-    pending.email = { request: latest.id, grant: email.grant, dueAt: dueAt.toISOString(), zone: timeZone };
-    await saveAlias(c, thread, latest, id, pending);
-    return {
-      text: `Got it, I’ll email your reminder ${day} at ${clock} instead of sending a DM.`,
-      reminderDueAt: dueAt.toISOString(),
-      emailReminderId: id,
-    };
-  }
-  if (action.kind === 'calendar') {
+  if (action.kind !== 'schedule') {
     if (thread.is_group) return { text: calendarDmOnly };
-    const mine = (await matchingReminders(c, thread, latest)).filter((r) => +r.dueAt > Date.parse(now));
-    if (!mine.length)
-      return { text: 'No upcoming reminder here. Try “remind me tmr at 8am to stretch, add to calendar”.' };
+    const mine = (await matchingReminders(c, thread, latest)).filter(
+      (r) => +r.dueAt > Date.parse(now) && (!request.offerId || request.offerId === r.pending.offerId),
+    );
+    if (!mine.length) {
+      if (request.offerId) return { text: 'That reminder choice is no longer active. Nothing changed.' };
+      return {
+        text: wantsEmail
+          ? 'Try “remind me by email tomorrow at 9am to stretch”.'
+          : 'No upcoming reminder here. Try “remind me tmr at 8am to stretch, add to calendar”.',
+      };
+    }
     if (mine.length > 1)
-      return { text: 'Which one? Swipe to reply to my confirmation with “add to calendar”.' };
+      return {
+        text:
+          'Which one? Swipe to reply to my confirmation with “' +
+          (wantsEmail ? 'email reminder' : 'add to calendar') +
+          '”.',
+      };
     const [{ id, pending, dueAt }] = mine;
-    const link = calendarLink(thread, pending, latest.id, dueAt, now);
-    const text =
-      pending.calendarOnly && pending.calendar?.request === latest.id
-        ? 'Save this on your phone for the alert. I won’t DM you.' +
-          (canEmail && !pending.email ? ' Prefer email? Reply “email reminder”.' : '') +
-          '\n' +
-          link
-        : link;
+    delete pending.offerId;
+    if (action.kind === 'decline') {
+      if (!pending.calendar && !pending.email) {
+        await cancelChatReminder(c, thread, { ...latest, replyTo: id });
+        return { text: 'No problem, I won’t set that reminder.' };
+      }
+      await saveAlias(c, thread, latest, id, pending);
+      return { text: 'Got it, I’ll leave your existing reminder options as they are.' };
+    }
+    const reminderDueAt = dueAt.toISOString();
+    const timeZone = pending.zone ?? zone;
+    const { day, clock } = stamp(reminderDueAt, latest.at, timeZone);
+    const response: Omit<BotReply, 'quoteId'> = { text: '', reminderDueAt };
+    const calendar = action.kind === 'calendar' || request.calendar;
+    const link = calendar ? calendarLink(thread, pending, latest.id, dueAt, now) : '';
+    const offeredLink = pending.calendar?.request === latest.id;
+    if (wantsEmail && !email) {
+      if (offeredLink) {
+        response.text = offerEmailSetup;
+        response.reminderOffer = 'setup';
+      } else Object.assign(response, await reminderEmailInvite(c, thread));
+    } else if (action.kind === 'setup') {
+      // A yes to sending a setup link isn't a new email authorization.
+      response.text = 'Your email is verified now. Want an email reminder too?';
+      response.reminderOffer = 'email';
+    } else if (email) {
+      pending.email = { request: latest.id, grant: email.grant, dueAt: reminderDueAt, zone: timeZone };
+      response.emailReminderId = id;
+      response.text = `Got it, I’ll email your reminder ${day} at ${clock} instead of sending a DM.`;
+      if (offeredLink) response.text += ' Save this for a calendar alert too.';
+    } else if (pending.calendarOnly && offeredLink) {
+      response.text = 'Save this on your phone for the alert. I won’t DM you.';
+      if (canEmail && !pending.email && !request.offerId) {
+        response.text += ' Want an email reminder too?';
+        response.reminderOffer = 'email';
+      }
+    }
+    if (response.reminderOffer) pending.offerId = latest.id;
+    if (link && !response.setupToken) response.text += (response.text ? '\n' : '') + link;
     await saveAlias(c, thread, latest, id, pending);
-    return { text, reminderDueAt: dueAt.toISOString() };
+    return response;
   }
   const { dueAt, target, task } = action;
   if (!(Date.parse(dueAt) > Date.parse(now)))
@@ -370,12 +430,17 @@ export async function scheduleChatReminder(
   // request, never unrelated chat or a calendar opt-in, can enable a DM.
   const calendarOnly = isMetaChat(thread.id) && Date.parse(dueAt) >= Date.parse(latest.at) + metaWindowMs;
   async function acknowledge(saved: ChatReminder, repeated: boolean): Promise<Omit<BotReply, 'quoteId'>> {
+    delete saved.offerId;
+    const link = request.calendar ? calendarLink(thread, saved, latest.id, new Date(dueAt), now) : '';
     if (wantsEmail && !email) {
       // Keep a draft for the post-setup reply, never a fallback DM.
       if (!repeated) saved.calendarOnly = true;
+      if (saved.calendar?.request === latest.id) {
+        saved.offerId = latest.id;
+        return { text: offerEmailSetup + '\n' + link, reminderOffer: 'setup', reminderDueAt: dueAt };
+      }
       return { ...(await reminderEmailInvite(c, thread)), reminderDueAt: dueAt };
     }
-    const link = request.calendar ? calendarLink(thread, saved, latest.id, new Date(dueAt), now) : '';
     if (email) saved.email = { request: latest.id, grant: email.grant, dueAt, zone };
     const reply = (text: string) => ({ text, reminderDueAt: dueAt });
     if (saved.email && !email && saved.email.grant !== (await reminderDestination(c, thread))?.grant)
@@ -390,20 +455,30 @@ export async function scheduleChatReminder(
     if (calendarOnly) {
       saved.calendarOnly = true;
       const why = 'I can’t DM you ' + when + '. That’s outside Instagram’s 24h window. ';
-      if (!link)
-        return reply(
+      if (!link) {
+        saved.offerId = latest.id;
+        return {
+          ...reply(
+            why +
+              (canEmail
+                ? 'Want a calendar alert and an email reminder' + detail + '?'
+                : 'Want an “add to calendar” link for a phone alert?'),
+          ),
+          reminderOffer: canEmail ? 'both' : 'calendar',
+        };
+      }
+      const linked = saved.calendar?.request === latest.id;
+      if (canEmail) saved.offerId = latest.id;
+      return {
+        ...reply(
           why +
-            (canEmail
-              ? 'Reply “add to calendar” for a phone alert or “email reminder” to use your verified email.'
-              : 'Reply “add to calendar” for a phone alert.'),
-        );
-      return reply(
-        why +
-          (saved.calendar?.request === latest.id ? 'Save this on your phone for the alert. ' : '') +
-          (canEmail ? 'Prefer email? Reply “email reminder”.' : '') +
-          '\n' +
-          link,
-      );
+            (linked ? 'Save this on your phone for the alert.' : '') +
+            (canEmail ? ' Want an email reminder too?' : '') +
+            '\n' +
+            link,
+        ),
+        ...(canEmail && { reminderOffer: 'email' as const }),
+      };
     }
     const prefix = repeated && !saved.calendarOnly ? 'Already set, ' : 'Got it, ';
     delete saved.calendarOnly;

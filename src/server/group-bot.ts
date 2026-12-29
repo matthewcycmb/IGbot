@@ -82,6 +82,7 @@ export type BotReply = {
   // Only a validated public URL, never an invitation or session credential.
   browserPage?: string;
   reminderTimePrompt?: true;
+  reminderOffer?: Message['reminderOffer'];
   reminderDueAt?: string;
   emailReminderId?: string;
   pin?: PinAction;

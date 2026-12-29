@@ -53,6 +53,10 @@ export const hugoGuides: Record<string, Guide> = {
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
       ],
       [
+        'Shopping carts',
+        'When you ask for an item, Hugo can send the product search or identifier and quantity to the shop and Shopify. For supported products Hugo creates a guest cart without your saved contact or payment details. Your private link opens once and expires in 30 minutes. Anyone with the link can open the cart, so keep it private. The shop controls how long it keeps carts and handles payment.',
+      ],
+      [
         'Paying a restaurant',
         'When you open a menu or checkout, the restaurant and its payment provider handle your payment. Keep card details out of Instagram. For participating restaurants, Hugo shares a random order reference with Stripe and checks payment and pickup notices against your request. Hugo keeps an encrypted link between the reference and your chat for up to two hours. Stopping Hugo does not cancel a purchase.',
       ],

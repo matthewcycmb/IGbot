@@ -115,7 +115,7 @@ export function fiveGuysHandoff(text: string, prior?: string, choosingRestaurant
   return chatVoice(
     destination +
       '. ' +
-      (item ? 'Select ' + item + ' and pay on their site.' : 'Order and pay on their site.') +
+      (item ? 'They need you to add ' + item + ' and pay on their site.' : 'Order and pay on their site.') +
       ' Nothing ordered.\n' +
       href,
   );
