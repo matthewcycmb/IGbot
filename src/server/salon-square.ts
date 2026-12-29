@@ -2,6 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { salonVenues } from './salon-venues';
+import { bookingReference } from './salon-types';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
 const instant = z.iso.datetime({ offset: true });
@@ -19,7 +20,11 @@ const appointment = z.object({
   appointment_segments: z.array(segment).length(1),
   location_type: z.literal('BUSINESS_LOCATION').optional(),
 });
-const accepted = appointment.extend({ id, status: z.literal('ACCEPTED'), customer_id: id });
+const accepted = appointment.extend({
+  id: id.refine(bookingReference),
+  status: z.literal('ACCEPTED'),
+  customer_id: id,
+});
 const zeroFee = z.object({ currency: z.string(), amount: z.literal(0).optional() });
 const feePolicy = z.object({
   cancellation_policy: z.literal('CUSTOM_POLICY'),
@@ -230,6 +235,7 @@ export async function bookSquareSlot(
   slot: SalonSlot,
   contact: SalonContact,
   beforeSubmit: () => Promise<boolean>,
+  current?: () => Promise<boolean>,
 ): Promise<SalonReceipt> {
   let dispatched = false;
   try {
@@ -254,10 +260,12 @@ export async function bookSquareSlot(
       phone_number: phone,
     });
     if (
-      !id.safeParse(customer?.id).success ||
+      !bookingReference(customer?.id) ||
       customer.given_name !== name ||
       typeof customer.phone_number !== 'string' ||
       customer.phone_number.replace(/[ ()-]/g, '') !== phone ||
+      !authorized() ||
+      (current && !(await current())) ||
       !authorized() ||
       at <= Date.now()
     )

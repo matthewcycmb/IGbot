@@ -1,7 +1,7 @@
 import { checkFollowUp, followUpDelays, type FollowUpTarget } from './late-reply';
 import { inspectWhileChoosing } from './waitlist-preview';
 import { checkPendingAction } from './action-status';
-import { processCall } from './concierge-jobs';
+import { phoneEnabled, processCall } from './concierge-jobs';
 import { cloudActive, inCloud } from './cloud-control';
 import { origin } from './config';
 import { enforcementActive } from './enforcement';
@@ -84,6 +84,24 @@ export async function queuedWork() {
 export function drainCloud(...args: Parameters<typeof drainQueue>) {
   return withTypingDrain(() => drainQueue(...args));
 }
+
+// Slot one also owns timers. Give a due dial or receipt poll a turn even
+// when every pass found a DM. Idle lanes still reconcile outstanding calls
+// after a shutdown. Keep each pass within the same renewable worker lease.
+export function callQueuePoller(
+  timerLane: boolean,
+  run: () => Promise<boolean> = processCall,
+  enabled = () => phoneEnabled(),
+) {
+  let nextCheck = Date.now() + 2000;
+  return (busy: boolean) => {
+    if (busy && (!timerLane || Date.now() < nextCheck)) return false;
+    nextCheck = Date.now() + 2000;
+    if (busy && !enabled()) return false;
+    return run();
+  };
+}
+
 async function drainQueue(
   api: Client,
   deadline: number,
@@ -94,6 +112,7 @@ async function drainQueue(
   model?: BotAI,
 ) {
   let rechecked = false;
+  const pollCalls = callQueuePoller(waitForTimers);
   for (let n = 0; Date.now() < deadline; n++) {
     if (keepLease && !(await keepLease())) return;
     if (n && n % 40 === 0 && !(await canWork())) return;
@@ -119,7 +138,9 @@ async function drainQueue(
     const delivered = outgoing.value;
     const processed = incoming.value;
     if (Date.now() >= deadline || (keepLease && !(await keepLease()))) return;
-    if (processed || delivered || refilled || (await processCall()) || (await discoverNext(api))) {
+    const busy = processed || delivered || refilled;
+    const called = await pollCalls(busy);
+    if (busy || called || (await discoverNext(api))) {
       rechecked = false;
       continue;
     }

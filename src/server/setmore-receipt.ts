@@ -1,4 +1,5 @@
 import { localZone } from '../zone';
+import { bookingReference } from './salon-types';
 import type { SalonSlot } from './salon-types';
 
 // The browser provides visible receipt text from the approved shop. Match the
@@ -58,7 +59,7 @@ export function verifySetmoreReceipt(text: string, slot: SalonSlot): string | un
     !/\b(?:(?:booking|appointment) (?:is |has been )?(?:successfully )?(?:confirmed|booked)|you['’]re (?:all )?booked)\b(?!\s*\?)/i.test(
       copy,
     ) ||
-    /\b(?:not|no|cannot|couldn['’]t|unconfirmed|unsuccessful|pending|failed|failure|error|declined|wait[ -]?list\w*|awaiting|tentative|cancel(?:l?ed|lation requested)|unavailable|rescheduled|void|expired|on hold|action required|payment (?:required|due)|requires? (?:payment|approval|verification))\b/i.test(
+    /\b(?:not|no|cannot|couldn['’]t|unconfirmed|unsuccessful|pending|failed|failure|error|declined|wait[ -]?list\w*|awaiting|tentative|cancel(?:l?ed|lation requested)|unavailable|rescheduled|void|expired|on hold|action required|(?:payment|deposit|verification|approval) (?:required|due)|requires? (?:payment|approval|verification)|subject to|provisional|(?:confirmed|booked) (?:only )?(?:if|after|once|when|upon))\b/i.test(
       copy,
     )
   )
@@ -69,7 +70,7 @@ export function verifySetmoreReceipt(text: string, slot: SalonSlot): string | un
     /\b(?:booking|appointment) (?:id|reference|number)\b\s*:?\s*#?([a-z0-9][a-z0-9_-]{2,63})(?=\.?(?:\s|$))/i.exec(
       copy,
     );
-  if (!reference || !/\d/.test(reference[1])) return;
+  if (!reference || !bookingReference(reference[1]) || !/\d/.test(reference[1])) return;
   const details = copy.replace(reference[0], ' ');
   if (
     !/\b100 stars barber shop & salon\b/i.test(details) ||

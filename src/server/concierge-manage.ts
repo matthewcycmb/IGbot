@@ -7,6 +7,7 @@ import { vapiVenues } from './concierge-vapi';
 import { resolveRestaurant } from './reservation-directory';
 import { guestShop } from './salon-setmore';
 import { salonVenues } from './salon-venues';
+import { bookingReference } from './salon-types';
 
 type Destination = {
   startsAt: string;
@@ -49,7 +50,7 @@ function destination(message: Message, now: number): Destination | undefined {
   if (message.replyTo.startsWith('call:')) {
     if (!/^call:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(message.replyTo)) return;
     const call =
-      /^Got you a table for [1-8] at (.{2,100}) on (.{15,32})\. It’s under [\p{L}][\p{L}\p{M}'’-]{0,59} 🐶$/u.exec(
+      /^Got you a table for [1-8] at (.{2,100}) on (.{15,32})\. It’s under [\p{L}][\p{L}\p{M}'’-]{0,59} 🐶(?: Added the start time to your calendar\.| I couldn’t verify the calendar entry\.)?$/u.exec(
         message.text,
       );
     if (!call) return;
@@ -65,10 +66,10 @@ function destination(message: Message, now: number): Destination | undefined {
     return;
   }
   const web =
-    /^Booked! (.{2,260}) on (.{15,32}?)(?: for \$\d{1,4}(?:\.\d\d)? (CAD|USD))?(?: with (.{2,80}))?\. Confirmation #[\w-]{1,64}\.(?: Added to your calendar\.| I couldn’t verify the calendar entry\.)?$/u.exec(
+    /^Booked! (.{2,260}) on (.{15,32}?)(?: for \$\d{1,4}(?:\.\d\d)? (CAD|USD))?(?: with (.{2,80}))?\. Confirmation #([\w-]{1,64})\.(?: Added to your calendar\.| I couldn’t verify the calendar entry\.)?$/u.exec(
       message.text,
     );
-  if (!web) return;
+  if (!web || !bookingReference(web[5])) return;
   const [, label, when, currency, staff] = web;
   const venues = [
     ...salonVenues().map((v) => ({ ...v, service: 'haircut', staff: undefined })),

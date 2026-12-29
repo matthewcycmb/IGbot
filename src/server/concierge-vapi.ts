@@ -324,24 +324,42 @@ function readBack(text: string, { r, date, at }: Plan) {
 function outcome(data: unknown, plan: Plan): CallResult['status'] {
   const parsed = spoken.safeParse(data);
   if (!parsed.success) return 'uncertain';
-  const venue = parsed.data.filter((m) => m.role === 'user').map((m) => normalize(m.message));
+  const messages = parsed.data;
+  const venue = messages.filter((m) => m.role === 'user').map((m) => normalize(m.message));
   const last = venue.at(-1);
   if (!last) return 'uncertain';
   if (
     venue.some((m) =>
-      /\b(?:voicemail|leave a message|machine|transfer|fees?|charges?|deposit|card|payment|hold|wait ?list|instead|tentative|cancel\w*|wrong number|stop|don't consent)\b/.test(
+      /\b(?:voicemail|leave a message|machine|transfer\w*|fees?|charges?|deposit|card|payment|hold|wait[- ]?list|instead|tentative|cancel\w*|wrong number|stop|(?:don't|do not|can't|cannot) (?:consent|agree|continue|book|confirm)|not (?:available|confirmed|ok|okay))\b/.test(
         m,
       ),
     )
   )
     return 'uncertain';
-  if (venue.slice(0, -1).some((m) => /\b(?:confirmed|booked|reserved)\b/.test(m))) return 'uncertain';
+  if (venue.slice(0, -1).some((m) => /\b(?:confirmed|booked|reserved|no availability)\b/.test(m)))
+    return 'uncertain';
   if (
     /^(?:sorry )?(?:we(?:'re| are) fully booked|no availability|we have no availability|that (?:slot|time) is unavailable)$/.test(
       last,
     )
   )
     return 'unavailable';
+  // A read-back from a call with missing disclosure, a wrong venue or no
+  // affirmative from the host is not an authenticated booking conversation.
+  const introText = (s: string) => normalize(s).replace(/\?$/, '');
+  const first = introText(assistant(plan).firstMessage);
+  const intro = messages.findIndex(
+    (m) => (m.role === 'assistant' || m.role === 'bot') && introText(m.message) === first,
+  );
+  if (intro < 0 || plan.at <= Date.now()) return 'uncertain';
+  const answers = messages.slice(intro + 1).filter((m) => m.role === 'user');
+  if (
+    answers.length < 2 ||
+    !/^(?:(?:yes|yeah|yep|sure|ok(?:ay)?|correct)(?: (?:go ahead|please continue|you can continue|that'?s (?:fine|right)|of course))?|go ahead|you can continue)$/.test(
+      normalize(answers[0].message),
+    )
+  )
+    return 'uncertain';
   return readBack(last, plan) ? 'confirmed' : 'uncertain';
 }
 

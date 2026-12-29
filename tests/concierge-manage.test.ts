@@ -148,12 +148,15 @@ test('relative reminders need a verified receipt, never repeat the guest or conf
   assert.equal(a?.dueAt, '2026-12-29T21:30:00.000Z');
   assert.equal(a?.task, 'your haircut at North Cuts');
   const b = bookingReminder('remind me a day before', receipt(byPhone));
+  for (const suffix of [' Added the start time to your calendar.', ' I couldn’t verify the calendar entry.'])
+    assert.deepEqual(bookingReminder('remind me a day before', receipt(byPhone + suffix)), b);
   assert.equal(b?.dueAt, '2026-12-29T02:30:00.000Z');
   assert.equal(b?.task, 'your table at Kosoo Robson');
   for (const last of [
     undefined,
     receipt(salon, { senderId: 'user' }),
     receipt('Not booked.'),
+    receipt(salon.replace('CUT-42', 'TBD')),
     receipt(salon, { privateForm: true }),
     receipt(salon, { at: '2026-12-24T23:00:00Z' }),
   ])

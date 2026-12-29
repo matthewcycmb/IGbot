@@ -10,6 +10,7 @@ import { type PhoneTools, phoneEnabled, whenCall } from './concierge-jobs';
 import { resolveRestaurant } from './reservation-directory';
 import { multipleBookings, suspicious } from './hugo-safety';
 import { nonTableRequest } from './concierge-routing';
+import type { SalonWindow } from './salon-types';
 
 export type PhonePlan = {
   destination: string;
@@ -114,6 +115,53 @@ export function phoneFollowUp(text: string, last: Message | undefined) {
 function question(d: SalonDraft, text: string, expect?: SalonDraft['expect']): SalonAnswer {
   return { draft: { ...d, expect, question: text }, text };
 }
+
+function requestedTime(plan: PhonePlan, window: SalonWindow, dinner: boolean) {
+  const start = Temporal.Instant.from(window.from).toZonedDateTimeISO(localZone(zone, window.from));
+  plan.date = start.toPlainDate().toString();
+  plan.time =
+    Date.parse(window.until) - Date.parse(window.from) <= 60000
+      ? start.toPlainTime().toString({ smallestUnit: 'minute' })
+      : undefined;
+  // Suggest one precise time inside the window for the caller to approve.
+  if (!plan.time && plan.service === 'restaurant' && dinner) {
+    const preferred = start.with({ hour: 19, minute: 30, second: 0, millisecond: 0 });
+    if (
+      preferred.epochMilliseconds >= start.epochMilliseconds &&
+      preferred.epochMilliseconds < Date.parse(window.until)
+    )
+      plan.time = '19:30';
+  }
+}
+
+// This transition is only reachable from availability discovery, before
+// contact collection or submission. A browser approval cannot approve a call.
+export function offerPhoneInstead(
+  d: SalonDraft,
+  plan: PhonePlan,
+  source: Message,
+  tools?: PhoneTools,
+): SalonAnswer | undefined {
+  if (!phoneEnabled(tools) || !d.window || d.offer || d.delivery || d.contact || d.checkCalendar) return;
+  requestedTime(plan, d.window, true);
+  const answer = phoneTurn(
+    plan,
+    '',
+    source,
+    [],
+    {
+      kind: 'haircut',
+      timeZone: zone,
+      window: d.window,
+      saved: d.saved && { ...d.saved, phone: false },
+      addCalendar: d.addCalendar,
+    },
+    tools,
+  );
+  if (!answer.draft) return;
+  const text = 'I couldn’t verify this online. ' + answer.text;
+  return { text, draft: { ...answer.draft, question: text } };
+}
 export function phoneTurn(
   plan: PhonePlan,
   text: string,
@@ -174,19 +222,11 @@ export function phoneTurn(
       .replace(/\b1128 robson\b/i, 'Robson')
       .replace(/\btomorrow night\b/i, 'tomorrow evening');
     const turn = parseSalonTurn(clean, source.at, zone, { window: d.window });
+    if (turn.checkCalendar) return { text: 'I can’t check your calendar for a phone booking. No call made.' };
+    if (turn.addCalendar !== undefined) d.addCalendar = turn.addCalendar;
     if (turn.window) {
       d.window = turn.window;
-      const start = Temporal.Instant.from(d.window.from).toZonedDateTimeISO(localZone(zone, d.window.from));
-      plan.date = start.toPlainDate().toString();
-      plan.time =
-        Date.parse(d.window.until) - Date.parse(d.window.from) <= 60000
-          ? start.toPlainTime().toString({ smallestUnit: 'minute' })
-          : undefined;
-      // Suggest one precise time and put it in the question for confirmation.
-      if (!plan.time && plan.service === 'restaurant' && /\b(?:tonight|evening|night|dinner)\b/i.test(text)) {
-        const preferred = start.with({ hour: 19, minute: 30, second: 0, millisecond: 0 });
-        if (Temporal.ZonedDateTime.compare(preferred, start) >= 0) plan.time = '19:30';
-      }
+      requestedTime(plan, d.window, /\b(?:tonight|evening|night|dinner)\b/i.test(text));
     } else if (turn.timeIssue || d.expect === 'confirm') {
       delete plan.time;
     }
@@ -222,6 +262,7 @@ export function phoneTurn(
       whenCall(slot) +
       '. Want me to call and book it' +
       (d.saved?.name ? ' under your saved name' : '') +
+      (d.addCalendar ? ' and add the start time to your calendar if confirmed' : '') +
       '?',
     'confirm',
   );

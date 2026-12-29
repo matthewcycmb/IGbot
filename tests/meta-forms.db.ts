@@ -307,6 +307,100 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     process.env.APP_ORIGIN = 'https://bot.example';
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
+  await t.test(
+    'ordered channel selection through signed DMs never repeats a submitted booking',
+    async (tc) => {
+      const api = {
+        ...shop,
+        square: { locationId: 'L', teamMemberId: 'A', serviceVariationId: 'V', noDeposit: true },
+      };
+      const web = {
+        ...shop,
+        id: 'browser',
+        service: 'haircut',
+        url: 'https://north.samplefixtures.ca/schedule',
+      };
+      process.env.HUGO_CONCIERGE = '1';
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([web]);
+      process.env.HUGO_VAPI_VENUES = JSON.stringify([
+        { place: 'North Cuts, Coquitlam', service: 'haircut', number: '+16045550141' },
+      ]);
+      browser.concierge = {
+        enabled: () => true,
+        start: async () => assert.fail('Unexpected phone call'),
+        check: async () => assert.fail('Unexpected phone poll'),
+      };
+      tc.after(() => {
+        delete browser.concierge;
+        delete process.env.HUGO_VAPI_VENUES;
+        delete process.env.HUGO_CONCIERGE_VENUES;
+        delete process.env.HUGO_CONCIERGE;
+      });
+      const question = 'hugo book me a haircut at North Cuts tomorrow at 3pm';
+      for (const mode of ['direct', 'browser', 'phone', 'link', 'uncertain', 'unavailable']) {
+        const { tools, queries, writes, calendars } = await reset();
+        await setup();
+        process.env.HUGO_SALON_VENUES = JSON.stringify([api]);
+        browser.concierge.enabled = () => mode !== 'link';
+        tools.find = async (venue, window) => {
+          queries.push(venue.id);
+          if (mode === 'phone' || mode === 'link' || (mode === 'browser' && venue.square))
+            throw Error('Offline discovery failure');
+          if (mode === 'unavailable') return [];
+          return [{ id: venue.id, start: window.from, priceCents: 3500 }];
+        };
+        tools.book = async (venue, slot, _contact, claim) => {
+          assert.equal(venue.id, slot.id);
+          assert(await claim());
+          writes.push(venue.id);
+          return mode === 'uncertain'
+            ? { status: 'uncertain' }
+            : { status: 'confirmed', reference: 'CHECK-71' };
+        };
+        const offer = await turn(question);
+        assert.deepEqual(
+          queries,
+          mode === 'direct' || mode === 'uncertain' ? ['one'] : ['one', 'browser'],
+          mode,
+        );
+        assert.deepEqual(writes, []);
+        if (mode === 'phone') {
+          assert.match(offer, /couldn’t verify this online.*3pm.*want me to call/i);
+          assert.match(await turn('cancel'), /cancel/i);
+        } else if (mode === 'link') {
+          assert.match(offer, /Nothing booked.*\nhttps:\/\/north\.samplefixtures\.ca\/schedule/);
+        } else if (mode === 'unavailable') {
+          assert.match(offer, /other day or time/i);
+          await turn('cancel');
+        } else {
+          assert.match(offer, /3pm.*works for u/i);
+          const result = await turn('yea');
+          if (mode === 'uncertain') {
+            assert.match(result, /before trying again/i);
+            assert.doesNotMatch(result, /call|https:|booked!|added/i);
+            assert.deepEqual(calendars, []);
+            // A fresh call request cannot rebook the time after the lost API receipt.
+            await db().query('DELETE FROM bot_provider_calls');
+            assert.match(await turn('call North Cuts for a haircut tomorrow at 3pm'), /want me to call/i);
+            assert.match(await turn('yea'), /already tried that time/i);
+          } else {
+            assert.match(result, /Booked!.*CHECK-71.*Added to your calendar/i);
+            assert.deepEqual(calendars, [shop.name]);
+          }
+          assert.deepEqual(writes, [mode === 'browser' ? 'browser' : 'one']);
+        }
+        assert.equal(
+          (
+            await db().query('SELECT 1 FROM bot_concierge_calls WHERE chat_id=$1', [
+              metaChatId(account, peer),
+            ])
+          ).rowCount,
+          0,
+        );
+        await noDraft();
+      }
+    },
+  );
   await t.test('a signed restaurant link needs a unique approved guest page and direct yes', async (tc) => {
     const url = 'https://bistro.samplefixtures.ca/reservations';
     const venue = { ...shop, id: 'guest', name: 'Cedar Bistro', service: 'restaurant', url };
@@ -519,7 +613,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       },
       check: async (request, id) => {
         assert.equal(id, 'call-123');
-        return { status: 'confirmed' };
+        return { status: 'confirmed', callId: id };
       },
     };
     assert.match(
@@ -577,6 +671,64 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       delete process.env.HUGO_VAPI_VENUES;
       delete process.env.HUGO_CONCIERGE;
     });
+    await calls.test(
+      'only an exact poll receipt can authorize a requested private calendar marker',
+      async () => {
+        for (const [name, mode] of [
+          ['Market Bistro', 'ok'],
+          ['Pine Bistro', 'wrong-id'],
+          ['Cedar House', 'early'],
+          ['River Bistro', 'calendar-failed'],
+          ['Lime Bistro', 'revoked'],
+        ]) {
+          const request = await begin(name);
+          let dials = 0,
+            polls = 0,
+            events = 0;
+          const tools: Tools = {
+            ...voice,
+            start: async () => {
+              dials++;
+              return { status: mode === 'early' ? 'confirmed' : 'pending', callId: 'voice-123' };
+            },
+            check: async (_, callId) => {
+              polls++;
+              return { status: 'confirmed', callId: mode === 'wrong-id' ? 'different' : callId };
+            },
+            add: async (actor, details, id, current) => {
+              events++;
+              assert.equal(actor, mac('reservation-actor', peer));
+              assert.equal(id, 'voice-123');
+              assert.equal(polls, 1);
+              assert.ok(await current());
+              assert.ok(!('name' in details) && !('phone' in details));
+              return mode === 'ok';
+            },
+          };
+          browser.concierge = tools;
+          assert.match(await turn(request + ' and add it to my calendar'), /start time.*calendar/i);
+          assert.match(await turn('yes'), /call/i);
+          assert.ok(await processCall(tools));
+          assert.equal(events, 0);
+          if (mode !== 'early') {
+            if (mode === 'revoked') await setup({ ...profile, calendar: false });
+            await db().query("UPDATE bot_concierge_calls SET due_at=now() WHERE state='polling'");
+            assert.ok(await processCall(tools));
+          }
+          await deliver();
+          const reply = replies.at(-1)!;
+          if (mode === 'ok') assert.match(reply, /Got you a table.*Added the start time to your calendar/i);
+          else if (mode === 'calendar-failed' || mode === 'revoked')
+            assert.match(reply, /Got you a table.*couldn’t verify the calendar entry/i);
+          else assert.match(reply, /couldn’t verify a booking/i);
+          assert.deepEqual(
+            [dials, polls, events],
+            [1, Number(mode !== 'early'), Number(['ok', 'calendar-failed'].includes(mode))],
+          );
+          assert.equal(await processCall(tools), false);
+        }
+      },
+    );
     await calls.test('a disabled provider or STOP before dispatch prevents dialing', async () => {
       const request = await begin('Harbour Bistro');
       browser.concierge = { ...voice, enabled: () => false };
@@ -910,6 +1062,30 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       assert.deepEqual(calendars, [second.name]);
       assert.deepEqual(actors, Array(3).fill(mac('reservation-actor', peer)));
       await noDraft();
+    },
+  );
+  await t.test(
+    'missing reference or uncertainty after the claim blocks calendar writes and another checkout',
+    async () => {
+      for (const mode of ['placeholder', 'missing', 'stale', 'failed', 'no-claim']) {
+        const { tools, calendars } = await reset();
+        await setup();
+        tools.book = async (_, __, ___, claim) => {
+          if (mode !== 'no-claim') assert.ok(await claim());
+          if (mode === 'stale') return { status: 'unavailable' };
+          if (mode === 'failed') return { status: 'failed' };
+          return {
+            status: 'confirmed',
+            reference: mode === 'placeholder' ? 'TBD' : mode === 'missing' ? '' : 'CUT-42',
+          };
+        };
+        assert.match(await turn(start), /Works for u/i);
+        const reply = await turn('yes');
+        assert.match(reply, /couldn’t verify.*before trying again/i);
+        assert.doesNotMatch(reply, /https:|Booked!|calendar|confirmation #/i);
+        assert.deepEqual(calendars, []);
+        await noDraft();
+      }
     },
   );
   await t.test('calendar unavailable needs an explicit choice, never infers a free slot', async () => {

@@ -256,6 +256,9 @@ test('no false success or second booking on mismatched customer, pending receipt
   assert(!calls.some((c) => c.url.endsWith('/bookings')));
   customer.phone_number = contact.phone;
   const invalid = [
+    { booking: { ...booking, id: 'TBD' } },
+    { booking: { ...booking, id: 'PENDING' } },
+    { booking: { ...booking, id: '---' } },
     { booking: { ...booking, status: 'PENDING' } },
     { booking: { ...booking, customer_id: 'OTHER' } },
     { booking: { ...booking, start_at: window.from } },
@@ -267,4 +270,18 @@ test('no false success or second booking on mismatched customer, pending receipt
     assert.equal((await bookSquareSlot(venue, offer, contact, accept)).status, 'uncertain');
   }
   assert.equal(calls.filter((c) => c.url.endsWith('/bookings')).length, invalid.length);
+});
+
+test('Square honors a revocation between customer creation and the booking mutation', async (t) => {
+  const { calls } = setup(t);
+  const [offer] = await discover();
+  let checked = false;
+  const result = await bookSquareSlot(venue, offer, contact, accept, async () => {
+    checked = calls.at(-1)!.url.endsWith('/customers');
+    return false;
+  });
+  assert.equal(checked, true);
+  assert.equal(result.status, 'uncertain');
+  assert.equal(calls.filter((c) => c.url.endsWith('/customers')).length, 1);
+  assert.equal(calls.filter((c) => c.url.endsWith('/bookings')).length, 0);
 });

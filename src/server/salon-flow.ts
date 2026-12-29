@@ -1,9 +1,4 @@
-import {
-  conciergeReady,
-  findConciergeSlots,
-  bookConciergeSlot,
-  type ConciergeVenue,
-} from './concierge-browser';
+import { conciergeReady, findConciergeSlots, bookConciergeSlot } from './concierge-browser';
 import {
   merchants,
   merchantTurn,
@@ -13,13 +8,21 @@ import {
   type BrowserPlan,
 } from './concierge-routing';
 import { placesConfigured } from './concierge-places';
+import {
+  bookingTiers,
+  checkoutOptions,
+  isBrowserVenue as browserVenue,
+  phoneForVenue,
+} from './booking-dispatch';
+import { offerPhoneInstead } from './concierge-phone';
+import type { PhoneTools } from './concierge-jobs';
 import { isDeepStrictEqual } from 'node:util';
 import { localZone } from '../zone';
 import type { Message } from '../planner';
 import { areaReply, locationContext } from './bot-location';
 import { enforcementActive } from './enforcement';
-import { mac, seal } from './config';
-import { reserveBudget, type Thread } from './db';
+import { claimBooking } from './booking-claim';
+import type { Thread } from './db';
 import { reserveBrowserJobs } from './computer-use';
 import { salonVenues } from './salon-venues';
 import { parseSalonTurn } from './salon-language';
@@ -34,6 +37,7 @@ import {
   publicHaircutSlots,
 } from './salon-setmore';
 import { salonBusy, addSalonEvent } from './salon-calendar';
+import { bookingReference } from './salon-types';
 import type { SalonContact, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
 export type SalonTools = {
@@ -56,9 +60,6 @@ const providers: SalonTools = {
   add: addSalonEvent,
 };
 
-function browserVenue(v: SalonVenue): v is ConciergeVenue {
-  return 'service' in v;
-}
 function bookingTools(d: SalonDraft, injected?: SalonTools): SalonTools {
   return (
     injected ?? {
@@ -99,6 +100,7 @@ export type SalonDraft = {
   area?: string;
   barber?: string;
   nearby?: boolean;
+  onlineOnly?: boolean;
   checkCalendar?: boolean;
   skipCalendarPrompt?: boolean;
   addCalendar?: boolean;
@@ -117,6 +119,17 @@ function ask(d: SalonDraft, text: string, expect?: SalonDraft['expect']): SalonA
 function matches(a: string, b: string) {
   const key = (s: string) => s.normalize('NFKC').toLowerCase().replaceAll('’', "'").trim();
   return key(a) === key(b);
+}
+// merchantTurn strips the business name for date parsing. Don't let a
+// dangling "at" turn "at North Cuts in Coquitlam" into a stylist named
+// "in Coquitlam", or hide a real preference after the shop name.
+function merchantRequest(body: string) {
+  return body
+    .replace(/\s+/g, ' ')
+    .replace(/\b(at|with) , */gi, '$1 ')
+    .replace(/, *(?=in |near |around |close to |with |by )/gi, ' ')
+    .replace(/\b(?:at|with) (?=in |near |around |close to |with |by |for )/gi, '')
+    .replace(/\b(?:by|with) (?:the )?(?:(?:barber|stylist) )?/gi, 'with ');
 }
 function slotLabel({ venue, slot }: Offer) {
   const date = new Date(slot.start);
@@ -241,8 +254,11 @@ export function salonStep(
   injected?: SalonTools,
   setup?: Saved & { area?: string; calendar?: boolean },
   plan?: BrowserPlan,
+  phoneTools?: PhoneTools,
 ): SalonAnswer | Search {
   const d: SalonDraft = previous ?? { kind: 'haircut', timeZone };
+  if (/https?:|\b(?:website|online|web|no calls?|don['’]?t call|do not call)\b/i.test(text))
+    d.onlineOnly = true;
   if (plan) d.browserPlan = plan;
   const merchant = d.browserPlan
     ? merchants().find((v) => v.id === d.browserPlan!.venueId && v.service === d.browserPlan!.service)
@@ -261,11 +277,32 @@ export function salonStep(
     d.saved = { revision: setup.revision, name: setup.name, phone: setup.phone };
     d.addCalendar = (!merchant || /^haircut$/i.test(merchant.service)) && setup.calendar;
   }
-  const turn = parseSalonTurn(requested?.body ?? text, source.at, d.timeZone, {
+  const body = plan && requested ? merchantRequest(requested.body) : (requested?.body ?? text);
+  const turn = parseSalonTurn(body, source.at, d.timeZone, {
     expect: d.expect,
     window: d.window ?? d.previousWindow,
   });
   if (merchant) {
+    if (plan) {
+      // Never let a time clarification discard an unparsed place or staff
+      // constraint and then resume with the configured defaults.
+      if (turn.timeIssue && /\b(?:in|near|around|with|by|close to) \p{L}/iu.test(body))
+        return { text: 'Can you resend the place, who you want, and the day and time together?' };
+      const named = /\bwith /i.test(body);
+      const area = turn.area ?? (!named && turn.barber && areaReply(turn.barber));
+      if (area && !matches(area, merchant.area))
+        return {
+          text: 'I only have ' + merchant.name + ' in ' + merchant.area + '. Have a link for your location?',
+        };
+      if (
+        turn.barber &&
+        (named || (!matches(turn.barber, merchant.area) && !matches(turn.barber, merchant.name))) &&
+        !(merchant.staff && matches(turn.barber, merchant.staff))
+      )
+        return {
+          text: 'I can’t verify that person at ' + merchant.name + '. Do you have their booking link?',
+        };
+    }
     if (
       !plan &&
       (turn.nearby ||
@@ -358,7 +395,8 @@ export function salonStep(
     // Every concierge quote and any use of saved details requires a
     // direct affirmative. Legacy salon guests can still confirm by
     // supplying the requested details in response to the quote.
-    const needsYes = isGuestShop(d.offer.venue) || d.browserPlan || d.saved?.name || d.saved?.phone;
+    const needsYes =
+      isGuestShop(d.offer.venue) || d.offer.venue.square || d.browserPlan || d.saved?.name || d.saved?.phone;
     if (needsYes ? !turn.confirm : !d.contact?.name || !d.contact.phone || (!turn.phone && !turn.name))
       return contactPrompt(d);
     const last = recent.at(-1);
@@ -376,11 +414,12 @@ export function salonStep(
 
   const tools = bookingTools(d, injected);
   const matchesArea: SalonVenue[] = merchant
-    ? [merchant]
+    ? checkoutOptions(merchant)
     : [...salonVenues(), ...merchants().filter((v) => /^haircut$/i.test(v.service))].filter(
         (v) => (!d.area || matches(v.area, d.area)) && (!d.barber || matches(v.name, d.barber)),
       );
-  if (!d.area && matchesArea.length > 1) return ask(d, 'Which neighbourhood is that shop in?', 'area');
+  if (!d.area && new Set(matchesArea.map((v) => v.area.toLowerCase())).size > 1)
+    return ask(d, 'Which neighbourhood is that shop in?', 'area');
   if (
     !matchesArea.length &&
     process.env.HUGO_WEB_ENABLED === '1' &&
@@ -409,8 +448,20 @@ export function salonStep(
       };
     return handoff(d);
   }
-  const venues = matchesArea.filter((v) => v === publicShop || tools.ready(v)).slice(0, 2);
-  if (!venues.length) return handoff(d, matchesArea[0]);
+  const primary = merchant ?? matchesArea[0];
+  const alternate = () => {
+    // Only a uniquely named, reviewed business is eligible for a call.
+    // Never convert a nearby search or a website-only request into a call.
+    const phone =
+      d.barber &&
+      primary !== publicShop &&
+      process.env.HUGO_CONCIERGE === '1' &&
+      !d.onlineOnly &&
+      phoneForVenue(primary, d.browserPlan?.party);
+    return (phone && offerPhoneInstead(d, phone, source, phoneTools)) || handoff(d, primary);
+  };
+  const venues = matchesArea.filter((v) => v === publicShop || tools.ready(v));
+  if (!venues.length) return alternate();
   if (!venues.every((v) => v.timeZone === venues[0].timeZone))
     return ask(d, 'Which shop should I check?', 'preference');
   if (d.timeZone !== venues[0].timeZone) {
@@ -419,7 +470,7 @@ export function salonStep(
     return ask(d, 'What day and time works in ' + venues[0].area + ' local time?');
   }
   const window = d.window;
-  return { search: () => findOffer(thread, actor, d, venues, window, tools) };
+  return { search: () => findOffer(thread, actor, d, venues, window, tools, alternate) };
 }
 
 // The inbox lease covers read-only discovery. No thread lock, database client,
@@ -431,53 +482,67 @@ async function findOffer(
   venues: SalonVenue[],
   window: SalonWindow,
   tools: SalonTools,
+  alternate: () => SalonAnswer,
 ): Promise<SalonAnswer> {
-  const allowed = venues.slice(0, await reserveBrowserJobs(thread, actor, venues.length));
-  if (!allowed.length && venues[0] === publicShop) return handoff(d, publicShop);
-  if (!allowed.length) return { text: 'I’ve hit my booking search limit for now. Try again in an hour.' };
-  const tail = Math.max(...allowed.map((v) => v.durationMinutes)) * 60000;
-  const [busy, results] = await Promise.all([
-    d.checkCalendar
-      ? tools
-          .busy(actor, { from: window.from, until: new Date(Date.parse(window.until) + tail).toISOString() })
-          .catch(() => undefined)
-      : [],
-    Promise.allSettled(
-      allowed.map(async (venue) => ({
-        venue,
-        slots: venue === publicShop ? await tools.publicSlots!(window) : await tools.find(venue, window),
-      })),
-    ),
-  ]);
-  if (!busy)
-    return ask(
-      { ...d, skipCalendarPrompt: true },
-      'I couldn’t check your calendar. Want me to look without it?',
-      undefined,
-    );
   const offers: Offer[] = [];
-  for (const result of results) {
-    if (result.status !== 'fulfilled') continue;
-    const { venue, slots } = result.value;
-    for (const slot of slots) {
-      const start = Date.parse(slot.start);
-      const end = start + venue.durationMinutes * 60000;
-      if (
-        !Number.isInteger(slot.priceCents) ||
-        (slot.priceCents < 100 && !(browserVenue(venue) && slot.priceCents === 0)) ||
-        slot.priceCents > 100000 ||
-        !(start >= Date.parse(window.from) && start < Date.parse(window.until) && start > Date.now()) ||
-        busy.some((b) => Date.parse(b.from) < end && Date.parse(b.until) > start)
-      )
-        continue;
-      offers.push({ venue, slot });
+  let checked = false;
+  let busy: Awaited<ReturnType<SalonTools['busy']>>;
+  for (const tier of bookingTiers(venues)) {
+    const allowed = tier.slice(0, await reserveBrowserJobs(thread, actor, tier.length));
+    if (!allowed.length) {
+      if (checked) break;
+      // Do not turn a spent search quota into an outbound call.
+      return handoff(d, venues[0]);
     }
+    const tail = Math.max(...venues.map((v) => v.durationMinutes)) * 60000;
+    const [calendar, results] = await Promise.all([
+      !busy && d.checkCalendar
+        ? tools
+            .busy(actor, {
+              from: window.from,
+              until: new Date(Date.parse(window.until) + tail).toISOString(),
+            })
+            .catch(() => undefined)
+        : (busy ?? []),
+      Promise.allSettled(
+        allowed.map(async (venue) => ({
+          venue,
+          slots: venue === publicShop ? await tools.publicSlots!(window) : await tools.find(venue, window),
+        })),
+      ),
+    ]);
+    if (!calendar)
+      return ask(
+        { ...d, skipCalendarPrompt: true },
+        'I couldn’t check your calendar. Want me to look without it?',
+        undefined,
+      );
+    busy = calendar;
+    for (const result of results) {
+      if (result.status !== 'fulfilled') continue;
+      checked = true;
+      const { venue, slots } = result.value;
+      for (const slot of slots) {
+        const start = Date.parse(slot.start);
+        const end = start + venue.durationMinutes * 60000;
+        if (
+          !Number.isInteger(slot.priceCents) ||
+          (slot.priceCents < 100 && !(browserVenue(venue) && slot.priceCents === 0)) ||
+          slot.priceCents > 100000 ||
+          !(start >= Date.parse(window.from) && start < Date.parse(window.until) && start > Date.now()) ||
+          busy.some((b) => Date.parse(b.from) < end && Date.parse(b.until) > start)
+        )
+          continue;
+        offers.push({ venue, slot });
+      }
+    }
+    if (offers.length) break;
   }
   offers.sort(
     (a, b) => Date.parse(a.slot.start) - Date.parse(b.slot.start) || a.slot.priceCents - b.slot.priceCents,
   );
   if (!offers.length) {
-    if (results.every((r) => r.status === 'rejected')) return handoff(d, allowed[0]);
+    if (!checked) return alternate();
     d.previousWindow = d.window;
     delete d.window;
     return ask(d, 'I couldn’t find an opening then. What other day or time works?');
@@ -499,6 +564,7 @@ async function findOffer(
   }
   d.offer = offers[0];
   const chosen = d.offer.venue;
+  if (!browserVenue(chosen)) delete d.browserPlan;
   if (browserVenue(chosen) && !d.browserPlan) d.browserPlan = { venueId: chosen.id, service: chosen.service };
   return contactPrompt(d);
 }
@@ -528,8 +594,12 @@ export async function finishSalonBooking(
   let attempted = false;
   let authorized = false;
   let duplicate = false;
+  let claimRequested = false;
+  const current = async () =>
+    validSalon(d, thread.id) && (await stillCurrent()) && !(await enforcementActive());
   const beforeSubmit = async () => {
-    if (attempted || !validSalon(d, thread.id)) return false;
+    if (claimRequested || !validSalon(d, thread.id)) return false;
+    claimRequested = true;
     if (d.checkCalendar) {
       const busy = await tools.busy(actor, {
         from: slot.start,
@@ -538,28 +608,9 @@ export async function finishSalonBooking(
       if (!busy || busy.length) return false;
     }
     if (!(await stillCurrent())) return false;
-    // Independent commit survives an interrupted delivery. Also deduplicate
-    // a new DM for the same person and time after a lost merchant receipt.
-    attempted = await reserveBudget('browser', async (c) => {
-      const key = 'salon:' + mac('salon-time', JSON.stringify([actor, Date.parse(slot.start)]));
-      const result = await c.query(
-        `INSERT INTO bot_booking_attempts(action_id,phase,actor_key,chat_key,source_key,slot)
-        SELECT $1,'submit',$2,$3,$4,$5 WHERE NOT EXISTS
-        (SELECT 1 FROM bot_booking_attempts WHERE source_key=$4 AND attempted_at>now()-interval '24 hours')
-        ON CONFLICT DO NOTHING`,
-        [
-          id,
-          actor,
-          mac('reservation-chat', thread.id),
-          key,
-          seal('booking-time:' + id, Date.parse(slot.start)),
-        ],
-      );
-      return result.rowCount === 1;
-    });
+    attempted = await claimBooking(id, actor, thread.id, slot.start);
     duplicate = !attempted;
-    authorized =
-      attempted && validSalon(d, thread.id) && (await stillCurrent()) && !(await enforcementActive());
+    authorized = attempted && (await current());
     return authorized;
   };
   try {
@@ -567,24 +618,26 @@ export async function finishSalonBooking(
     const guest = isGuestShop(venue);
     const receipt =
       guest && !injected
-        ? await bookSetmoreGuest(
-            slot,
-            contact,
-            beforeSubmit,
-            async () => validSalon(d, thread.id) && (await stillCurrent()) && !(await enforcementActive()),
-          )
-        : await tools.book(venue, slot, contact, beforeSubmit);
+        ? await bookSetmoreGuest(slot, contact, beforeSubmit, current)
+        : venue.square && !injected
+          ? await bookSquareSlot(venue, slot, contact, beforeSubmit, current)
+          : await tools.book(venue, slot, contact, beforeSubmit);
     if (duplicate || receipt.status === 'uncertain') return unknown;
-    if (guest && !attempted && receipt.status === 'failed' && (await stillCurrent())) {
-      return 'Setmore needs you to finish this one. Nothing booked.\n' + setmoreSlotURL(slot);
+    // Never invite a second checkout once the provider may have acted. A
+    // denied approval or failed calendar check must not trigger a redirect.
+    if (receipt.status !== 'confirmed') {
+      if (attempted) return unknown;
+      if (claimRequested || !(await current())) return stopped;
+      if (receipt.status === 'unavailable')
+        return 'That spot or price changed. Nothing booked. Send a new request or check here.\n' + venue.url;
+      return guest
+        ? 'Setmore needs you to finish this one. Nothing booked.\n' + setmoreSlotURL(slot)
+        : 'I stopped before booking. You can finish directly here.\n' + venue.url;
     }
-    if (receipt.status === 'unavailable')
-      return 'That spot or price changed. Nothing booked. Send a new request or check here.\n' + venue.url;
-    if (receipt.status !== 'confirmed') return stopped;
-    if (!authorized || !/^[A-Za-z0-9_-]{1,64}$/.test(receipt.reference)) return unknown;
+    if (!authorized || !bookingReference(receipt.reference)) return unknown;
     const calendar = d.addCalendar
-      ? (await stillCurrent().catch(() => false)) &&
-        (await tools.add(actor, venue, slot, id).catch(() => false))
+      ? (await current().catch(() => false)) &&
+        (await tools.add(actor, venue, slot, id, current).catch(() => false))
         ? ' Added to your calendar.'
         : ' I couldn’t verify the calendar entry.'
       : '';

@@ -6,6 +6,7 @@ import { localZone } from '../zone';
 import { documentHtml } from './public-document';
 import { validFormValue } from './request-form';
 import { salonVenues } from './salon-venues';
+import { bookingReference } from './salon-types';
 import { tableBrowser } from './table-browser';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
@@ -345,7 +346,7 @@ export async function bookSalonSlot(
     const code = /<output>([a-zA-Z0-9_-]{1,64})<\/output>/.exec(receipt)?.[1];
     if (
       !approval.dispatched ||
-      !code ||
+      !bookingReference(code) ||
       receipt.trim() !==
         '<h1>Confirmed ' + Object.values(fields).join(' ') + '</h1><output>' + code + '</output>'
     )

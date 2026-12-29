@@ -70,7 +70,7 @@ function fake(t: TestContext) {
     throw Error('Unexpected endpoint');
   });
   async function poll(input: ConciergeCall, changes: object = {}, turns: object[] = [host(readback)]) {
-    const { name, phoneNumberId, customer } = posts.at(-1)!;
+    const { name, phoneNumberId, customer, assistant } = posts.at(-1)!;
     responses.call = () =>
       Response.json({
         id: callId,
@@ -79,7 +79,7 @@ function fake(t: TestContext) {
         phoneNumberId,
         customer,
         ...end,
-        artifact: { messages: [bot('Hi, I am Hugo, an AI assistant.'), host('Yes, go ahead.'), ...turns] },
+        artifact: { messages: [bot(assistant.firstMessage), host('Yes, go ahead.'), ...turns] },
         analysis: { summary: readback, successEvaluation: true },
         ...changes,
       });
@@ -228,6 +228,29 @@ test('one-person service is bound to the configured venue and exact service', as
     );
     assert.equal((await poll(input, {}, [host(readback.replace('for 2', 'for 1'))])).status, 'uncertain');
   }
+});
+
+test('a readback needs an earlier disclosure for this business and permission to proceed', async (t) => {
+  const { poll, posts } = fake(t);
+  await startVapiCall(order, true);
+  const intro = posts[0].assistant.firstMessage;
+  const yes = host('Yes, go ahead.');
+  for (const prefix of [
+    [],
+    [yes],
+    [bot(intro)],
+    [bot(intro.replace(order.place, 'Other Shop')), yes],
+    [bot('Hi, I am Hugo.'), yes],
+    [yes, bot(intro)],
+    [bot(intro), host('No, do not continue.')],
+    [bot(intro), yes, host('I do not consent.')],
+    [bot(intro), yes, host('No availability.')],
+  ]) {
+    const reply = await poll(order, { artifact: { messages: [...prefix, host(readback)] } });
+    assert.equal(reply.status, 'uncertain');
+  }
+  assert.equal((await poll(order, {}, [host('No availability.')])).status, 'unavailable');
+  assert.equal(posts.length, 1);
 });
 
 test('disable during preflight prevents calling and ambiguous POST or polling never redials', async (t) => {

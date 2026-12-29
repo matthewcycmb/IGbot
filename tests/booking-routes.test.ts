@@ -151,6 +151,17 @@ function inbox(group = false, voice = false) {
     },
   };
 }
+test('private DM routes use public checkout links or read-only discovery without submitting', async () => {
+  const movie = 'hugo get me movie tickets at Cineplex Coquitlam';
+  const zip = 'hugo find pizza for pickup in 10001';
+  process.env.HUGO_MEALME_SEARCH = '1';
+  process.env.MEALME_API_KEY = 'fixture';
+  assert.match((await inbox().turn(movie))!, /cineplex\.com\/theatre\//);
+  assert.match((await inbox().turn('hugo find barbers on Fresha in Coquitlam'))!, /fresha\.com\/lp\//);
+  assert.equal(await inbox().turn(zip), 'SEARCH_QUEUED');
+  assert.doesNotMatch((await inbox(true).turn(movie)) ?? '', /cineplex\.com/);
+  assert.notEqual(await inbox(true).turn(zip), 'SEARCH_QUEUED');
+});
 test('takeout and delivery are not table reservations', async () => {
   for (const text of [
     'book dinner for pickup at Cedar Bistro for 4 tomorrow at 7pm',

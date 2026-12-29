@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { linkSalonCalendar } from '../scripts/link-salon-calendar.mjs';
-import { addSalonEvent, salonBusy, salonCalendarOwner } from '../src/server/salon-calendar';
+import { addPhoneEvent, addSalonEvent, salonBusy, salonCalendarOwner } from '../src/server/salon-calendar';
 import type { SalonVenue } from '../src/server/salon-types';
 
 const actor = 'A'.repeat(43),
@@ -208,6 +208,47 @@ test('uncertain or mismatched writes never claim success or repeat a write', asy
   for (mode of ['timeout', 'id', 'summary', 'status', 'start', 'end', 'visibility'])
     assert.equal(await book(), false);
   assert.equal(calls.length, 14);
+});
+
+test('a phone booking marks only the confirmed minute and rechecks authorization before each write', async (t) => {
+  const request = {
+    place: 'Cedar Bistro, Vancouver',
+    service: 'restaurant',
+    party: 3,
+    date: '2099-07-07',
+    time: '15:00',
+  };
+  let altered: object = {};
+  const calls = setup(t, ({ init, body }) => {
+    if (init.method === 'GET') return list;
+    return {
+      status: 201,
+      data: { ...body.body, kind: 'calendar#event', status: 'confirmed', ...altered },
+    };
+  });
+  const mark = (allowed: boolean) => addPhoneEvent(actor, request, 'call-123', async () => allowed);
+  assert.equal(await mark(false), false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(await mark(true), true);
+  const event = calls.at(-1)!.body.body;
+  assert.deepEqual(event, {
+    id: event.id,
+    summary: 'Table for 3 at Cedar Bistro, Vancouver (start time only)',
+    start: { dateTime: '2099-07-07T22:00:00.000Z', timeZone: 'America/Vancouver' },
+    end: { dateTime: '2099-07-07T22:01:00.000Z', timeZone: 'America/Vancouver' },
+    visibility: 'private',
+    transparency: 'transparent',
+  });
+  for (altered of [
+    { transparency: 'opaque' },
+    { attendees: [{ email: 'guest@example.com' }] },
+    { recurrence: ['RRULE:FREQ=DAILY'] },
+    { end: { dateTime: '2099-07-07T23:00:00.000Z' } },
+  ]) {
+    assert.equal(await mark(true), false);
+    assert.equal(calls.at(-1)!.body.body.id, event.id);
+  }
 });
 
 test('supervised setup opens a private hosted link locally for the same pseudonymous user', async (t) => {

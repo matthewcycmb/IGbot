@@ -1,16 +1,12 @@
-import { matchMerchantLink } from './concierge-link';
-import {
-  matchBrowserPlan,
-  placeSearch,
-  purchaseHandoff,
-  reviewedAddress,
-  type BrowserPlan,
-} from './concierge-routing';
+import { bookingRoute } from './booking-dispatch';
+import { providerHandoff } from './provider-handoff';
+import { mealMeSearch } from './mealme';
+import { placeSearch, purchaseHandoff, reviewedAddress, type BrowserPlan } from './concierge-routing';
 import { partnerRequest } from './concierge-partner';
 import { travelRequest } from './concierge-travel';
 import { scheduleChatReminder } from './chat-reminders';
 import { bookingReminder, manageBooking } from './concierge-manage';
-import { phoneFollowUp, phoneTurn, phoneIntent, type PhonePlan } from './concierge-phone';
+import { phoneFollowUp, phoneTurn, type PhonePlan } from './concierge-phone';
 import { queueCall } from './concierge-jobs';
 import { appointmentInstant, type Appointment } from './appointment-plan';
 import { randomUUID } from 'node:crypto';
@@ -317,7 +313,19 @@ export async function formTurn(
           },
           transport?.concierge,
         )
-      : salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon, setup, plan);
+      : salonStep(
+          t,
+          m,
+          text,
+          recent,
+          actor,
+          timeZone,
+          d,
+          transport?.salon,
+          setup,
+          plan,
+          transport?.concierge,
+        );
     const persist = async (client: PoolClient, answer: SalonAnswer): Promise<Reply> => {
       if (!answer.draft) {
         if (row) await remove(client, row.id);
@@ -503,16 +511,19 @@ export async function formTurn(
         ? scheduleChatReminder(c, t, m, { action: reminder }, timeZone, new Date().toISOString())
         : null;
     const follow =
-      reviewedAddress(text) ??
-      phoneFollowUp(text, context.at(-1)) ??
-      manageBooking(text, context) ??
-      purchaseHandoff(text);
+      reviewedAddress(text) ?? phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
     if (follow) return (await admit()) ? safeReply(follow) : null;
-    const plan = matchBrowserPlan(text) ?? matchMerchantLink(text);
-    if (plan) return (await admit()) ? haircut(undefined, undefined, plan) : null;
-    const phone = phoneIntent(text);
-    if (phone) return (await admit()) ? haircut(undefined, phone) : null;
-    const lookupJob = partnerRequest(text, m.at) ?? travelRequest(text, m.at) ?? placeSearch(text);
+    const route = bookingRoute(text);
+    if (route?.method === 'browser')
+      return (await admit()) ? haircut(undefined, undefined, route.plan) : null;
+    if (route?.method === 'phone') return (await admit()) ? haircut(undefined, route.phone) : null;
+    if (route?.method === 'salon') return (await admit()) ? haircut() : null;
+    const partner = mealMeSearch(text) ?? partnerRequest(text, m.at);
+    if (!partner) {
+      const handoff = providerHandoff(text) ?? purchaseHandoff(text);
+      if (handoff) return (await admit()) ? safeReply(handoff) : null;
+    }
+    const lookupJob = partner ?? travelRequest(text, m.at) ?? placeSearch(text);
     if (lookupJob) {
       if (!(await admit())) return null;
       return {
@@ -829,6 +840,7 @@ export async function checkedFormReply(
             peer: marker.sender,
             sources: row.sources,
             revision: d.saved?.revision,
+            addCalendar: d.addCalendar,
             request: { name: d.contact.name, party, date, time, place, service },
           },
           transport?.concierge,

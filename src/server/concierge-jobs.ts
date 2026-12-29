@@ -4,6 +4,9 @@ import { transaction, type Thread } from './db';
 import { enforcementActive } from './enforcement';
 import { isMetaChat, metaMode } from './meta-config';
 import { readPreferences } from './personal-setup';
+import { addPhoneEvent } from './salon-calendar';
+import { appointmentInstant } from './appointment-plan';
+import { claimBooking, bookingTimeKey } from './booking-claim';
 import { pendingFor } from './reconcile';
 import {
   voiceDestination,
@@ -14,14 +17,25 @@ import {
   type CallResult,
 } from './concierge-vapi';
 
-export type PhoneTools = { enabled: () => boolean; start: typeof startVapiCall; check: typeof checkVapiCall };
-const voice: PhoneTools = { enabled: vapiConfigured, start: startVapiCall, check: checkVapiCall };
+export type PhoneTools = {
+  enabled: () => boolean;
+  start: typeof startVapiCall;
+  check: typeof checkVapiCall;
+  add?: typeof addPhoneEvent;
+};
+const voice: PhoneTools = {
+  enabled: vapiConfigured,
+  start: startVapiCall,
+  check: checkVapiCall,
+  add: addPhoneEvent,
+};
 type Job = {
   destination: string;
   request: ConciergeCall;
   peer: string;
   actor: string;
   revision?: string;
+  addCalendar?: boolean;
   sources: string[];
   callId?: string;
 };
@@ -72,6 +86,17 @@ export async function queueCall(c: PoolClient, t: Thread, id: string, job: Job, 
     dest = mac('call-place', r.place);
   if (job.destination !== voiceDestination(r.place, r.service ?? 'restaurant'))
     return 'The venue details changed. I didn’t call.';
+  const start = appointmentInstant(r.date, r.time, 'America/Vancouver');
+  if (!start || Date.parse(start) <= Date.now()) return 'That time changed. I didn’t call.';
+  if (
+    (
+      await c.query(
+        "SELECT 1 FROM bot_booking_attempts WHERE source_key=$1 AND attempted_at>now()-interval '24 hours' LIMIT 1",
+        [bookingTimeKey(job.actor, start)],
+      )
+    ).rowCount
+  )
+    return 'I already tried that time. Please check with the venue before trying again.';
   const request = mac('call-request', JSON.stringify([job.actor, r.place, r.date, r.time]));
   await c.query('SELECT pg_advisory_xact_lock(723340, 8)');
   const added = await c.query(
@@ -178,14 +203,54 @@ export async function processCall(tools = voice) {
   if (starting && !valid) result = { status: 'unavailable' };
   else if (valid && !(await enforcementActive()) && Date.now() - +row.created_at < 360000) {
     try {
-      if (starting)
-        result = (await current())
-          ? await tools.start(job.request, true, current)
-          : { status: 'unavailable' };
-      else if (row.state === 'polling' && job.callId) result = await tools.check(job.request, job.callId);
+      if (starting) {
+        const start = appointmentInstant(job.request.date, job.request.time, 'America/Vancouver');
+        if (!start || !(await current())) result = { status: 'unavailable' };
+        else if (await claimBooking(row.id, job.actor, row.chat_id, start))
+          result = (await current())
+            ? await tools.start(job.request, true, current)
+            : { status: 'unavailable' };
+      } else if (row.state === 'polling' && job.callId) result = await tools.check(job.request, job.callId);
     } catch {
       result = { status: 'uncertain' };
     }
+  }
+  // Call creation is never proof of a booking. Only a poll of our previously
+  // persisted call may produce a verified receipt or a calendar entry.
+  if (
+    (result.status === 'confirmed' || (result.status === 'pending' && !starting)) &&
+    (row.state !== 'polling' || !job.callId || result.callId !== job.callId)
+  )
+    result = { status: 'uncertain' };
+  let calendar = '';
+  if (job.addCalendar && result.status === 'confirmed' && job.callId) {
+    const current = async () =>
+      phoneEnabled(tools) &&
+      job.destination === voiceDestination(job.request.place, job.request.service ?? 'restaurant') &&
+      !(await enforcementActive()) &&
+      (await transaction(async (c) => {
+        if (!(await validCall(c, row, job, false))) return false;
+        if ((await readPreferences(c, job.actor))?.revision !== job.revision) return false;
+        if ((await c.query(pendingFor('$1') + ' LIMIT 1', [row.chat_id])).rowCount) return false;
+        return !!(
+          await c.query(
+            `SELECT 1 FROM bot_concierge_calls WHERE id=$1 AND attempts=$2 AND state='polling'
+             AND payload IS NOT NULL AND due_at>clock_timestamp()
+             AND NOT EXISTS(SELECT 1 FROM message_marks WHERE chat_id=$3 AND recorded_at>$4 AND message_id<>$5)`,
+            [row.id, row.attempts + 1, row.chat_id, row.created_at, row.source],
+          )
+        ).rowCount;
+      }));
+    // Network work stays outside the queue lock. A replaced worker encounters
+    // the same deterministic event ID on replay, never a second booking.
+    const { service, party, place, date, time } = job.request;
+    const added =
+      tools.add &&
+      (await current().catch(() => false)) &&
+      (await tools
+        .add(job.actor, { service, party, place, date, time }, job.callId, current)
+        .catch(() => false));
+    calendar = added ? ' Added the start time to your calendar.' : ' I couldn’t verify the calendar entry.';
   }
   await transaction(async (c) => {
     const lock = await c.query(
@@ -212,7 +277,7 @@ export async function processCall(tools = voice) {
       quoteId: id,
       sourceAt: new Date().toISOString(),
       omitQuote: true,
-      text: receipt(job.request, result),
+      text: receipt(job.request, result) + calendar,
     };
     await c.query(
       `INSERT INTO deliveries(chat_id,plan_id,revision,kind,due_at,reply_body) VALUES ($1,$2,1,'reply',now(),$3) ON CONFLICT DO NOTHING`,
