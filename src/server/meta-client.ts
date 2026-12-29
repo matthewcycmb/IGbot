@@ -198,7 +198,8 @@ export function hasPrivateActionLink(text: string) {
       .normalize('NFKC')
       .replace(/\p{Cf}/gu, '');
   return (
-    /\/(?:cart(?:#[\w-]{16,}|\/c\/)|waitlist#[\w-]{43})/i.test(path) ||
+    /\/(?:cart(?:#[\w-]{16,}|\/c\/)|waitlist(?:\/live)?#[\w-]{43})/i.test(path) ||
+    /browserbase\.com\/devtools-fullscreen\/inspector\.html\?/i.test(path) ||
     /gosnappy\.io\/lineup\/?\?(?:[^\s#]*&)?(?:telephone|name)=/i.test(path)
   );
 }

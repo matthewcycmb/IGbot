@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
 import { chromium, type Route } from 'playwright';
 import { GET } from '../src/app/assist/route';
 import { POST } from '../src/app/api/assist/route';
 import { controlDb } from '../src/server/db';
-import { createHandoff, redeemHandoff, releaseHandoff } from '../src/server/web-agent-live';
+import {
+  createHandoff,
+  redeemHandoff,
+  releaseHandoff,
+  openSnappyLive,
+  snappyLiveAvailable,
+} from '../src/server/web-agent-live';
 
 const site = 'https://studio.ca/appointments';
 const root = 'https://hugo.example.org';
@@ -17,8 +25,16 @@ const frame =
   id +
   '/devtools/page/tab?debug=true';
 const api = 'https://api.browserbase.com/v1/sessions';
+const draft = {
+  url: 'https://gosnappy.io/lineup/?force=true&storeId=5065',
+  street: '2929 Barnet Hwy',
+  fingerprint: 'b'.repeat(64),
+  phone: '6045550100',
+  party: '5',
+  name: 'Sample Guest',
+};
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, snappy = false) {
   const old = process.env;
   process.env = {
     NODE_ENV: 'test',
@@ -35,6 +51,22 @@ function fixture(t: TestContext) {
   t.after(() => {
     process.env = old;
   });
+  const target = snappy ? draft.url : site;
+  if (snappy) {
+    process.env.HUGO_BIG_WAY_STORES = '5065';
+    delete process.env.HUGO_LIVE_VIEW_HOSTS;
+    // Keep this lifecycle suite independent of the separately tested DOM
+    // adapter. No page interaction here can access a real waitlist.
+    const mock = 'export const prepareSnappyLive = (page,...args) => page.prepare(...args)';
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL?.includes('web-agent-live.ts') && specifier.includes('snappy-browser'))
+          return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(mock) };
+        return next(specifier, context);
+      },
+    });
+    t.after(() => hooks.deregister());
+  }
   const rows = new Map<string, Buffer>();
   t.mock.method(controlDb(), 'query', async (sql: string, [key, value]: [string, Buffer]) => {
     assert.match(key, /^[\w-]{43}$/);
@@ -58,11 +90,21 @@ function fixture(t: TestContext) {
     connected: true,
     frame,
     redirected: false,
-    debugPage: site,
+    debugPage: target,
+    preparations: 0,
+    confirm: undefined as (() => Promise<void>) | undefined,
   };
   let route: (r: Route) => Promise<void>;
   const page = Object.assign(new EventEmitter(), {
     url: () => state.current,
+    prepare: async (values: typeof draft, current: () => Promise<boolean>, confirm: () => Promise<void>) => {
+      assert.deepEqual(values, draft);
+      assert.equal(state.current, 'about:blank');
+      assert(await current());
+      state.preparations++;
+      state.current = values.url;
+      state.confirm = confirm;
+    },
     goto: async (url: string) => {
       assert.equal(url, site);
       state.current = url;
@@ -96,7 +138,7 @@ function fixture(t: TestContext) {
       assert.equal(body.timeout, 120);
       assert.deepEqual(body.browserSettings, {
         viewport: { width: 390, height: 720 },
-        allowedDomains: ['studio.ca'],
+        allowedDomains: snappy ? ['gosnappy.io', 'www.google.com', 'www.gstatic.com'] : ['studio.ca'],
         logSession: false,
         recordSession: false,
         solveCaptchas: false,
@@ -138,6 +180,10 @@ function fixture(t: TestContext) {
     state,
     tasks,
     navigate,
+    start: (current: () => Promise<boolean>, values = draft, confirm = async () => {}) =>
+      openSnappyLive(values, current, confirm, (cb) => {
+        tasks.push(cb);
+      }),
     redeem: (key: string) =>
       redeemHandoff(key, (cb) => {
         tasks.push(cb);
@@ -153,6 +199,176 @@ async function invite() {
   assert.match(key, /^[\w-]{43}$/);
   return key;
 }
+
+test('private Snappy sessions require an enabled exact branch, secure configuration and live approval', async (t) => {
+  const { state, start, tasks, rows } = fixture(t, true);
+  assert.equal(snappyLiveAvailable(), true);
+  assert.equal(await createHandoff(draft.url), undefined);
+  const env = process.env;
+  for (const override of [
+    { HUGO_SNAPPY_LIVE: '0' },
+    { IGBOT_DIRECT_MESSAGES: '0' },
+    { HUGO_WEB_ENABLED: '0' },
+    { DEBUG: '1' },
+    { PWDEBUG: '1' },
+    { NODE_DEBUG: 'http' },
+    { NODE_TLS_REJECT_UNAUTHORIZED: '0' },
+    { APP_ORIGIN: 'http://localhost' },
+    { APP_ORIGIN: root + '/extra' },
+    { BROWSERBASE_API_KEY: '' },
+    { BROWSERBASE_PROJECT_ID: 'not-a-project' },
+  ]) {
+    process.env = { ...env, ...override };
+    assert.equal(snappyLiveAvailable(), false);
+    assert.equal(await start(async () => true), undefined);
+  }
+  process.env = env;
+  for (const change of [
+    { url: draft.url + '&name=guest' },
+    { url: site },
+    { url: draft.url.replace('5065', '2979'), street: '4300 Kingsway' },
+    { street: 'unverified' },
+    { party: '11' },
+    { party: '0' },
+    { fingerprint: 'missing' },
+    { phone: 'not a phone' },
+  ])
+    assert.equal(await start(async () => true, { ...draft, ...change }), undefined);
+  assert.equal(await start(async () => false), undefined);
+  assert.equal(
+    await start(async () => {
+      throw Error('offline');
+    }),
+    undefined,
+  );
+  assert.equal(state.started, 0);
+  assert.equal(rows.size, 0);
+  assert.equal(tasks.length, 0);
+});
+
+test('Snappy uses its own private page, no automatic confirmation and one-shot release', async (t) => {
+  const { state, start, rows, tasks } = fixture(t, true);
+  let confirmed = 0;
+  const result = await start(
+    async () => true,
+    draft,
+    async () => {
+      confirmed++;
+    },
+  );
+  assert.ok(result);
+  assert.deepEqual(Object.keys(result).sort(), ['frame', 'handle', 'remainingMs']);
+  assert.equal(state.preparations, 1);
+  assert.equal(confirmed, 0);
+  assert.equal(new URL(result.frame).searchParams.get('navbar'), 'false');
+  assert.ok(result.remainingMs > 0 && result.remainingMs <= 120000);
+  assert.equal(rows.size, 1);
+  assert.equal(tasks.length, 1);
+  for (const value of [draft.name, draft.phone, draft.fingerprint, draft.url]) {
+    assert.ok(!JSON.stringify(result).includes(value));
+    assert.ok(![...rows.values()][0].includes(value));
+  }
+  const waiting = tasks[0]();
+  await state.confirm!();
+  assert.equal(confirmed, 1);
+  await Promise.all([releaseHandoff(result.handle), releaseHandoff(result.handle)]);
+  await waiting;
+  assert.equal(state.released, 1);
+  assert.equal(state.connected, false);
+  assert.equal(rows.size, 0);
+});
+
+test('End releases the browser immediately but waits for the verified receipt to be saved', async (t) => {
+  const { state, start, tasks } = fixture(t, true);
+  let save!: () => void;
+  const saving = new Promise<void>((resolve) => {
+    save = resolve;
+  });
+  const result = await start(
+    async () => true,
+    draft,
+    () => saving,
+  );
+  assert.ok(result);
+  let ended = false;
+  const waiting = tasks[0]().then(() => {
+    ended = true;
+  });
+  const receipt = state.confirm!();
+  await releaseHandoff(result.handle);
+  await nextTurn();
+  assert.equal(state.released, 1);
+  assert.equal(state.connected, false);
+  assert.equal(ended, false);
+  save();
+  await Promise.all([receipt, waiting]);
+  assert.equal(ended, true);
+});
+
+test('private Snappy control is withdrawn on revocation while the session is open', async (t) => {
+  const { state, start, tasks, rows } = fixture(t, true);
+  let allowed = true;
+  assert.ok(await start(async () => allowed));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = tasks[0]();
+  await nextTurn();
+  assert(state.connected);
+  allowed = false;
+  t.mock.timers.tick(5000);
+  await pending;
+  assert.equal(rows.size, 0);
+  assert.equal(state.released, 1);
+  assert.equal(state.connected, false);
+});
+
+test('a stalled approval check cannot keep the Snappy page open', async (t) => {
+  const { state, start, tasks, rows } = fixture(t, true);
+  let stalled = false;
+  assert.ok(await start(async () => (stalled ? new Promise<boolean>(() => {}) : true)));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  stalled = true;
+  const pending = tasks[0]();
+  t.mock.timers.tick(3000);
+  await pending;
+  assert.equal(state.connected, false);
+  assert.equal(state.released, 1);
+  assert.equal(rows.size, 0);
+});
+
+test('the Snappy deadline is measured from session creation, independent of provider disconnect', async (t) => {
+  const { state, start, tasks, rows } = fixture(t, true);
+  const time = Date.now();
+  t.mock.method(Date, 'now', () => time);
+  const live = await start(async () => true);
+  assert.equal(live?.remainingMs, 120000);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = tasks[0]();
+  await nextTurn();
+  t.mock.timers.tick(120000);
+  await pending;
+  assert.equal(state.connected, false);
+  assert.equal(state.released, 1);
+  assert.equal(rows.size, 0);
+});
+
+test('no Snappy frame or fallback with details leaks on stale approval, changed page or foreign debugger', async (t) => {
+  const { state, start, rows, tasks } = fixture(t, true);
+  for (const change of [
+    { current: 'https://evil.example/' },
+    { debugPage: draft.url + '&telephone=' + draft.phone },
+    { frame: frame.replace(id, projectId) },
+    { frame: frame.replace('www.browserbase.com', 'evil.example') },
+    {},
+  ]) {
+    Object.assign(state, { current: 'about:blank', debugPage: draft.url, connected: true, frame }, change);
+    let count = 0;
+    assert.equal(await start(async () => Object.keys(change).length > 0 || ++count <= 2), undefined);
+    assert.equal(state.connected, false);
+    assert.equal(state.released, state.started);
+    assert.equal(tasks.length, 0);
+    assert.equal(rows.size, 0);
+  }
+});
 
 test('only approved public destinations get invitations, previews do not open a browser', async (t) => {
   const { rows, state, redeem } = fixture(t);

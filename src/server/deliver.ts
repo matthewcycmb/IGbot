@@ -206,7 +206,7 @@ async function rememberSend(
     .filter((m) => Date.parse(m.at) > Date.now() - 86400000)
     .slice(-19);
   const prompt = text.replace(
-    /\n?https?:\/\/[^\s/]+\/(?:(?:reminder|assist|checkout|connect|cart)#[\w-]+|waitlist#[\w-]{43})/gi,
+    /\n?https?:\/\/[^\s/]+\/(?:(?:reminder|assist|checkout|connect|cart)#[\w-]+|waitlist(?:\/live)?#[\w-]{43})/gi,
     '',
   );
   recent.push({

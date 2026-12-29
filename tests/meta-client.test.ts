@@ -423,6 +423,8 @@ test('private waitlist links stay out of recovered Graph history in both directi
     link,
     wrapped,
     encodeURIComponent(wrapped),
+    encodeURIComponent(encodeURIComponent(link.replace('/waitlist#', '/waitlist/live#'))),
+    'https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=' + key,
     link.replace('waitlist', 'wait\u200blist'),
     '100% ' + link.replace('/waitlist#', '%2f%77aitlist%23'),
     encodeURIComponent(link.replace('waitlist', 'cart')),

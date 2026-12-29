@@ -15,7 +15,7 @@ function object(value: unknown): value is Reply {
 
 // Both IDs must originate in this submission. Only missing evidence can be
 // reconciled. A conflict must never be overwritten by a later lookup.
-function acknowledgment(
+export function acknowledgment(
   value: unknown,
   store: string,
   party: string,

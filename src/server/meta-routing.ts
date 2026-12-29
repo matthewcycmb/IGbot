@@ -270,7 +270,11 @@ export async function checkMetaRoute() {
   });
 }
 
-export async function metaRecipient(c: PoolClient, o: Owner, t: Thread) {
+export async function metaRecipient(
+  c: PoolClient,
+  o: Owner,
+  t: Pick<Thread, 'id' | 'is_group' | 'direct_peer' | 'started_at' | 'meta_recipient'>,
+) {
   if (!metaReady(o) || !t.meta_recipient || t.is_group) throw new MetaError('configuration');
   const id = open<string>(t.id, t.meta_recipient);
   if (

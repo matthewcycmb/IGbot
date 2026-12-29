@@ -1634,18 +1634,28 @@ export async function checkedFormReply(
       return clear('Snappy declined my request. You can open their waitlist directly 👇\n' + d.spec.url);
     if (status === 'challenge' || status === 'verification') {
       const transfer =
-        (await beforeFill()) && (await offerWaitlist(c, t, d.spec.url, d.values, source, marks.rows));
+        (await beforeFill()) &&
+        (await offerWaitlist(c, t, d.spec.url, d.values, source, marks.rows, d.fingerprint));
       const reason =
         status === 'challenge'
           ? 'Snappy didn’t accept my verification.'
           : 'Snappy couldn’t finish verification. I didn’t join the waitlist.';
+      if (transfer && transfer.live)
+        return clear(
+          'Snappy needs you to finish verification. I’ll fill in your details for ' +
+            d.values.partySize +
+            ' at ' +
+            d.spec.label +
+            '. Review them and tap Join.\n\nOpen private browser · 5 min 👇\n' +
+            transfer.url,
+        );
       return clear(
         transfer
           ? reason +
               ' Finish for ' +
               d.values.partySize +
               ' on your phone. Enter your last 4 digits, then tap Join on Snappy.\n\nPrivate prefill link · 5 min 👇\n' +
-              transfer
+              transfer.url
           : reason + ' You can finish here 👇\n' + d.spec.url,
       );
     }

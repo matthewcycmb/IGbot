@@ -8,7 +8,7 @@ import {
   type Attempt,
 } from '../../../server/personal-calendar';
 import { hasReceiptOffer, releaseReceipt, deliverConfirmation } from '../../../server/booking-receipts';
-import { transaction } from '../../../server/db';
+import { forgetWaitlistBrowser, transaction } from '../../../server/db';
 import {
   browserCode,
   readPreferences,
@@ -116,11 +116,11 @@ async function pairing(c: PoolClient, key: string, id?: string) {
     id,
   );
 }
-type Session = { actor_key: string; verified: boolean; link_attempt: Buffer | null };
+type Session = { chat_id: string; actor_key: string; verified: boolean; link_attempt: Buffer | null };
 async function session(c: PoolClient, key: string): Promise<Session | undefined> {
   return (
     await c.query<Session>(
-      `SELECT actor_key,verified,link_attempt FROM bot_setup_sessions s JOIN threads t ON t.id=s.chat_id
+      `SELECT s.chat_id,actor_key,verified,link_attempt FROM bot_setup_sessions s JOIN threads t ON t.id=s.chat_id
  WHERE s.browser_key=$1 AND s.expires_at>clock_timestamp() AND attempts<5 AND NOT t.muted AND NOT t.stopped AND
  t.selected AND t.bot_approved AND NOT t.is_group AND t.id LIKE 'meta:%' FOR UPDATE OF s`,
       [key],
@@ -266,6 +266,7 @@ async function remove(key: string, forget: boolean) {
     (await withProfile(key, async (c, s, p) => {
       if (p?.connection?.id !== prior.connection?.id) return send(invalid, 409);
       if (forget) {
+        await forgetWaitlistBrowser(c, s.chat_id);
         await c.query('DELETE FROM bot_customer_profiles WHERE actor_key=$1', [s.actor_key]);
         await c.query('DELETE FROM bot_setup_sessions WHERE actor_key=$1', [s.actor_key]);
         return send({ state: 'forgotten' }, 200, '');

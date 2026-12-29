@@ -6,6 +6,7 @@ import { tableBrowser } from './table-browser';
 import { createComputerChrome } from './computer-chrome';
 import { validFormValue, type FormValues } from './request-form';
 import { matchesNumber, snappyJoin as join, submitLineup } from './snappy-receipt';
+import { restrictSnappyLivePage } from './snappy-live-page';
 export { confirmedSnappyReceipt } from './snappy-receipt';
 
 type Preview = { fingerprint: string; waiting?: number };
@@ -196,6 +197,76 @@ function sameRequest(request: Request, id: string, approval: Approval, force: bo
   );
 }
 
+async function fillApproved(page: Page, approval: Approval) {
+  const form = page.locator('app-main form');
+  await form
+    .locator('button[type=button][aria-pressed]')
+    .nth(Number(approval.party) - 1)
+    .click();
+  await form.locator('input#name').fill(approval.name);
+  await form.locator('input#mobile').fill(approval.phone);
+}
+
+async function waitForAnchor(page: Page) {
+  // Initial about:blank can already have a body before the frame commits.
+  const iframe = await page.locator(`iframe[title="reCAPTCHA"][src^="${anchorURL}"]`).elementHandle();
+  const frame = await iframe.contentFrame();
+  check(frame);
+  await frame.waitForURL((value) => value.href.startsWith(anchorURL), { waitUntil: 'commit' });
+  await frame.locator('body').waitFor({ state: 'attached' });
+  return frame;
+}
+
+// This is an opt-in, customer-controlled session. Do not use submitLineup
+// or drive any verification controls or final action from this path.
+export async function prepareSnappyLive(
+  page: Page,
+  data: { url: string; street: string; fingerprint: string; name: string; phone: string; party: string },
+  current: () => Promise<boolean>,
+  onConfirmed: () => Promise<void>,
+): Promise<() => Promise<void>> {
+  try {
+    const { url, street, fingerprint, name, party } = data;
+    const location = branch(url, street);
+    const id = String(location[2]);
+    const phone = data.phone.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+    check(
+      page.url() === 'about:blank' &&
+        page.context().pages().length === 1 &&
+        /^[0-9a-f]{64}$/.test(fingerprint) &&
+        typeof party === 'string' &&
+        /^(?:[1-9]|10)$/.test(party) &&
+        Number(party) <= snappyPartyLimit(url) &&
+        validFormValue('name', name) &&
+        validFormValue('phone', data.phone) &&
+        /^[2-9]\d{2}[2-9]\d{6}$/.test(phone),
+    );
+    const approval = { fingerprint, party, phone, name };
+    const force = new URL(url).searchParams.get('force') === 'true';
+    page.setDefaultTimeout(6500);
+    const enableTap = await restrictSnappyLivePage(page, {
+      url,
+      id,
+      party,
+      read: (r) => publicGet(r, id),
+      verification,
+      matches: (r) => sameRequest(r, id, approval, force),
+      current: async () => branch(url, street)[2] === location[2] && (await current()),
+      onConfirmed,
+    });
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
+    check(response?.ok() && !response.request().redirectedFrom());
+    await waitForAnchor(page);
+    check((await review(page, url, location)).fingerprint === fingerprint && (await current()));
+    await fillApproved(page, approval);
+    check((await review(page, url, location, approval)).fingerprint === fingerprint);
+    return await enableTap();
+  } catch {
+    await page.close().catch(() => {});
+    throw Error('Waitlist handoff unavailable.');
+  }
+}
+
 async function session(url: string, street: string, approval?: Approval): Promise<Preview | Outcome> {
   const location = branch(url, street);
   const id = String(location[2]);
@@ -332,13 +403,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
     });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 9000 });
     phase = 'verification_frame';
-    // An iframe can already have a body while the initial about:blank
-    // document is still waiting on Google's response.
-    const iframe = await page.locator(`iframe[title="reCAPTCHA"][src^="${anchorURL}"]`).elementHandle();
-    const frame = await iframe.contentFrame();
-    check(frame);
-    await frame.waitForURL((value) => value.href.startsWith(anchorURL), { waitUntil: 'commit' });
-    await frame.locator('body').waitFor({ state: 'attached' });
+    const frame = await waitForAnchor(page);
     phase = 'form_review';
     const preview = await review(page, url, location);
     check(!blocked && verified && frame.url() === verified);
@@ -349,12 +414,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
     );
     phase = 'fill';
     const form = page.locator('app-main form');
-    await form
-      .locator('button[type=button][aria-pressed]')
-      .nth(Number(approval.party) - 1)
-      .click();
-    await form.locator('input#name').fill(approval.name);
-    await form.locator('input#mobile').fill(approval.phone);
+    await fillApproved(page, approval);
     check((await review(page, url, location, approval)).fingerprint === approval.fingerprint && !blocked);
     armed = true;
     phase = 'verification';

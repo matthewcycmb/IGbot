@@ -4,7 +4,13 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { format } from 'node:util';
 import { snappyPartyLimit } from '../src/server/big-way';
-import { confirmedSnappyReceipt, inspectSnappy, submitSnappy } from '../src/server/snappy-browser';
+import { createComputerChrome } from '../src/server/computer-chrome';
+import {
+  confirmedSnappyReceipt,
+  inspectSnappy,
+  prepareSnappyLive,
+  submitSnappy,
+} from '../src/server/snappy-browser';
 
 const url = 'https://gosnappy.io/lineup/?force=true&storeId=5065';
 const street = '2929 Barnet Hwy';
@@ -461,5 +467,246 @@ test(
         assert.equal(posts.length, before + 1);
       },
     );
+  },
+);
+
+// This host is never contacted. Chrome has DNS disabled, the context is
+// offline, fixture routes answer all allowed requests and Node fetch is mocked.
+test(
+  'offline Snappy Live View allows one reviewed customer action',
+  {
+    skip:
+      !['/Applications/Google Chrome.app', '/opt/google/chrome/chrome'].some((p) => existsSync(p)) ||
+      !!process.env.DEBUG,
+  },
+  async (t) => {
+    const old = { ...process.env };
+    const settings = { HUGO_WEB_ENABLED: '1', HUGO_CLOUD: '0', HUGO_BIG_WAY_STORES: '5065' };
+    Object.assign(process.env, settings);
+    t.after(() => {
+      for (const key of Object.keys(settings)) {
+        if (old[key] === undefined) delete process.env[key];
+        else process.env[key] = old[key];
+      }
+    });
+    const frame = 'https://www.google.com/recaptcha/api2/anchor?fixture';
+    const challenge = 'https://www.google.com/recaptcha/api2/bframe?fixture';
+    const nodeReads: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (target: string) => {
+      nodeReads.push(target);
+      if (target !== url && target !== frame) throw Error('offline');
+      return new Response(target === url ? fixture : '<body>offline</body>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    });
+    const { fingerprint } = await inspectSnappy(url, street);
+    const data = { url, street, fingerprint, name: values.name, phone: '+16045550100', party: '5' };
+    const entry = { ...active, storeId: 5065, numberOfGuests: 5 };
+    const html =
+      formFixture +
+      `
+document.querySelector('form').onsubmit=async event=>{
+  event.preventDefault();
+  const body = JSON.stringify({
+    customerName:document.querySelector('#name').value, telephone:document.querySelector('#mobile').value,
+    numberOfGuests:Number(document.querySelector('[aria-pressed=true]').innerText),storeId:'5065',captchaToken:'fixture'
+  });
+  const headers = {storeid:'5065','app-name':'LA','content-type':'application/json'};
+  const send=()=>fetch('/v1/la/lineup',{method:'POST',headers,body}).catch(()=>null);
+  const responses = await Promise.all([send(),send()]);
+  for(const r of responses){
+    if(!r?.ok)continue;
+    const result=await r.json();
+    if(result.myUuId && window.showReceipt){
+      history.pushState(null,'','/lineup/success?storeId=5065&code='+result.myUuId+'&name=Jamie');
+      await fetch('/v1/la/lineup?uuid='+result.myUuId,{headers}).catch(()=>null);
+    }
+  }
+  document.body.dataset.done='yes';
+};
+</script></body></html>`;
+    const chrome = await createComputerChrome(false);
+    t.after(() => chrome.close());
+    const start = async (
+      options: {
+        html?: string;
+        current?: () => Promise<boolean>;
+        post?: unknown;
+        get?: unknown;
+        redirect?: boolean;
+        patch?: Partial<typeof data>;
+      } = {},
+    ) => {
+      const context = await chrome.browser.newContext({
+        offline: true,
+        serviceWorkers: 'block',
+        acceptDownloads: false,
+      });
+      const stats = { submitted: 0, lookups: 0, confirmed: 0, checks: 0, frames: 0, extra: [] as string[] };
+      await context.route('**/*', async (route, req) => {
+        const text = (body: string) => route.fulfill({ contentType: 'text/html', body });
+        if (req.url() === url && req.method() === 'GET') return text(options.html ?? html);
+        if (req.url() === frame || req.url() === challenge) {
+          stats.frames++;
+          return text('<body>offline</body>');
+        }
+        if (req.url() === joinUrl && req.method() === 'POST') {
+          stats.submitted++;
+          await delay(50);
+          if (options.redirect) return route.fulfill({ status: 307, headers: { location: '/v1/la/replay' } });
+          return route.fulfill({ json: options.post ?? entry });
+        }
+        if (req.url() === lookupUrl && req.method() === 'GET') {
+          stats.lookups++;
+          if (req.headers().referer?.includes('Jamie')) stats.extra.push('contact referrer');
+          return route.fulfill({ json: options.get ?? entry });
+        }
+        stats.extra.push(req.method() + ' ' + new URL(req.url()).pathname);
+        return route.abort();
+      });
+      const page = await context.newPage();
+      const ready = prepareSnappyLive(
+        page,
+        { ...data, ...options.patch },
+        async () => {
+          stats.checks++;
+          return options.current ? options.current() : true;
+        },
+        async () => {
+          stats.confirmed++;
+        },
+      );
+      const button = page.locator('button[type=submit]');
+      const tap = async () => {
+        await button.click();
+        await page.locator('body[data-done=yes]').waitFor({ state: 'attached', timeout: 1800 });
+        const finishObservations = await ready;
+        await finishObservations();
+      };
+      return { ready, page, stats, button, tap, close: () => context.close() };
+    };
+    await t.test(
+      'prefills only, blocks scripted clicks and unrelated requests, observes one verified receipt',
+      async () => {
+        const { page, button, ready, stats, tap, close } = await start();
+        await ready;
+        assert.equal(await page.locator('#mobile').inputValue(), '6045550100');
+        assert.equal(await page.locator('#name').inputValue(), data.name);
+        assert.equal(await page.locator('[aria-pressed=true]').innerText(), '5');
+        await button.evaluate((el) => (el as HTMLButtonElement).click());
+        await page.evaluate(async (src) => {
+          await fetch('/v1/la/lineup?uuid=fiction').catch(() => {});
+          await fetch('/v1/la/lineup', { method: 'DELETE' }).catch(() => {});
+          const frame = document.createElement('iframe');
+          frame.src = src;
+          document.body.append(frame);
+        }, challenge);
+        await page.frameLocator('iframe[src*="bframe"]').locator('body').waitFor({ state: 'attached' });
+        assert.deepEqual(stats, { submitted: 0, lookups: 0, confirmed: 0, checks: 1, frames: 2, extra: [] });
+        await tap();
+        assert.deepEqual(stats, { submitted: 1, lookups: 0, confirmed: 1, checks: 2, frames: 2, extra: [] });
+        await close();
+      },
+    );
+    await t.test(
+      'accepts the official status read only for this receipt and once across same-page navigation',
+      async () => {
+        for (const [post, get, count] of [
+          [entry, entry, 1],
+          [{ myLineupCode: 'A1', myUuId: 'fixture-123' }, entry, 1],
+          [{ myLineupCode: 'A1', myUuId: 'fixture-123' }, { ...entry, myLineupCode: 'B2' }, 0],
+        ] as const) {
+          const { ready, page, stats, tap, close } = await start({ post, get });
+          await ready;
+          await page.evaluate(() => {
+            Object.assign(window, { showReceipt: true });
+          });
+          await tap();
+          assert.equal(stats.submitted, 1);
+          assert.equal(stats.lookups, 1);
+          assert.equal(stats.confirmed, count);
+          assert.deepEqual(stats.extra, []);
+          await close();
+        }
+      },
+    );
+    await t.test('does not follow a 307 redirect or accept conflicting receipt data', async () => {
+      for (const options of [
+        { redirect: true },
+        { post: { ...entry, numberOfGuests: 7 } },
+        { post: { ...entry, status: 'CANCELLED' } },
+      ]) {
+        const { ready, page, stats, tap, close } = await start(options);
+        await ready;
+        const redirects: string[] = [];
+        page.on('request', (r) => {
+          if (r.redirectedFrom()) redirects.push(r.method());
+        });
+        await tap();
+        assert.deepEqual(redirects, []);
+        assert.equal(stats.submitted, 1);
+        assert.equal(stats.confirmed, 0);
+        await close();
+      }
+    });
+    await t.test(
+      'cancellation, forged field, unsolicited POST or changed terms cannot dispatch',
+      async () => {
+        let current = true;
+        for (const options of [
+          { current: async () => current },
+          {
+            html: html.replace("telephone:document.querySelector('#mobile').value", "telephone:'6045550199'"),
+          },
+          { html: html.replace("storeId:'5065'", "storeId:'2979'") },
+          { html: html.replace("captchaToken:'fixture'", "captchaToken:'fixture',extra:'x'") },
+        ]) {
+          const { ready, stats, tap, close } = await start(options);
+          await ready;
+          current = false;
+          await tap();
+          assert.equal(stats.submitted, 0);
+          assert.equal(stats.confirmed, 0);
+          await close();
+        }
+        const { ready, page, stats, close } = await start();
+        await ready;
+        await page.evaluate(() => document.querySelector('form')!.requestSubmit());
+        await page.locator('body[data-done=yes]').waitFor({ state: 'attached', timeout: 1800 });
+        assert.equal(stats.submitted, 0);
+        await close();
+      },
+    );
+    await t.test('rejects altered terms and unrelated navigation after prefill', async () => {
+      const { ready, page, stats, button, close } = await start();
+      await ready;
+      await page.locator('form p').evaluate((el) => {
+        el.textContent = 'New terms';
+      });
+      await button.click();
+      assert.equal(await page.locator('body').getAttribute('data-done'), null);
+      await assert.rejects(page.goto('https://other.invalid/'));
+      assert.equal(stats.submitted, 0);
+      assert.deepEqual(stats.extra, []);
+      await close();
+    });
+    await t.test(
+      'rejects stale fingerprint, wrong store, missing approval and incompatible forms',
+      async () => {
+        for (const options of [
+          { patch: { fingerprint: 'a'.repeat(64) } },
+          { patch: { url: burnaby } },
+          { patch: { phone: 'not a number' } },
+          { current: async () => false },
+          { html: html.replace('offers, and promotions', 'different terms') },
+        ]) {
+          const { ready, stats, close } = await start(options);
+          await assert.rejects(ready, /Waitlist handoff unavailable/);
+          assert.equal(stats.submitted, 0);
+          await close();
+        }
+      },
+    );
+    assert.deepEqual(nodeReads, [url, frame]);
   },
 );

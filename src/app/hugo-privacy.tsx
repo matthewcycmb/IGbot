@@ -70,7 +70,7 @@ export const hugoGuides: Record<string, Guide> = {
       ],
       [
         'Finishing a Big Way waitlist entry',
-        'If Snappy needs you to finish, Hugo may send a private link that expires in five minutes. An encrypted record holds your name, the first six digits of your mobile number, a check for the remaining digits, your branch and party size. Keep the link private. Enter the last four digits once to choose whether to prefill the form. Prefill puts your name and number in Snappy’s web address, which can appear in browser history and site logs. You can open a blank form instead. You decide whether to join on Snappy.',
+        'If Snappy needs you to finish, Hugo may send a private, single-use link that expires in five minutes. Keep it private. Hugo encrypts the waitlist details. If you choose Live View, Hugo fills your name, mobile number and party size in an isolated Browserbase session in the US for up to two minutes. You handle verification and decide whether to join. Hugo checks the resulting receipt. A verified setup session can skip the last four digits. If you choose to remember this browser after entering them, a cookie lets you skip that check for the same chat and number for up to 30 days. Remembering a new browser replaces the previous one. Clear site data on this browser or use the forget option in Hugo setup to remove access. If you choose direct prefill instead, Snappy’s web address includes your name and number and may appear in browser history and site logs. You can open a blank form instead.',
       ],
       [
         'Places and travel',

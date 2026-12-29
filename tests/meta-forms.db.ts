@@ -9,6 +9,10 @@ import { test } from 'node:test';
 import { GET as getPhoto } from '../src/app/api/hugo-confirmation/[file]/route';
 import { POST } from '../src/app/api/meta/route';
 import { POST as waitlistPost } from '../src/app/waitlist/route';
+import { POST as setupPost } from '../src/app/api/hugo-connect/route';
+import { POST as livePost } from '../src/app/api/waitlist/live/route';
+import { startWaitlist } from '../src/server/waitlist-live';
+import { offerWaitlist, takeWaitlist } from '../src/server/snappy-transfer';
 import { deliverConfirmation, queueConfirmation, recoverConfirmations } from '../src/server/booking-receipts';
 import { mac, open, seal } from '../src/server/config';
 import { controlDb, db, owner, transaction, type Thread } from '../src/server/db';
@@ -636,6 +640,203 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       assert.equal(attempts, 1);
     });
   }
+
+  await t.test(
+    'Live View · signed DM, paired devices, atomic admission and confirmed receipt only',
+    async (tc) => {
+      const prior = browser;
+      const priorEnv = process.env;
+      const beforePhotos = photos.length;
+      tc.after(() => {
+        browser = prior;
+        process.env = priorEnv;
+        photos.length = beforePhotos;
+      });
+      process.env = {
+        ...priorEnv,
+        APP_ORIGIN: 'https://bot.example',
+        BROWSERBASE_PROJECT_ID: randomUUID(),
+        BROWSERBASE_API_KEY: randomBytes(32).toString('hex'),
+        HUGO_PERSONAL_SETUP: '1',
+      };
+      const fingerprint = 'a'.repeat(64);
+      let attempts = 0;
+      browser = {
+        async inspectSnappy() {
+          return { fingerprint, waiting: 11 };
+        },
+        async submitSnappy() {
+          attempts++;
+          return 'challenge';
+        },
+      };
+      await db().query('DELETE FROM bot_provider_calls; DELETE FROM bot_web_budget');
+      peer = String(BigInt(peer) + 100n);
+      const chat = metaChatId(account, peer);
+      haveHistory = true;
+      replies.length = transcript.length = reads.length = 0;
+      await receive('live-start', 'hugo can you book a table at bigway coquitlam for 5 ppl?');
+      await deliver();
+      await receive('live-info', 'casey 6045550100');
+      await deliver();
+      const link = replies[1];
+      assert.match(link, /https:\/\/bot\.example\/waitlist\/live#[\w-]{43}$/);
+      assert.doesNotMatch(link, /casey|604555|0100|gosnappy|you’re on the waitlist/i);
+      const key = link.split('#')[1];
+      const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [chat])).rows[0];
+      assert(!JSON.stringify(history(thread)).includes(key));
+      const fields = { partySize: '5', name: 'casey', phone: '+16045550100' };
+      const url = 'https://gosnappy.io/lineup/?force=true&storeId=5065';
+      // Independent invitations to test different ways to redeem the same fixture.
+      const invite = (phone = fields.phone) =>
+        transaction(async (c) => {
+          const marks = (
+            await c.query(
+              "SELECT message_id,digest FROM message_marks WHERE chat_id=$1 AND message_id IN ('live-start','live-info')",
+              [chat],
+            )
+          ).rows;
+          const item = await offerWaitlist(
+            c,
+            thread,
+            url,
+            { ...fields, phone },
+            'live-info',
+            marks,
+            fingerprint,
+          );
+          assert(item?.live);
+          return item.url.split('#')[1];
+        });
+      const req = (body: unknown, origin = 'https://bot.example') =>
+        livePost(
+          new Request('https://bot.example/api/waitlist/live', {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        );
+      for (const response of [
+        await req({ key }, 'https://untrusted.example'),
+        await req({ key, remember: true }),
+        await req({ key, url }),
+        await req({ key, digits: '1', remember: false }),
+      ])
+        assert.equal(response.status, 410);
+      const initial = await req({ key });
+      assert.equal(initial.status, 200);
+      assert.deepEqual(await initial.json(), { state: 'verify' });
+      assert.match(initial.headers.get('cache-control')!, /no-store/);
+      assert(!initial.headers.has('set-cookie'));
+      const wrong = await invite();
+      assert.equal((await req({ key: wrong, digits: '9999', remember: false })).status, 410);
+      assert(!(await takeWaitlist(wrong, '0100')));
+      const bad = () => assert.fail('Unauthorized session launched');
+      const after = () => assert.fail('No real session should start');
+      let started = 0;
+      let stillCurrent!: () => Promise<boolean>;
+      let confirm!: () => Promise<void>;
+      const launch: NonNullable<Parameters<typeof startWaitlist>[3]> = async (data, current, receipt) => {
+        assert(await current());
+        assert.deepEqual(data, {
+          url,
+          name: 'casey',
+          street: '2929 Barnet Hwy',
+          phone: '6045550100',
+          party: '5',
+          fingerprint,
+        });
+        stillCurrent = current;
+        confirm = receipt;
+        started++;
+        return {
+          frame: 'https://www.browserbase.com/devtools-fullscreen/inspector.html?fixture',
+          handle: 'b'.repeat(43),
+          remainingMs: 97000,
+        };
+      };
+      const start = () => startWaitlist({ key, digits: '0100', remember: true }, '', after, launch);
+      const jobs = await Promise.all([start(), start()]);
+      assert.equal(started, 1);
+      const live = jobs.find(Boolean);
+      assert.equal(live?.body.state, 'ready');
+      assert.doesNotMatch(JSON.stringify(live?.body), /casey|604555|0100|gosnappy|fingerprint/);
+      assert.match(
+        live?.cookie ?? '',
+        /__Host-hugo-waitlist=.*Secure; HttpOnly; SameSite=Strict; Max-Age=2592000/,
+      );
+      const device = live!.cookie!.split(';')[0];
+      assert(!(await takeWaitlist(key, '0100')));
+      const newKey = await invite();
+      assert.equal((await startWaitlist({ key: newKey }, device + 'x', after, bad))?.body.state, 'verify');
+      const second = await startWaitlist({ key: newKey }, device, after, launch);
+      assert.equal(second?.body.state, 'ready');
+      const changed = await invite('+16045550101');
+      assert.equal((await startWaitlist({ key: changed }, device, after, bad))?.body.state, 'verify');
+      assert.equal((await takeWaitlist(changed, '0101'))?.party, 5);
+      const paired = randomBytes(32).toString('base64url');
+      const pairedCookie = '__Host-hugo-setup=' + paired;
+      const pairedKey = await invite();
+      await db().query(
+        `INSERT INTO bot_setup_sessions(actor_key,chat_id,browser_key,expires_at)
+       VALUES($1,$2,$3,now()+interval '5 minutes')`,
+        [mac('reservation-actor', peer), chat, mac('setup-session', paired)],
+      );
+      assert.equal((await startWaitlist({ key: pairedKey }, pairedCookie, after, bad))?.body.state, 'verify');
+      await db().query('UPDATE bot_setup_sessions SET verified=true WHERE chat_id=$1', [chat]);
+      assert.equal(
+        (await startWaitlist({ key: pairedKey }, pairedCookie, after, launch))?.body.state,
+        'ready',
+      );
+      const unavailable = await invite();
+      const fallback = await startWaitlist({ key: unavailable }, device, after, async () => undefined);
+      assert(fallback?.body.state === 'fallback');
+      assert(!(await startWaitlist({ key: unavailable }, device, after, bad)));
+      const native = fallback.body.nativeKey;
+      assert(!(await startWaitlist({ key: native }, device, after, bad)));
+      assert.equal((await takeWaitlist(native, '0100'))?.name, 'casey');
+      assert(!(await takeWaitlist(native, '0100')));
+      const forget = await setupPost(
+        new Request('https://bot.example/api/hugo-connect', {
+          method: 'POST',
+          headers: {
+            origin: 'https://bot.example',
+            'content-type': 'application/json',
+            cookie: pairedCookie,
+          },
+          body: JSON.stringify({ action: 'forget', tag: mac('setup-tab', mac('setup-session', paired)) }),
+        }),
+      );
+      assert.equal((await forget.json()).state, 'forgotten');
+      const forgotten = await invite();
+      assert.equal((await startWaitlist({ key: forgotten }, device, after, bad))?.body.state, 'verify');
+      // Revocation also closes the direct prefill route for this same invitation.
+      await db().query('INSERT INTO bot_meta_invalid(credential) SELECT meta_credential FROM organizer');
+      try {
+        assert(!(await stillCurrent()));
+        assert(!(await takeWaitlist(forgotten, '0100')));
+      } finally {
+        await db().query(
+          'DELETE FROM bot_meta_invalid WHERE credential=(SELECT meta_credential FROM organizer)',
+        );
+      }
+      await db().query('UPDATE threads SET support_paused=true WHERE id=$1', [chat]);
+      assert(!(await stillCurrent()));
+      await db().query('UPDATE threads SET support_paused=false WHERE id=$1', [chat]);
+      assert(await stillCurrent());
+      const photoCount = photos.length;
+      const receipts = async () =>
+        (await db().query('SELECT id FROM bot_booking_receipts WHERE chat_id=$1', [chat])).rowCount;
+      assert.equal(await receipts(), 0);
+      await confirm();
+      await confirm();
+      assert.equal(await receipts(), 1);
+      assert.equal(photos.length, photoCount + 1);
+      assert.equal(attempts, 1);
+      await db().query('UPDATE threads SET stopped=true WHERE id=$1', [chat]);
+      assert(!(await stillCurrent()));
+    },
+  );
 
   // Another peer. Unified Login may ignore user_id and return several chats.
   await db().query('DELETE FROM bot_provider_calls');

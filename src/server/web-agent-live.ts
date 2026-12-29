@@ -5,6 +5,9 @@ import { conciergeVenues } from './concierge-browser';
 import { bookingPageURL } from './booking-page';
 import { directMessages, mac, open, origin, seal, token } from './config';
 import { controlDb } from './db';
+import { enabledBranch } from './waitlist';
+import { snappyPartyLimit } from './big-way';
+import { validFormValue } from './request-form';
 
 const api = 'https://api.browserbase.com/v1/sessions';
 const seconds = 120;
@@ -23,8 +26,7 @@ function credentials(): Settings | undefined {
   if (key && /^[!-~]{16,512}$/.test(key) && project && id.safeParse(project).success) return { key, project };
 }
 
-function destination(raw: string) {
-  const site = bookingPageURL(raw);
+function secureBase() {
   const base = URL.parse(origin());
   if (
     !directMessages() ||
@@ -35,7 +37,17 @@ function destination(raw: string) {
     process.env.DEBUG ||
     process.env.NODE_DEBUG ||
     process.env.PWDEBUG ||
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' ||
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0'
+  )
+    return;
+  return base;
+}
+
+function destination(raw: string) {
+  const site = bookingPageURL(raw);
+  const base = secureBase();
+  if (
+    !base ||
     !site ||
     (site.href !== raw && site.href !== raw + '/') ||
     site.origin === base.origin ||
@@ -173,17 +185,95 @@ export async function releaseHandoff(raw: string) {
 // Free sessions end on CDP disconnect. Next's after() keeps the connection
 // open only until the user leaves or the provider timeout fires. The
 // independent Browserbase timeout also applies if the worker is interrupted.
-function hold(browser: Browser, until: number) {
+function hold(browser: Browser, until: number, current?: () => Promise<boolean>) {
   return new Promise<void>((resolve) => {
+    let check: ReturnType<typeof setTimeout> | undefined;
+    let ended = false;
     const finish = () => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(check);
       clearTimeout(timer);
       browser.off('disconnected', finish);
       resolve();
     };
     const timer = setTimeout(finish, Math.max(0, until - Date.now()));
     browser.once('disconnected', finish);
-    if (!browser.isConnected()) finish();
+    if (!browser.isConnected() || Date.now() >= until) return finish();
+    if (current) {
+      // Never overlap checks. A revocation, unavailable store or hung
+      // database read closes the session, even with time left on the clock.
+      const poll = async () => {
+        check = setTimeout(finish, 3000);
+        try {
+          if (!(await current())) return finish();
+          clearTimeout(check);
+          if (!ended) check = setTimeout(poll, 5000);
+        } catch {
+          finish();
+        }
+      };
+      void poll();
+    }
   });
+}
+
+const snappyHosts = ['gosnappy.io', 'www.google.com', 'www.gstatic.com'];
+type SnappyData = Parameters<typeof import('./snappy-browser').prepareSnappyLive>[1];
+type SnappySession = {
+  data: SnappyData;
+  current: () => Promise<boolean>;
+  onConfirmed: () => Promise<void>;
+};
+
+export function snappyLiveAvailable(): boolean {
+  const base = secureBase();
+  return (
+    !!base &&
+    !snappyHosts.includes(base.hostname) &&
+    process.env.HUGO_SNAPPY_LIVE !== '0' &&
+    !!credentials() &&
+    !!process.env.DATABASE_URL &&
+    (process.env.APP_SECRET?.length ?? 0) >= 32
+  );
+}
+
+// Only the waitlist redemption route may supply a verified, private draft.
+// Never copy these details into a generic /assist invitation or debug URL.
+export async function openSnappyLive(
+  draft: SnappyData,
+  current: () => Promise<boolean>,
+  onConfirmed: () => Promise<void>,
+  after: After,
+): Promise<{ frame: string; handle: string; remainingMs: number } | undefined> {
+  const config = credentials();
+  if (!config || !snappyLiveAvailable()) return;
+  try {
+    const data = { ...draft };
+    const branch = enabledBranch(data.url);
+    if (
+      !branch ||
+      branch[1] !== data.street ||
+      !/^[0-9a-f]{64}$/.test(data.fingerprint) ||
+      !validFormValue('name', data.name) ||
+      !validFormValue('phone', data.phone) ||
+      !/^1?[2-9]\d{2}[2-9]\d{6}$/.test(data.phone.replace(/\D/g, '')) ||
+      !validFormValue('partySize', data.party) ||
+      Number(data.party) > snappyPartyLimit(data.url)
+    )
+      return;
+    const valid = async () =>
+      snappyLiveAvailable() &&
+      credentials()?.project === config.project &&
+      enabledBranch(data.url) === branch &&
+      (await current());
+    if (!(await valid())) return;
+    const result = await launch(config, new URL(data.url), after, { data, current: valid, onConfirmed });
+    if (result?.frame) return { frame: result.frame, handle: result.handle, remainingMs: result.remainingMs };
+  } catch {
+    // Provider and page errors can contain invitation tokens or form values.
+    return;
+  }
 }
 
 export async function redeemHandoff(raw: string, after: After) {
@@ -192,8 +282,13 @@ export async function redeemHandoff(raw: string, after: After) {
   const url = await take('start', raw, config.project);
   const target = url && destination(url);
   if (!target) return;
+  return launch(config, target, after);
+}
+
+async function launch(config: Settings, target: URL, after: After, snappy?: SnappySession) {
   let session: string | undefined;
   let browser: Browser | undefined;
+  let provisional: string | undefined;
   const expires = Date.now() + seconds * 1000;
   try {
     const created = await request(config, '', {
@@ -204,7 +299,7 @@ export async function redeemHandoff(raw: string, after: After) {
       proxies: false,
       browserSettings: {
         viewport: { width: 390, height: 720 },
-        allowedDomains: [target.hostname],
+        allowedDomains: snappy ? snappyHosts : [target.hostname],
         recordSession: false,
         logSession: false,
         solveCaptchas: false,
@@ -242,53 +337,84 @@ export async function redeemHandoff(raw: string, after: After) {
       stopped = true;
       void remote.close().catch(() => {});
     };
-    // Browserbase's domain setting covers top-level navigation, including
-    // subdomains. Narrow the browser to this exact HTTPS origin too. No
-    // page content, submitted fields or keystrokes are read or forwarded.
     context.on('page', stop);
     context.on('serviceworker', stop);
     page.on('close', stop);
-    page.on('framenavigated', (frame) => {
-      const next = frame.url();
-      if (next !== 'about:blank' && URL.parse(next)?.origin !== target.origin) stop();
-    });
-    await context.routeWebSocket('**/*', (ws) => ws.close());
-    await context.route('**/*', (route) => {
-      const req = route.request();
-      const current = URL.parse(req.url());
-      const ok =
-        !stopped &&
-        current?.origin === target.origin &&
-        !current.username &&
-        !current.password &&
-        (handedOff ||
-          (req.method() === 'GET' && (!req.isNavigationRequest() || current.href === target.href)));
-      return (ok ? route.continue() : route.abort()).catch(stop);
-    });
-    const loaded = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: 10000 });
-    if (!loaded?.ok() || loaded.request().redirectedFrom() || page.url() !== target.href) throw Error();
+    const live = () => !stopped && remote.isConnected() && Date.now() < expires;
+    const current = snappy ? async () => live() && (await snappy.current()) && live() : undefined;
+    let confirmation: Promise<void> | undefined;
+    let finishObservations: (() => Promise<void>) | undefined;
+    if (snappy && current) {
+      // The dedicated guard owns every page route, including verification
+      // frames. The generic single-origin policy below remains unchanged.
+      const { prepareSnappyLive } = await import('./snappy-browser');
+      finishObservations = await prepareSnappyLive(
+        page,
+        snappy.data,
+        current,
+        () => (confirmation ??= snappy.onConfirmed()),
+      );
+      if (!live() || page.url() !== target.href) throw Error();
+    } else {
+      // Browserbase's domain setting covers top-level navigation, including
+      // subdomains. Narrow the browser to this exact HTTPS origin too. No
+      // page content, submitted fields or keystrokes are read or forwarded.
+      page.on('framenavigated', (frame) => {
+        const next = frame.url();
+        if (next !== 'about:blank' && URL.parse(next)?.origin !== target.origin) stop();
+      });
+      await context.routeWebSocket('**/*', (ws) => ws.close());
+      await context.route('**/*', (route) => {
+        const req = route.request();
+        const current = URL.parse(req.url());
+        const ok =
+          !stopped &&
+          current?.origin === target.origin &&
+          !current.username &&
+          !current.password &&
+          (handedOff ||
+            (req.method() === 'GET' && (!req.isNavigationRequest() || current.href === target.href)));
+        return (ok ? route.continue() : route.abort()).catch(stop);
+      });
+      const loaded = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: 10000 });
+      if (!loaded?.ok() || loaded.request().redirectedFrom() || page.url() !== target.href) throw Error();
+    }
     const debug = await request(config, '/' + session + '/debug?expiresIn=' + seconds);
     const pages = debug?.pages;
     if (!Array.isArray(pages) || pages.length !== 1 || pages[0]?.url !== target.href) throw Error();
     const frame = debugFrame(pages[0].debuggerFullscreenUrl, session, config);
     const handle = await issue('release', session, config.project);
+    if (snappy) provisional = handle;
     if (
+      (current && !(await current())) ||
       stopped ||
       !remote.isConnected() ||
       page.url() !== target.href ||
-      !destination(target.href) ||
+      (!snappy && !destination(target.href)) ||
       credentials()?.project !== config.project ||
       Date.now() >= expires
     )
       throw Error();
     handedOff = true;
     after(async () => {
-      await hold(remote, expires);
-      await Promise.allSettled([remote.close(), releaseHandoff(handle)]);
+      try {
+        await hold(remote, expires, current);
+      } finally {
+        if (snappy) stopped = true;
+        await Promise.allSettled([remote.close(), releaseHandoff(handle)]);
+        // End can race the receipt write. Release the browser first, but
+        // keep the invocation alive for any verified receipt already in flight.
+        await finishObservations?.();
+        await confirmation?.catch(() => {});
+      }
     });
     return { target: target.href, frame, handle, remainingMs: expires - Date.now() };
   } catch {
-    await Promise.allSettled([browser?.close(), session && release(config, session)]);
-    if (destination(target.href)) return { target: target.href };
+    await Promise.allSettled([
+      browser?.close(),
+      session && release(config, session),
+      provisional && take('release', provisional, config.project),
+    ]);
+    if (!snappy && destination(target.href)) return { target: target.href };
   }
 }

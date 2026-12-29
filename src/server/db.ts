@@ -1,7 +1,7 @@
 import { Pool, type PoolClient } from 'pg';
 import type { Plan } from '../planner';
 import { isMetaChat } from './meta-config';
-import { directMessages, scope } from './config';
+import { directMessages, mac, scope } from './config';
 
 const globalDb = globalThis as typeof globalThis & { igbotPool?: Pool; igbotControl?: Pool };
 function createPool(max: number) {
@@ -208,12 +208,17 @@ export async function retainStops(c: PoolClient) {
     WHERE e.stop_candidate=e.chat_id AND e.body IS NOT NULL AND t.bot_approved`);
   for (const { chat_id } of stops.rows) await mute(c, chat_id, true);
 }
+export async function forgetWaitlistBrowser(c: PoolClient, chat: string) {
+  if (isMetaChat(chat))
+    await c.query('DELETE FROM bot_live_handoffs WHERE token_key=$1', [mac('waitlist-device', chat)]);
+}
 export async function mute(c: PoolClient, id: string, stopped = false) {
   if (scope() === 'bot') {
     await c.query(
       "UPDATE bot_concierge_calls SET state='cancelled',payload=NULL WHERE chat_id=$1 AND payload IS NOT NULL",
       [id],
     );
+    await forgetWaitlistBrowser(c, id);
     await c.query('DELETE FROM bot_setup_sessions WHERE chat_id=$1', [id]);
     await c.query('DELETE FROM chat_tasks WHERE chat_id=$1', [id]);
   }
