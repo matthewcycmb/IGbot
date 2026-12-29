@@ -159,7 +159,10 @@ export async function addSalonEvent(
     const minutes = z.number().int().min(1).max(1440).parse(venue.durationMinutes);
     const end = start + 60000 * minutes;
     const summary =
-      'Haircut at ' +
+      ('service' in venue && typeof venue.service === 'string'
+        ? venue.service[0].toUpperCase() + venue.service.slice(1)
+        : 'Haircut') +
+      ' at ' +
       z
         .string()
         .trim()

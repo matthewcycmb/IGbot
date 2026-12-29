@@ -6,18 +6,35 @@ import { queueBrowserReview } from './bot-actions';
 import { computerRequest } from './computer-request';
 import { AmbiguousDestination, browseSite, siteReply } from './computer-web';
 
-// Use a short independent admission transaction, including across chat workers.
-// Count failed and declined jobs too. Keep only hour-lived keyed digests.
-export async function admitBrowser(c: PoolClient, thread: Thread, actor: string) {
+// Reserve before browser I/O so a failed chat transaction cannot refund work.
+// Only the short check and insert share the operator's spend lock. One job per
+// venue, including failures, up to the available actor, chat and account quota.
+export async function reserveBrowserJobs(thread: Pick<Thread, 'id'>, actor: string, requested: number) {
+  const limit = process.env.HUGO_WEB_HOURLY_LIMIT ?? '20';
+  if (!/^[1-9]\d{0,4}$/.test(limit) || Number(limit) > 10_000) return 0;
+  if (!actor || !thread.id || !Number.isInteger(requested) || requested < 1 || requested > 2) return 0;
   const keys = [mac('web-actor', actor), mac('web-thread', thread.id)];
-  const result = await c.query(
-    `INSERT INTO bot_web_budget(actor_key,chat_key)
-     SELECT $1::text,$2::text FROM bot_web_budget WHERE at>clock_timestamp()-interval '1 hour'
-     HAVING count(*)<20 AND count(*) FILTER (WHERE actor_key=$1)<3
-       AND count(*) FILTER (WHERE chat_key=$2)<8`,
-    keys,
-  );
-  return result.rowCount === 1;
+  return reserveBudget('browser', async (c) => {
+    const result = await c.query(
+      `WITH recent AS (
+         SELECT actor_key,chat_key FROM bot_web_budget
+         WHERE at>statement_timestamp()-interval '1 hour' LIMIT $3::int
+       ), capacity AS (
+         SELECT least($4::int, $3::int-count(*),
+            3-count(*) FILTER (WHERE actor_key=$1),
+            8-count(*) FILTER (WHERE chat_key=$2)) AS available
+         FROM recent
+       )
+       INSERT INTO bot_web_budget(actor_key,chat_key)
+       SELECT $1::text,$2::text FROM capacity CROSS JOIN LATERAL generate_series(1,available)`,
+      [...keys, Number(limit), requested],
+    );
+    return result.rowCount ?? 0;
+  });
+}
+
+export async function admitBrowser(thread: Thread, actor: string) {
+  return (await reserveBrowserJobs(thread, actor, 1)) === 1;
 }
 
 export async function computerReply(
@@ -48,7 +65,7 @@ export async function computerReply(
     return 'My browser isn’t connected right now. I haven’t opened anything.';
   if (task.needsApproval && !thread.is_group)
     return 'I can only visit supported public sites in DMs. Try “Find the Kitsilano menu on nuba.ca.”';
-  if (!(await reserveBudget('browser', (client) => admitBrowser(client, thread, actorKey))))
+  if (!(await admitBrowser(thread, actorKey)))
     return 'I’ve hit my browser limit for now. Try again in an hour.';
   if (task.needsApproval) return queueBrowserReview(c, thread, latest, task);
   try {

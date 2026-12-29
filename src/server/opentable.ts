@@ -68,39 +68,28 @@ async function json(
   return (await res.json()) as unknown;
 }
 
-export function createOpenTable(bind: typeof bindQuote, request?: string): ActionProvider | undefined {
+// Keep read-only availability independent of the operator's diner data.
+function provider() {
   const {
     OPENTABLE_CLIENT_ID: client,
     OPENTABLE_CLIENT_SECRET: secret,
     IGBOT_OPENTABLE_LIVE,
     IGBOT_OPENTABLE_RESTAURANTS,
-    IGBOT_OPENTABLE_DINER,
   } = process.env;
-  if (!client || !secret || !IGBOT_OPENTABLE_DINER || !IGBOT_OPENTABLE_RESTAURANTS) return;
-  let guest: z.infer<typeof diner>, restaurants: z.infer<typeof places>;
+  if (!client || !secret || !IGBOT_OPENTABLE_RESTAURANTS) return;
+  let restaurants: z.infer<typeof places>;
   try {
-    guest = diner.parse(JSON.parse(IGBOT_OPENTABLE_DINER));
     restaurants = places.parse(JSON.parse(IGBOT_OPENTABLE_RESTAURANTS));
     if (!Object.keys(restaurants).length) return;
   } catch {
     return;
   }
-  const exact =
-    /^([^·]+?) · ([1-9]\d?) (?:person|people|guests) · (\d{4}-\d{2}-\d{2}) at ((?:[01]\d|2[0-3]):(?:00|15|30|45))$/;
-  if (request && (!exact.test(request) || !Object.hasOwn(restaurants, request.split(' · ')[0]))) return;
   const test = IGBOT_OPENTABLE_LIVE !== '1';
   const base = test ? 'https://platform.otqa.com/v2' : 'https://platform.opentable.com/v2';
   const oauth = test ? 'https://oauth-pp.opentable.com' : 'https://oauth.opentable.com';
   const basic = 'Basic ' + Buffer.from(client + ':' + secret).toString('base64');
 
-  async function check(input: ActionRequest) {
-    const match = exact.exec(input.request);
-    if (input.kind !== 'restaurant' || !match) throw Error();
-    const [, name, count, day, time] = match;
-    if (!Object.hasOwn(restaurants, name) || !z.iso.date().safeParse(day).success) throw Error();
-    const rid = restaurants[name],
-      n = Number(count),
-      at = day + 'T' + time;
+  async function search(rid: number, count: string, at: string) {
     const token = await json(oauth + '/api/v2/oauth/token?grant_type=client_credentials', basic);
     const auth = 'Bearer ' + z.object({ access_token: z.string().min(1) }).parse(token).access_token;
     const params = new URLSearchParams({
@@ -110,29 +99,84 @@ export function createOpenTable(bind: typeof bindQuote, request?: string): Actio
       include_credit_card_results: 'false',
       include_experiences: 'false',
     });
+    const slots = json(base + '/availability/' + rid + '?' + params, auth).then((v) => availability.parse(v));
+    return { auth, slots };
+  }
+  return { base, client, secret, restaurants, test, search };
+}
+
+function indoorTable(slots: z.infer<typeof availability>, rid: number, n: number, at: string) {
+  if (slots.rid !== rid || slots.party_size !== n) throw Error();
+  const standard = slots.times_available
+    .find((v) => v.time === at)
+    ?.availability_types.find((v) => v.type === 'Standard');
+  if (!standard) throw Error();
+  // The docs use snake_case and the sample response uses camelCase.
+  const cancellation = [standard.cancellation_policy, standard.cancellationPolicy].filter(
+    (v) => v !== undefined,
+  );
+  if (cancellation.length !== 1 || !z.strictObject({}).safeParse(cancellation[0]).success) throw Error();
+  const room = z
+    .array(z.unknown())
+    .parse(standard.diningArea ?? standard.dining_area)
+    .map((v) => area.safeParse(v).data)
+    .find((v) => v?.attributes.includes('default'));
+  if (!room) throw Error();
+  return room;
+}
+
+export function liveOpenTableSearch() {
+  const source = provider();
+  if (!source || source.test) return;
+  return {
+    venues: Object.keys(source.restaurants),
+    async available(name: string, party: number, at: string) {
+      if (
+        !Object.hasOwn(source.restaurants, name) ||
+        !Number.isInteger(party) ||
+        party < 1 ||
+        party > 20 ||
+        !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):(?:00|15|30|45)$/.test(at)
+      )
+        return false;
+      const rid = source.restaurants[name];
+      const { slots } = await source.search(rid, String(party), at);
+      return !!indoorTable(await slots, rid, party, at);
+    },
+  };
+}
+
+export function createOpenTable(bind: typeof bindQuote, request?: string): ActionProvider | undefined {
+  const source = provider();
+  if (!source || !process.env.IGBOT_OPENTABLE_DINER) return;
+  const { base, client, secret, restaurants, test, search } = source;
+  let guest: z.infer<typeof diner>;
+  try {
+    guest = diner.parse(JSON.parse(process.env.IGBOT_OPENTABLE_DINER));
+  } catch {
+    return;
+  }
+  const exact =
+    /^([^·]+?) · ([1-9]\d?) (?:person|people|guests) · (\d{4}-\d{2}-\d{2}) at ((?:[01]\d|2[0-3]):(?:00|15|30|45))$/;
+  if (request && (!exact.test(request) || !Object.hasOwn(restaurants, request.split(' · ')[0]))) return;
+  async function check(input: ActionRequest) {
+    const match = exact.exec(input.request);
+    if (input.kind !== 'restaurant' || !match) throw Error();
+    const [, name, count, day, time] = match;
+    if (!Object.hasOwn(restaurants, name) || !z.iso.date().safeParse(day).success) throw Error();
+    const rid = restaurants[name],
+      n = Number(count),
+      at = day + 'T' + time;
+    const session = await search(rid, count, at);
+    const { auth } = session;
     const [slots, rules] = await Promise.all([
-      json(base + '/availability/' + rid + '?' + params, auth).then((v) => availability.parse(v)),
+      session.slots,
       json(
         base + '/booking-policies/' + [rid, day, time, count].join('/') + '?dinerContext=details',
         auth,
       ).then((v) => policies.parse(v)),
     ]);
-    if (slots.rid !== rid || slots.party_size !== n) throw Error();
-    const standard = slots.times_available
-      .find((v) => v.time === at)
-      ?.availability_types.find((v) => v.type === 'Standard');
-    if (!standard) throw Error();
-    // The docs use snake_case and the sample response uses camelCase.
-    const cancellation = [standard.cancellation_policy, standard.cancellationPolicy].filter(
-      (v) => v !== undefined,
-    );
-    if (cancellation.length !== 1 || !z.strictObject({}).safeParse(cancellation[0]).success) throw Error();
-    const room = z
-      .array(z.unknown())
-      .parse(standard.diningArea ?? standard.dining_area)
-      .map((v) => area.safeParse(v).data)
-      .find((v) => v?.attributes.includes('default'));
-    if (!room) throw Error();
+    const room = indoorTable(slots, rid, n, at);
     const terms = rules.Policies.map((v) => v.Message)
       .join(' ')
       .replace(/<br\s*\/?>/gi, ' ')

@@ -2,8 +2,8 @@ import { strict as assert } from 'node:assert';
 import { after, before, beforeEach, test } from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { db, transaction, type Thread } from '../src/server/db';
-import { computerReply } from '../src/server/computer-use';
+import { controlDb, db, transaction, type Thread } from '../src/server/db';
+import { computerReply, reserveBrowserJobs } from '../src/server/computer-use';
 const schema = 'web_' + randomBytes(12).toString('hex');
 let created = false;
 
@@ -32,11 +32,13 @@ after(async () => {
   try {
     await db().query('DROP SCHEMA ' + schema + ' CASCADE');
   } finally {
-    await db().end();
+    await Promise.all([db().end(), controlDb().end()]);
   }
 });
 
 beforeEach(async () => {
+  delete process.env.HUGO_WEB_HOURLY_LIMIT;
+  options.length = 0;
   await db().query(`DELETE FROM threads;
     DELETE FROM bot_web_budget;
     INSERT INTO threads(id,name,is_group,selected,bot_approved,direct_peer,started_at)
@@ -89,6 +91,53 @@ test('web budget enforced per group and across all participants', async () => {
     "INSERT INTO bot_web_budget(actor_key,chat_key) SELECT 'external','external' FROM generate_series(1,12)",
   );
   assert.match((await ask('new', 'other'))!, /limit/);
+});
+test('invalid browser budgets refuse work instead of falling back to a paid default', async () => {
+  for (const limit of ['', '0', '-2', '2.5', '1e3', '120 extra', ' 20', '10001', 'Infinity']) {
+    process.env.HUGO_WEB_HOURLY_LIMIT = limit;
+    assert.match((await ask())!, /limit/, JSON.stringify(limit));
+  }
+  assert.equal(options.length, 0);
+  assert.equal((await db().query('SELECT 1 FROM bot_web_budget')).rowCount, 0);
+});
+test('a larger trial budget allows unrelated work past 20 without overspending the last slot', async () => {
+  process.env.HUGO_WEB_HOURLY_LIMIT = '120';
+  await db().query(
+    "INSERT INTO bot_web_budget(actor_key,chat_key) SELECT 'u'||i,'c'||i FROM generate_series(1,119) i",
+  );
+  const replies = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => ask('peer' + i, i % 2 ? 'group' : 'other')),
+  );
+  assert.equal(replies.filter((reply) => reply?.includes('Kitsilano')).length, 1);
+  assert.equal(options.length, 1);
+  assert.equal((await db().query('SELECT 1 FROM bot_web_budget')).rowCount, 120);
+});
+test('parallel single- and multi-venue searches respect each person, each chat and the operator cap', async () => {
+  process.env.HUGO_WEB_HOURLY_LIMIT = '120';
+  const jobs = (actor: string, chat: string, count: number) => reserveBrowserJobs({ id: chat }, actor, count);
+  const admitted = async (requests: Promise<number>[]) =>
+    (await Promise.all(requests)).reduce((a, b) => a + b, 0);
+  assert.equal(await admitted(Array.from({ length: 12 }, (_, i) => jobs('same', 'chat' + i, 2))), 3);
+  assert.equal(
+    await admitted(Array.from({ length: 15 }, (_, i) => jobs('user' + i, 'same', (i % 2) + 1))),
+    8,
+  );
+  assert.equal(await admitted(Array.from({ length: 60 }, (_, i) => jobs('u' + i, 'c' + i, 2))), 109);
+  assert.equal(await jobs('another', 'other', 1), 0);
+  assert.equal((await db().query('SELECT 1 FROM bot_web_budget')).rowCount, 120);
+});
+test('browser spending survives failed chat transactions and independent chats can still proceed', async () => {
+  process.env.HUGO_WEB_HOURLY_LIMIT = '2';
+  await assert.rejects(
+    transaction(async () => {
+      assert.equal(await reserveBrowserJobs({ id: 'group' }, 'a', 1), 1);
+      assert.match((await ask('b', 'other'))!, /Kitsilano/);
+      throw Error('simulated lost delivery');
+    }),
+    /simulated lost delivery/,
+  );
+  assert.match((await ask('c', 'other'))!, /limit/);
+  assert.equal((await db().query('SELECT 1 FROM bot_web_budget')).rowCount, 2);
 });
 test('no browser job on a muted group, impersonation, opt out or DM request for a new site', async () => {
   assert.equal(await ask('owner'), undefined);

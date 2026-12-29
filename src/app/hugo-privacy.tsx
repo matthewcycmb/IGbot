@@ -53,8 +53,16 @@ export const hugoGuides: Record<string, Guide> = {
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
       ],
       [
+        'Places and travel',
+        'Hugo may use Google Places to find a business, Browserbase to check booking pages, and OpenTable or Mindbody to look for openings. For flight and hotel searches, Hugo may send Duffel airports or a city centre, dates and the number of adults. A search does not make a booking. Keep passport and payment details out of chat. If you open a separate travel site, its own privacy policy applies.',
+      ],
+      [
+        'When you approve a phone call',
+        'Hugo uses Vapi to call the business and share your booking name and request. Hugo identifies itself as an AI assistant and explains that the call is transcribed. We disable Vapi’s audio recording and use the transcript to check what the business confirmed. Vapi and its providers may retain call data under their own policies. Stopping Hugo cannot undo a call already placed.',
+      ],
+      [
         'Optional private setup',
-        'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number and city to use on supported bookings. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
+        'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number and city to use on supported bookings. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or add a supported booking to your calendar. You can also choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
       ],
       [
         'Haircut appointments',
@@ -76,7 +84,8 @@ export const hugoGuides: Record<string, Guide> = {
           after a day. We keep plans for seven days after the event. Scheduled reminder text stays encrypted
           until delivery, cancellation or expiry. Private form drafts expire after ten minutes and other
           unsubmitted requests after a day. Submitted requests and receipts are kept for up to seven days
-          after their latest update.
+          after their latest update. Hugo clears the encrypted call request when processing finishes. Routine
+          cleanup removes call queue records older than 24 hours.
         </>,
       ],
       [

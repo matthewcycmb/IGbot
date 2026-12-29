@@ -209,6 +209,10 @@ export async function retainStops(c: PoolClient) {
 }
 export async function mute(c: PoolClient, id: string, stopped = false) {
   if (scope() === 'bot') {
+    await c.query(
+      "UPDATE bot_concierge_calls SET state='cancelled',payload=NULL WHERE chat_id=$1 AND payload IS NOT NULL",
+      [id],
+    );
     await c.query('DELETE FROM bot_setup_sessions WHERE chat_id=$1', [id]);
     await c.query('DELETE FROM chat_tasks WHERE chat_id=$1', [id]);
   }

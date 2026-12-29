@@ -1,0 +1,550 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { Temporal } from '@js-temporal/polyfill';
+import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
+import type { Page } from 'playwright';
+import { z } from 'zod';
+import { localZone } from '../zone';
+import { appointmentInstant } from './appointment-plan';
+import { documentHtml } from './public-document';
+import { validFormURL, validFormValue } from './request-form';
+import { tableBrowser } from './table-browser';
+import type { SalonContact, SalonReceipt, SalonSlot, SalonWindow } from './salon-types';
+
+// The operator approves a specific service and the exact GET/POST destinations.
+// No selectors, field names or browsing instructions come from chat or a model.
+const label = z
+  .string()
+  .min(2)
+  .max(80)
+  .regex(/^[\p{L}\d][\p{L}\p{M}\d &'’.-]+$/u);
+const endpoint = z.string().refine((value) => validFormURL(value) && new URL(value).href === value);
+const merchant = z
+  .strictObject({
+    id: z.string().regex(/^[\w-]{1,64}$/),
+    name: label,
+    area: label,
+    service: label,
+    staff: label.optional(),
+    url: endpoint,
+    submitUrl: endpoint.optional(),
+    durationMinutes: z.int().min(5).max(480),
+    currency: z.enum(['CAD', 'USD']),
+    timeZone: z
+      .string()
+      .max(64)
+      .refine((zone) => {
+        try {
+          new Intl.DateTimeFormat('en', { timeZone: zone });
+          return true;
+        } catch {
+          return false;
+        }
+      }),
+  })
+  .refine((v) => !v.submitUrl || URL.parse(v.submitUrl)?.origin === URL.parse(v.url)?.origin);
+export type ConciergeVenue = z.infer<typeof merchant>;
+
+export function conciergeVenues(): ConciergeVenue[] {
+  if (process.env.HUGO_WEB_ENABLED !== '1' || !process.env.HUGO_CONCIERGE_VENUES) return [];
+  try {
+    const venues = z.array(merchant).max(100).parse(JSON.parse(process.env.HUGO_CONCIERGE_VENUES));
+    if (new Set(venues.map((v) => v.id)).size === venues.length) return venues;
+  } catch {
+    /* Reject the entire configuration on an invalid entry. */
+  }
+  return [];
+}
+
+function driver() {
+  return tableBrowser({ ...process.env, IGBOT_TABLE_BROWSER: 'browserbase' });
+}
+
+function approved(venue: ConciergeVenue) {
+  return conciergeVenues().some((v) => isDeepStrictEqual(v, venue));
+}
+export function conciergeReady(venue?: ConciergeVenue) {
+  return !!driver() && (venue ? approved(venue) : !!conciergeVenues().length);
+}
+
+function requireMatch(ok: unknown): asserts ok {
+  if (!ok) throw Error('Unverified booking page');
+}
+
+const normalized = (s: string) =>
+  s.normalize('NFKC').replaceAll('’', "'").replace(/\s+/g, ' ').trim().toLowerCase();
+const canonical = (s: string) =>
+  ' ' +
+  normalized(s)
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim() +
+  ' ';
+const has = (s: string, part: string) => canonical(s).includes(canonical(part));
+const restaurant = (v: ConciergeVenue) => /^(?:restaurant|table|dining)$/i.test(v.service);
+const dayOf = (v: ConciergeVenue, at: string) =>
+  Temporal.Instant.from(at).toZonedDateTimeISO(localZone(v.timeZone, at)).toPlainDate().toString();
+
+// Both the offer and the receipt must identify the requested location,
+// service, date, named staff member and number of guests unambiguously.
+function identity(copy: string, v: ConciergeVenue, date: string, party?: number) {
+  requireMatch(has(copy, v.name) && has(copy, v.area));
+  requireMatch(has(copy, v.service) || (restaurant(v) && /\b(?:table|reservation|dining)\b/i.test(copy)));
+  if (v.staff) requireMatch(has(copy, v.staff));
+  const guests = [
+    ...copy.matchAll(
+      /\b(?:party(?: size)?(?: of)?|table for|guests|people)[: ]+(\d+)\b|\b(\d+) (?:guests?|people|persons?)\b/gi,
+    ),
+  ];
+  requireMatch(!party || guests.length);
+  requireMatch(guests.every((m) => Number(m[1] ?? m[2]) === (party ?? 1)));
+  const utc = new Date(date + 'T12:00Z');
+  const dates = [
+    date,
+    ...(['short', 'long'] as const).map((month) =>
+      utc.toLocaleDateString('en-US', { month, year: 'numeric', day: 'numeric', timeZone: 'UTC' }),
+    ),
+  ];
+  requireMatch(dates.some((s) => has(copy, s)));
+  requireMatch([...copy.matchAll(/\b\d{4}-\d\d-\d\d\b/g)].every((m) => m[0] === date));
+  for (const m of copy.matchAll(/\b(\d+)\s*(?:mins?|minutes?)\b/gi))
+    requireMatch(Number(m[1]) === v.durationMinutes);
+}
+
+function policy(copy: string) {
+  // Only supported pay-at-venue offers with explicit no-fee language.
+  // Reject additional commitments, forms of payment and conditional terms.
+  const terms = normalized(copy)
+    .replace(
+      /\bno (?:deposits?|prepayments?)(?: required)?(?:[,.]? (?:and |or )?)(?:no )?(?=(?:fees?|booking fees?)\b)/g,
+      'no deposit. no ',
+    )
+    .replace(/\bno booking fees?, cancellation fees?,? (?:and|or) no[- ]show fees?\b/g, 'no fees')
+    .replace(/\bno fees? (?:or|and) deposits?\b/g, 'no deposit. no fees');
+  requireMatch(/\bno (?:deposits?|prepayments?)\b/.test(terms) && /\bno fees?\b/.test(terms));
+  const rest = terms
+    .replace(
+      /\b(?:pay (?:in person|at (?:the )?(?:shop|venue|salon|studio|restaurant)|on arrival)|payment (?:in person|at (?:the )?venue|on arrival))\b/g,
+      ' ',
+    )
+    .replace(/\bno (?:deposits?|prepayments?|fees?)\b/g, ' ');
+  requireMatch(
+    !/\b(?:fees?|deposit\w*|cards?|credit|debit|payment\w*|prepay\w*|pay|due now|costs?|charg\w*|penalt\w*|forfeit\w*|terms?|conditions?|agree\w*|consent|subscri\w*|offers?|membership|recurring|marketing|promot\w*|sms|texts?|gratuity|tax\w*|plus|minimum|upfront|starting|nonrefundable|refund\w*|cancel\w*|no[- ]show|waiver|if|unless|except|approx\w*|estimated)\b|%|[€£¥]/i.test(
+      rest,
+    ),
+  );
+}
+
+// Dollars must be exact. Never convert a package estimate, a price range,
+// an alternate currency or a per-person rate into a total.
+function amount(copy: string, v: ConciergeVenue) {
+  const matches = [
+    ...copy.matchAll(/(?:(CAD|USD)\s*)?\$\s*(\d{1,4})(?:\.(\d\d))?(?![\d.,]\d|\d)(?:\s*(CAD|USD)\b)?/gi),
+  ];
+  if (!matches.length) {
+    requireMatch(!copy.includes('$'));
+    if (/\b(?:free reservation|reservation free|free of charge|free admission|free class)\b/i.test(copy))
+      return 0;
+    return;
+  }
+  requireMatch(
+    matches.length === copy.split('$').length - 1 &&
+      !/\b(?:from|per|each|starting at|up to)\b|\/\s*(?:pp|person|guest)/i.test(copy),
+  );
+  const prices = matches.map((m) => {
+    for (const currency of [m[1], m[4]]) if (currency) requireMatch(currency.toUpperCase() === v.currency);
+    return Number(m[2]) * 100 + Number(m[3] ?? 0);
+  });
+  requireMatch(prices.every((n) => n === prices[0] && n <= 100000));
+  return prices[0];
+}
+
+function hour(copy: string) {
+  const times = [
+    ...copy.matchAll(/\b(?:(\d{1,2})(?::([0-5]\d))?\s*([ap]m)\b|([01]\d|2[0-3]):([0-5]\d)\b)/gi),
+  ];
+  requireMatch(times.length === 1);
+  const [, h, m, period, h24, m24] = times[0];
+  if (period) requireMatch(+h > 0 && +h <= 12);
+  const hr = period ? (+h % 12) + (period.toLowerCase() === 'pm' ? 12 : 0) : +h24;
+  return String(hr).padStart(2, '0') + ':' + (m ?? m24 ?? '00');
+}
+
+type Control = { name: string; type: string; value: string };
+type Choice = { value: string; label: string; datetime?: string };
+type View = { summary: string; controls: Control[]; choices: Choice[]; cta: string };
+
+// Inspect static, server-rendered pages in an isolated browser. Scripts,
+// subresources, external POST overrides and any second submitter are blocked.
+async function inspectForm(page: Page, endpoint: string): Promise<View> {
+  return page.evaluate((endpoint) => {
+    const form = document.forms[0];
+    if (
+      !form ||
+      document.forms.length !== 1 ||
+      form.action !== endpoint ||
+      form.method !== 'post' ||
+      form.enctype !== 'application/x-www-form-urlencoded' ||
+      document.querySelector(
+        'iframe,object,embed,base,meta[http-equiv],[form],[formaction],[formenctype],[formmethod],[formtarget],[target],[novalidate],[formnovalidate],textarea,[contenteditable],input[type="password"],input[type="checkbox"]',
+      )
+    )
+      throw Error();
+    const controls: Control[] = [];
+    const choices: Choice[] = [];
+    let cta = '';
+    const hidden = '[hidden],[inert],[aria-hidden=true]';
+    const radioLabels = new Set<HTMLLabelElement>();
+    for (const el of form.elements) {
+      if (el instanceof HTMLFieldSetElement) continue;
+      if (!(
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLSelectElement ||
+        el instanceof HTMLButtonElement
+      ))
+        throw Error();
+      const visible = el.getClientRects().length && !el.closest(hidden);
+      if (el.type === 'submit') {
+        if (cta || el.name || el.matches(':disabled') || !visible) throw Error();
+        cta = el instanceof HTMLInputElement ? el.value : el.innerText.trim();
+        if (!cta) throw Error();
+        continue;
+      }
+      if (!el.name || (!visible && el.type !== 'hidden') || (el.type !== 'radio' && el.matches(':disabled')))
+        throw Error();
+      const field = { name: el.name, type: el.type, value: el.value };
+      if (el instanceof HTMLInputElement && el.type === 'radio') {
+        const label = el.labels?.[0];
+        if (
+          !label ||
+          el.labels?.length !== 1 ||
+          !label.getClientRects().length ||
+          label.closest(hidden) ||
+          !el.hasAttribute('value') ||
+          radioLabels.has(label)
+        )
+          throw Error();
+        radioLabels.add(label);
+        if (!el.matches(':disabled'))
+          choices.push({
+            value: el.value,
+            label: label.innerText.trim(),
+            datetime: label.querySelector('time')?.dateTime || undefined,
+          });
+        if (!controls.some((f) => f.type === 'radio' && f.name === el.name)) controls.push(field);
+      } else {
+        if (
+          el instanceof HTMLSelectElement &&
+          /^(?:appointment[_-]?)?(?:time|slot)(?:[_-]?id)?$/i.test(el.name)
+        ) {
+          for (const opt of el.options) {
+            if (opt.value && !opt.matches(':disabled') && !opt.hidden)
+              choices.push({ value: opt.value, label: opt.text.trim() });
+          }
+        }
+        controls.push(field);
+      }
+    }
+    // Read the visible page excluding the choices, which have their own
+    // per-slot price. Never mistake the first option for a common price.
+    const omitted = [...radioLabels, ...form.querySelectorAll('select')];
+    for (const el of omitted) el.hidden = true;
+    const summary = document.body.innerText;
+    for (const el of omitted) el.hidden = false;
+    return { summary: summary.replace(/\s+/g, ' ').trim(), controls, choices, cta };
+  }, endpoint);
+}
+
+const key = (name: string) => name.toLowerCase().replace(/[_-]/g, '');
+const aliases = {
+  name: /^(?:full|customer|guest|client)?name$/,
+  phone: /^(?:customer|guest|client)?(?:phone|mobile|tel)(?:number)?$/,
+  slot: /^(?:appointment)?(?:time|slot)(?:id)?$/,
+  party: /^(?:partysize|guests|people|persons|covers|guestcount)$/,
+  date: /^(?:appointment|reservation)?(?:day|date)$/,
+  service: /^service$/,
+  staff: /^(?:staff|provider|stylist)$/,
+};
+type Field = keyof typeof aliases;
+type Mapping = Partial<Record<Field, Control>>;
+const placeholder = { name: 'Test Guest', phone: '+16045550100' };
+function fields(view: View, v: ConciergeVenue, date: string, party?: number) {
+  const result: Mapping = {};
+  for (const c of view.controls) {
+    requireMatch(/^[a-z][\w-]{0,47}$/i.test(c.name));
+    const field = (Object.keys(aliases) as Field[]).find((f) => aliases[f].test(key(c.name)));
+    requireMatch(field && !result[field]);
+    switch (field) {
+      case 'slot':
+        requireMatch(c.type === 'radio' || c.type === 'select-one');
+        break;
+      case 'phone':
+        requireMatch(!c.value && (c.type === 'tel' || c.type === 'text'));
+        break;
+      case 'name':
+        requireMatch(!c.value && c.type === 'text');
+        break;
+      case 'staff':
+      case 'service':
+        requireMatch(c.type === 'hidden' && v[field] && normalized(c.value) === normalized(v[field]!));
+        break;
+      case 'date':
+        requireMatch((c.type === 'hidden' || c.type === 'date') && c.value === date);
+        break;
+      case 'party':
+        requireMatch(
+          !!party && ['hidden', 'number', 'select-one'].includes(c.type) && c.value === String(party),
+        );
+        break;
+    }
+    result[field] = c;
+  }
+  requireMatch(result.slot && result.name && result.phone && (!party || result.party));
+  requireMatch(
+    /^(?:(?:book|reserve|confirm)(?: now| (?:a |my |your )?(?:booking|reservation|class|spot|appointment|table))?|complete booking)$/i.test(
+      view.cta,
+    ) ||
+      ['book ' + v.service, 'reserve ' + v.service, 'confirm ' + v.service].some(
+        (s) => normalized(view.cta) === normalized(s),
+      ),
+  );
+  return { slot: result.slot, name: result.name, phone: result.phone };
+}
+
+function listing(view: View, v: ConciergeVenue, date: string, party?: number) {
+  identity(view.summary, v, date, party);
+  policy(view.summary);
+  const common = amount(view.summary, v);
+  const controls = fields(view, v, date, party);
+  const seen = new Set<string>();
+  const starts = new Set<string>();
+  requireMatch(view.choices.length <= 128);
+  const slots = view.choices.map((choice) => {
+    requireMatch(choice.value.length <= 128 && /^[\w.:+-]+$/.test(choice.value) && !seen.has(choice.value));
+    seen.add(choice.value);
+    const text = normalized(choice.label);
+    // Allow exactly one time, optional price, and separators. Hidden
+    // conditions such as "3pm $25 + late charge" must never be dropped.
+    const bare = text
+      .replace(/(?:(?:cad|usd)\s*)?\$\s*\d{1,4}(?:\.\d\d)?(?:\s*(?:cad|usd))?/i, '')
+      .replace(/\b(?:\d{1,2}(?::\d{2})?\s*[ap]m|\d{2}:\d{2})\b/i, '');
+    requireMatch(text.length <= 100 && /^[\s·•,()|—–-]*(?:for)?[\s·•,()|—–-]*$/.test(bare));
+    const at = hour(text);
+    const start = appointmentInstant(date, at, v.timeZone);
+    requireMatch(start && !starts.has(start));
+    starts.add(start);
+    if (/^\d{4}-\d\d-\d\dT/.test(choice.value))
+      requireMatch(Temporal.Instant.compare(choice.value, start) === 0);
+    if (choice.datetime) requireMatch(Temporal.Instant.compare(choice.datetime, start) === 0);
+    if (/^\d\d:\d\d(?::\d\d)?$/.test(choice.value)) {
+      requireMatch(
+        !!view.controls.find((c) => aliases.date.test(key(c.name))) &&
+          (choice.value === at || choice.value === at + ':00'),
+      );
+    }
+    const amountHere = amount(text, v);
+    const priceCents = amountHere ?? common;
+    requireMatch(priceCents !== undefined && (common === undefined || priceCents === common));
+    // Bind the exact user-visible terms and field mapping but not the
+    // availability of unrelated times that can change between turns.
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          v.id,
+          v.url,
+          v.submitUrl,
+          v.service,
+          v.staff,
+          v.timeZone,
+          v.currency,
+          v.durationMinutes,
+          date,
+          party ?? null,
+          view.summary,
+          view.controls.map((c) => [c.type, c.name]),
+          choice,
+        ]),
+      )
+      .digest('hex');
+    return { slot: { id: digest, start, priceCents }, value: choice.value };
+  });
+  return { controls, slots };
+}
+
+async function inspect(v: ConciergeVenue, when: string, party?: number, request?: SalonSlot) {
+  const engine = driver();
+  requireMatch(engine && approved(v));
+  requireMatch(party === undefined ? !restaurant(v) : Number.isInteger(party) && party > 0 && party <= 99);
+  const date = dayOf(v, when);
+  const url = new URL(v.url);
+  url.searchParams.set('date', date);
+  if (party) url.searchParams.set('party_size', String(party));
+  const endpoint = v.submitUrl ?? v.url;
+  const [opened, html] = await Promise.allSettled([engine.open(url.hostname), documentHtml(url)]);
+  if (opened.status !== 'fulfilled') throw Error('Booking browser unavailable');
+  const session = opened.value;
+  try {
+    requireMatch(html.status === 'fulfilled' && session.sessionId);
+    const page = await session.browser.newPage({
+      javaScriptEnabled: false,
+      offline: true,
+      serviceWorkers: 'block',
+      acceptDownloads: false,
+    });
+    page.setDefaultTimeout(2500);
+    const headers = { 'Content-Security-Policy': "default-src 'none'; base-uri 'none'; form-action 'self'" };
+    let loaded = false,
+      blocked = false,
+      clicked = false;
+    let expected: string | undefined;
+    await page.context().route('**/*', async (route) => {
+      const req = route.request();
+      if (!blocked && req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        if (!loaded && req.method() === 'GET' && req.url() === url.href) {
+          loaded = true;
+          return route.fulfill({ contentType: 'text/html; charset=utf-8', headers, body: html.value });
+        }
+        if (
+          expected &&
+          !clicked &&
+          req.method() === 'POST' &&
+          req.url() === endpoint &&
+          req.postData() === expected
+        ) {
+          clicked = true;
+          return route.fulfill({ contentType: 'text/html', headers, body: '<body></body>' });
+        }
+      }
+      blocked = true;
+      await route.abort().catch(() => {});
+    });
+    await page.goto(url.href);
+    const view = await inspectForm(page, endpoint);
+    requireMatch(loaded && !blocked && page.url() === url.href);
+    const { controls, slots } = listing(view, v, date, party);
+    if (!request) return { slots: slots.map((s) => s.slot) };
+    const choice = slots.find(
+      ({ slot }) =>
+        slot.id === request.id && slot.start === request.start && slot.priceCents === request.priceCents,
+    );
+    if (!choice) return { slots: [] };
+    // Rehearse this exact booking offline with synthetic inputs. Only relay
+    // the checked body after the durable claim. No client data in Browserbase.
+    const form = page.locator('form');
+    const input = (name: string) => form.locator('[name="' + name + '"]');
+    if (controls.slot.type === 'radio')
+      await input(controls.slot.name)
+        .and(page.locator('input[value="' + choice.value + '"]'))
+        .check();
+    else await input(controls.slot.name).selectOption({ value: choice.value });
+    await input(controls.name.name).fill(placeholder.name);
+    await input(controls.phone.name).fill(placeholder.phone);
+    const body = new URLSearchParams();
+    for (const c of view.controls) {
+      const value =
+        c === controls.name
+          ? placeholder.name
+          : c === controls.phone
+            ? placeholder.phone
+            : c === controls.slot
+              ? choice.value
+              : c.value;
+      body.append(c.name, value);
+    }
+    const valid = await form.evaluate((el) => el instanceof HTMLFormElement && el.checkValidity());
+    requireMatch(valid && !blocked && page.url() === url.href);
+    expected = body.toString();
+    await form.getByRole('button', { name: view.cta, exact: true }).click();
+    requireMatch(clicked && !blocked && page.url() === endpoint);
+    return { slots: [], verified: { body, name: controls.name.name, phone: controls.phone.name } };
+  } finally {
+    await session.close().catch(() => {});
+  }
+}
+
+export async function findConciergeSlots(
+  v: ConciergeVenue,
+  window: SalonWindow,
+  party?: number,
+): Promise<SalonSlot[]> {
+  const from = Date.parse(window.from),
+    until = Date.parse(window.until);
+  if (!(from < until && until > Date.now())) return [];
+  const { slots } = await inspect(v, window.from, party);
+  return slots
+    .filter((s) => {
+      const time = Date.parse(s.start);
+      return time >= from && time < until && time > Date.now();
+    })
+    .sort((a, b) => a.start.localeCompare(b.start));
+}
+
+// Do not send a receipt containing a customer's data back to the browser
+// or a model. Only a unique reference on an unambiguous confirmation counts.
+function confirmation(html: string, v: ConciergeVenue, slot: SalonSlot, party?: number) {
+  function read(node: Tree.ChildNode, depth: number): string {
+    requireMatch(depth < 50);
+    if ('value' in node) return node.value;
+    if (!('tagName' in node) || node.tagName === 'head') return '';
+    requireMatch(
+      !['form', 'input', 'script', 'style', 'iframe', 'template', 'noscript', 'button', 'svg'].includes(
+        node.tagName,
+      ),
+    );
+    requireMatch(!node.attrs.some((a) => ['hidden', 'inert', 'style', 'aria-hidden'].includes(a.name)));
+    return node.childNodes.map((child) => read(child, depth + 1)).join(' ');
+  }
+  requireMatch(html.split('<', 3001).length <= 3000);
+  const text = parse(html)
+    .childNodes.map((n) => read(n, 0))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  requireMatch(
+    /\b(?:booking|appointment|reservation|class|table) (?:is |has been )?confirmed\b|\bconfirmed (?:booking|appointment|reservation)\b/i.test(
+      text,
+    ),
+  );
+  requireMatch(
+    !/\b(?:not|cannot|couldn.t|pending|declin\w*|cancel\w*|void|fail\w*|expired|tentative|waitlist|unsuccessful|error|unavailable|deposit|fees?|requires?|payment|unconfirmed)\b/i.test(
+      text,
+    ),
+  );
+  const codes = [
+    ...text.matchAll(
+      /\b(?:confirmation(?: number| code| id)?|(?:booking )?reference)\s*(?:[:#]\s*)+([\w-]{1,64})(?=[.\s]|$)/gi,
+    ),
+  ];
+  requireMatch(codes.length === 1);
+  const date = dayOf(v, slot.start);
+  identity(text, v, date, party);
+  requireMatch(
+    appointmentInstant(date, hour(text), v.timeZone) === slot.start && amount(text, v) === slot.priceCents,
+  );
+  return codes[0][1];
+}
+
+export async function bookConciergeSlot(
+  v: ConciergeVenue,
+  slot: SalonSlot,
+  contact: SalonContact,
+  beforeSubmit: () => Promise<boolean>,
+  party?: number,
+): Promise<SalonReceipt> {
+  const approval = { dispatched: false, expires: Math.min(Date.now() + 30000, Date.parse(slot.start)) };
+  try {
+    requireMatch(approval.expires > Date.now() && /^[a-f0-9]{64}$/.test(slot.id));
+    requireMatch(validFormValue('name', contact.name) && /^\+1\d{10}$/.test(contact.phone));
+    const { verified } = await inspect(v, slot.start, party, slot);
+    if (!verified) return { status: 'unavailable' };
+    verified.body.set(verified.name, contact.name);
+    verified.body.set(verified.phone, contact.phone);
+    const endpoint = new URL(v.submitUrl ?? v.url);
+    requireMatch(Date.now() < approval.expires && approved(v) && (await beforeSubmit()));
+    requireMatch(Date.now() < approval.expires && approved(v) && endpoint.href === (v.submitUrl ?? v.url));
+    const html = await documentHtml(endpoint, { body: verified.body.toString(), id: randomUUID(), approval });
+    requireMatch(approval.dispatched);
+    return { status: 'confirmed', reference: confirmation(html, v, slot, party) };
+  } catch {
+    return { status: approval.dispatched ? 'uncertain' : 'failed' };
+  }
+}

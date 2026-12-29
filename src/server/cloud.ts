@@ -1,6 +1,7 @@
 import { checkFollowUp, followUpDelays, type FollowUpTarget } from './late-reply';
 import { inspectWhileChoosing } from './waitlist-preview';
 import { checkPendingAction } from './action-status';
+import { processCall } from './concierge-jobs';
 import { cloudActive, inCloud } from './cloud-control';
 import { origin } from './config';
 import { enforcementActive } from './enforcement';
@@ -66,6 +67,7 @@ export async function queuedWork() {
       FROM (
         SELECT run_at AS due, CASE WHEN ai_claim IS NOT NULL THEN 65 ELSE 6 END AS horizon
           FROM events WHERE body IS NOT NULL AND run_at<now()+interval '65 seconds'
+        UNION ALL SELECT due_at, 12 FROM bot_concierge_calls WHERE payload IS NOT NULL AND due_at<now()+interval '12 seconds'
         UNION ALL SELECT run_at, 6 FROM bot_direct_probes WHERE run_at<now()+interval '6 seconds'
         UNION ALL SELECT run_at, 6 FROM chat_routes WHERE NOT verified AND proof IS NOT NULL AND run_at<now()+interval '6 seconds'
         -- The previous minute's cron can wake at the requested instant instead
@@ -117,7 +119,7 @@ async function drainQueue(
     const delivered = outgoing.value;
     const processed = incoming.value;
     if (Date.now() >= deadline || (keepLease && !(await keepLease()))) return;
-    if (processed || delivered || refilled || (await discoverNext(api))) {
+    if (processed || delivered || refilled || (await processCall()) || (await discoverNext(api))) {
       rechecked = false;
       continue;
     }
@@ -343,6 +345,9 @@ export async function cloudTick() {
     await checkMetaRoute().catch(() => console.warn('Meta route check unavailable'));
     await Promise.all([
       recoverWorkers(deadline, true),
+      processCall().then(async (done) => {
+        if (done) await wakeCloud(deadline);
+      }),
       checkPendingAction(api).then(async (checked) => {
         if (checked) await wakeCloud(deadline);
       }),

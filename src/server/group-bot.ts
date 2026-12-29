@@ -167,7 +167,7 @@ export async function handleTool(
     ));
   if (!answer) return false;
   const url = actorKey && previewBranch(text, answer, thread.is_group);
-  const previewUrl = url && actorKey && (await admitBrowser(c, thread, actorKey)) ? url : undefined;
+  const previewUrl = url && actorKey && (await admitBrowser(thread, actorKey)) ? url : undefined;
   await queueReply(c, thread, latest, { text: answer, previewUrl });
   return true;
 }

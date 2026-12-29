@@ -1,3 +1,10 @@
+import { matchBrowserPlan, placeSearch, type BrowserPlan } from './concierge-routing';
+import { partnerRequest } from './concierge-partner';
+import { travelRequest } from './concierge-travel';
+import { scheduleChatReminder } from './chat-reminders';
+import { bookingReminder, manageBooking } from './concierge-manage';
+import { phoneFollowUp, phoneTurn, phoneIntent, type PhonePlan } from './concierge-phone';
+import { queueCall } from './concierge-jobs';
 import { appointmentInstant, type Appointment } from './appointment-plan';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -272,7 +279,11 @@ export async function formTurn(
   const text = raw.trim();
   const last = recent.at(-1);
   const age = Date.now() - Date.parse(m.at);
-  const haircut = async (d?: SalonDraft): Promise<Reply | FormSearch | null> => {
+  const haircut = async (
+    d?: SalonDraft,
+    phone?: PhonePlan,
+    plan?: BrowserPlan,
+  ): Promise<Reply | FormSearch | null> => {
     const preferences = await readPreferences(c, actor);
     if (d && d.saved?.revision !== preferences?.revision) {
       if (row) await remove(c, row.id);
@@ -285,7 +296,21 @@ export async function formTurn(
       name: !!preferences.name,
       phone: !!preferences.phone,
     };
-    const step = salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon, setup);
+    const call = d?.phonePlan ?? phone;
+    const step = call
+      ? phoneTurn(
+          call,
+          text,
+          m,
+          recent,
+          d ?? {
+            kind: 'haircut',
+            timeZone: 'America/Vancouver',
+            saved: setup && { revision: setup.revision, name: setup.name, phone: false },
+          },
+          transport?.concierge,
+        )
+      : salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon, setup, plan);
     const persist = async (client: PoolClient, answer: SalonAnswer): Promise<Reply> => {
       if (!answer.draft) {
         if (row) await remove(client, row.id);
@@ -344,6 +369,10 @@ export async function formTurn(
     };
     if (cancel.test(text)) return close('Got it, cancelled. I cleared your details.');
     const d = open<Draft>(binding(t, row.id), row.payload);
+    if (isSalon(d) && d.phonePlan && cancelHaircut(text))
+      return close('Got it, I stopped the request. No call made.');
+    if (isSalon(d) && d.browserPlan && cancelHaircut(text))
+      return close('Got it, I stopped the request. Nothing booked.');
     if (isSalon(d) && cancelHaircut(text))
       return close('Got it, I stopped the haircut request and cleared your details.');
     if (!fresh || !(await admit())) return null;
@@ -451,6 +480,42 @@ export async function formTurn(
     return safeReply('I can only check one service at a time. Can you send just the one you want first?');
   }
   if (
+    process.env.HUGO_CONCIERGE === '1' &&
+    fresh &&
+    !m.voiceKey &&
+    !t.is_group &&
+    isMetaChat(t.id) &&
+    !privateDetails(text) &&
+    !suspicious(text) &&
+    !multipleBookings(text)
+  ) {
+    const context = m.replyTo ? recent.filter((h) => h.id === m.replyTo) : recent;
+    const reminder = bookingReminder(text, context.at(-1));
+    if (reminder)
+      return (await admit())
+        ? scheduleChatReminder(c, t, m, { action: reminder }, timeZone, new Date().toISOString())
+        : null;
+    const follow = phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
+    if (follow) return (await admit()) ? safeReply(follow) : null;
+    const plan = matchBrowserPlan(text);
+    if (plan) return (await admit()) ? haircut(undefined, undefined, plan) : null;
+    const phone = phoneIntent(text);
+    if (phone) return (await admit()) ? haircut(undefined, phone) : null;
+    const lookupJob = partnerRequest(text, m.at) ?? travelRequest(text, m.at) ?? placeSearch(text);
+    if (lookupJob) {
+      if (!(await admit())) return null;
+      return {
+        sources: [],
+        run: async () => {
+          const answer = (await admitBrowser(t, actor))
+            ? await lookupJob.search().catch(() => 'I couldn’t check that just now. Nothing booked.')
+            : 'I’ve hit my search limit for now. Try again in an hour.';
+          return async () => safeReply(answer);
+        },
+      };
+    }
+  }
+  if (
     fresh &&
     !m.voiceKey &&
     !privateDetails(text) &&
@@ -511,7 +576,7 @@ export async function formTurn(
       return safeReply(join.place + ', gotcha. Can you DM me “' + request + '”?');
     }
     const preview = branchLead && last ? takePreview(t.id, last.id, join.spec.url) : undefined;
-    if (!preview && !(await admitBrowser(c, t, actor))) return safeReply(join.handoff);
+    if (!preview && !(await admitBrowser(t, actor))) return safeReply(join.handoff);
     try {
       const { fingerprint, waiting } = await (preview ??
         (await waitlistBrowser(transport)).inspectSnappy(join.spec.url, join.street));
@@ -579,7 +644,7 @@ export async function formTurn(
     return safeReply('Here’s the page for ' + spec.label + '. I haven’t submitted anything.\n' + spec.url);
   if (process.env.HUGO_WEB_ENABLED !== '1')
     return safeReply('My browser isn’t connected right now. I haven’t opened anything.');
-  if (!(await admitBrowser(c, t, actor)))
+  if (!(await admitBrowser(t, actor)))
     return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
   try {
     if (!spec) return safeReply(await inspectBookingPage(url!, documentTransport(transport)));
@@ -738,6 +803,26 @@ export async function checkedFormReply(
         if (d.saved.name) d.contact.name ??= preferences.name;
         if (d.saved.phone) d.contact.phone ??= preferences.phone;
       }
+    }
+    if (d.phonePlan) {
+      const { party, place, service, date, time } = d.phonePlan;
+      if (!d.contact?.name || !date || !time || !party || !(await stillCurrent())) return clear(false);
+      return clear(
+        await queueCall(
+          c,
+          t,
+          row.id,
+          {
+            destination: d.phonePlan.destination,
+            actor,
+            peer: marker.sender,
+            sources: row.sources,
+            revision: d.saved?.revision,
+            request: { name: d.contact.name, party, date, time, place, service },
+          },
+          transport?.concierge,
+        ),
+      );
     }
     return clear(await finishSalonBooking(d, row.id, actor, t, stillCurrent, transport?.salon));
   }

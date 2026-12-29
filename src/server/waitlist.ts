@@ -14,6 +14,7 @@ import type { FormDraft } from './form-fields';
 
 type Browser = Pick<typeof import('./snappy-browser'), 'inspectSnappy' | 'submitSnappy'>;
 export type FormTransport = (typeof documentHtml | Browser) & {
+  concierge?: import('./concierge-jobs').PhoneTools;
   salon?: import('./salon-flow').SalonTools;
 };
 export function documentTransport(transport?: FormTransport) {

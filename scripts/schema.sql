@@ -303,3 +303,15 @@ CREATE TABLE IF NOT EXISTS bot_setup_sessions (
   CHECK ((invite_key IS NULL) <> (browser_key IS NULL))
 );
 CREATE INDEX IF NOT EXISTS bot_setup_expiry ON bot_setup_sessions(expires_at);
+
+-- Hugo concierge v1
+-- Number, name, call id and booking particulars live only in sealed payloads.
+CREATE TABLE IF NOT EXISTS bot_concierge_calls (
+  id uuid PRIMARY KEY, chat_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  source text NOT NULL, destination text NOT NULL, request_key text NOT NULL,
+  payload bytea, state text NOT NULL CHECK (state IN ('queued','dialing','polling','done','cancelled')),
+  due_at timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(),
+  attempts int NOT NULL DEFAULT 0, UNIQUE(chat_id,source)
+);
+CREATE INDEX IF NOT EXISTS bot_concierge_due ON bot_concierge_calls(due_at) WHERE payload IS NOT NULL;
+CREATE INDEX IF NOT EXISTS bot_concierge_time ON bot_concierge_calls(created_at);

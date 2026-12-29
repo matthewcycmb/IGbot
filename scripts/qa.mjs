@@ -192,14 +192,14 @@ function run() {
   stage = mkdtempSync(join(out, 'run-'));
   summary.version = fingerprint(stage);
   const tests = readdirSync(join(stage, 'tests')).sort();
-  const nodeTests = (list) => [
+  const nodeTests = (list, concurrency = 3) => [
     '--import',
     'tsx',
     '--test',
     '--test-reporter=spec',
     // Avoid launching a full set of Chrome workers alongside other tests.
     // Keep the same application deadlines and all browser assertions.
-    '--test-concurrency=3',
+    '--test-concurrency=' + concurrency,
     ...list.map((file) => join('tests', file)),
   ];
   suite('Conversations', nodeTests(['simulations.test.ts']), { IGBOT_WRITE_RESULTS: '1' });
@@ -207,7 +207,12 @@ function run() {
   if (!Array.isArray(summary.cases) || summary.cases.length < 100 || summary.cases.some((r) => r.failure)) {
     fail('Conversation results', 'Inspect the first failed turn and the expected action.');
   }
-  suite('Unit tests', nodeTests(tests.filter((s) => s.endsWith('.test.ts') && s !== 'simulations.test.ts')));
+  const unit = tests.filter((s) => s.endsWith('.test.ts') && s !== 'simulations.test.ts');
+  // Concurrent Chrome processes can starve each other and exceed the real
+  // checkout deadline. Exercise each browser fixture in order with no retries.
+  const browser = unit.filter((s) => /-(?:browser|setmore)\.test\.ts$/.test(s));
+  suite('Unit tests', nodeTests(unit.filter((s) => !browser.includes(s))));
+  suite('Browser adapters', nodeTests(browser, 1));
   // The archive persists across snapshots. Reuse it only when both the
   // planner fingerprint and the generated report hashes still match.
   if (!enoughSpace(185, 'Conversation replay')) return;

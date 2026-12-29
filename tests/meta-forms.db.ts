@@ -246,6 +246,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     await db().query('DELETE FROM bot_provider_calls;DELETE FROM bot_web_budget');
     process.env.HUGO_SALON_VENUES = JSON.stringify([shop]);
     const writes: string[] = [];
+    const starts: string[] = [];
     const actors: string[] = [];
     const calendars: string[] = [];
     const queries: string[] = [];
@@ -263,6 +264,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         assert.deepEqual(customer, { name: 'Casey Vale', phone: '+16045550123' });
         if (!(await claim())) return { status: 'failed' };
         writes.push(v.name);
+        starts.push(s.start);
         assert.equal(await claim(), false);
         return { status: 'confirmed', reference: 'CUT-42' };
       },
@@ -277,7 +279,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       },
     };
     browser.salon = tools;
-    return { tools, writes, actors, calendars, queries };
+    return { tools, writes, actors, calendars, queries, starts };
   }
   async function turn(value: string) {
     const before = replies.length;
@@ -305,6 +307,312 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     process.env.APP_ORIGIN = 'https://bot.example';
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
+  await t.test(
+    'approved browser merchant uses the signed quote and saved contact across services',
+    async () => {
+      process.env.HUGO_CONCIERGE = '1';
+      for (const service of ['yoga', 'restaurant', 'haircut']) {
+        const { writes, calendars, starts } = await reset();
+        await setup();
+        delete process.env.HUGO_SALON_VENUES;
+        const testVenue = { ...shop, service, staff: 'Alex' };
+        process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([testVenue]);
+        const question =
+          service === 'restaurant' ? 'a table for 4' : service === 'yoga' ? 'a yoga class' : 'a haircut';
+        const reply = await turn('hugo book me ' + question + ' at North Cuts tomorrow afternoon');
+        assert.match(reply, /North Cuts.*3pm.*Alex.*Works for u/i);
+        if (service === 'restaurant') assert.match(reply, /for 4/);
+        assert.deepEqual(writes, []);
+        assert.match(await turn('yea'), /Booked!.*Alex.*CUT-42/);
+        assert.deepEqual(writes, [shop.name]);
+        assert.equal(calendars.length, service === 'haircut' ? 1 : 0);
+        if (service === 'restaurant') {
+          const response = await turn('remind me an hour before');
+          assert.match(
+            response,
+            /I’ll remind you about your table at North Cuts|outside Instagram’s 24h window/i,
+          );
+          const { rows } = await db().query(
+            "SELECT due_at FROM deliveries WHERE chat_id=$1 AND kind='chat_reminder'",
+            [metaChatId(account, peer)],
+          );
+          assert.equal(rows.length, 1);
+          assert.equal(+rows[0].due_at, Date.parse(starts[0]) - 3600000);
+        }
+        await noDraft();
+      }
+      delete process.env.HUGO_CONCIERGE_VENUES;
+      delete process.env.HUGO_CONCIERGE;
+    },
+  );
+  await t.test(
+    'calling off shows a verified fallback, answers in context and does not collect contact info',
+    async () => {
+      await reset();
+      process.env.HUGO_CONCIERGE = '1';
+      const reply = await turn('hugo get me a table for 4 at that korean place on robson tonight');
+      assert.match(reply, /Kosoo.*calling is off.*6044288414/i);
+      assert.doesNotMatch(reply, /booked!|your name|want me to call/i);
+      assert.match(await turn('what’s the address?'), /1128 Robson Street, Vancouver/i);
+      await noDraft();
+      delete process.env.HUGO_CONCIERGE;
+    },
+  );
+  await t.test('a venue number change revokes the outstanding voice quote', async () => {
+    await reset();
+    await setup();
+    process.env.HUGO_CONCIERGE = '1';
+    const place = 'Elm Cafe, Vancouver';
+    const config = (number: string) => JSON.stringify([{ place, number, service: 'restaurant' }]);
+    process.env.HUGO_VAPI_VENUES = config('+16045550151');
+    browser.concierge = {
+      enabled: () => true,
+      start: async () => assert.fail(),
+      check: async () => assert.fail(),
+    };
+    try {
+      assert.match(await turn('book a table for 3 at Elm Cafe tomorrow at 7pm'), /call/i);
+      process.env.HUGO_VAPI_VENUES = config('+16045550152');
+      assert.match(await turn('yes'), /changed.*didn’t call/i);
+      await noDraft();
+      assert.equal(
+        (await db().query('SELECT 1 FROM bot_concierge_calls WHERE chat_id=$1', [metaChatId(account, peer)]))
+          .rowCount,
+        0,
+      );
+    } finally {
+      delete browser.concierge;
+      delete process.env.HUGO_VAPI_VENUES;
+      delete process.env.HUGO_CONCIERGE;
+    }
+  });
+  await t.test('signed DMs through the Vapi HTTP client wait for the host readback', async (tc) => {
+    await reset();
+    const { processCall } = await import('../src/server/concierge-jobs');
+    const graph = globalThis.fetch;
+    const source = '00000000-0000-4000-8000-000000000001';
+    const id = '00000000-0000-4000-8000-000000000002';
+    const number = '+16045550122';
+    const env = {
+      HUGO_CONCIERGE: '1',
+      HUGO_VAPI_LIVE: '1',
+      VAPI_PHONE_NUMBER_ID: source,
+      VAPI_PRIVATE_KEY: 'fixture-voice-client-only',
+      HUGO_VAPI_VENUES: JSON.stringify([{ place: 'Cedar Bistro, Vancouver', number, service: 'restaurant' }]),
+    };
+    Object.assign(process.env, env);
+    tc.after(() => {
+      for (const k of Object.keys(env)) delete process.env[k];
+    });
+    const posts: {
+      name: string;
+      assistant: { firstMessage: string; model: { messages: { content: string }[] } };
+    }[] = [];
+    let polls = 0;
+    tc.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+      const url = new URL(input);
+      if (url.origin !== 'https://api.vapi.ai') return graph(input, init);
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer ' + env.VAPI_PRIVATE_KEY);
+      if (url.pathname === '/phone-number/' + source && init.method === 'GET')
+        return Response.json({ id: source, provider: 'twilio', status: 'active', number: '+16045550112' });
+      if (url.pathname === '/call' && init.method === 'POST') {
+        const call = JSON.parse(String(init.body));
+        assert.equal(call.phoneNumberId, source);
+        assert.deepEqual(call.customer, { number });
+        posts.push(call);
+        return Response.json({ id });
+      }
+      assert.equal(url.pathname, '/call/' + id);
+      assert.equal(init.method, 'GET');
+      const result = {
+        name: posts[0].name,
+        id,
+        phoneNumberId: source,
+        type: 'outboundPhoneCall',
+        customer: { number },
+      };
+      if (++polls === 1) return Response.json({ ...result, status: 'in-progress' });
+      const confirmation = posts[0].assistant.model.messages[0].content.match(
+        /Confirmed: table for 4 on [^"]+\./,
+      )?.[0];
+      assert.match(confirmation!, /7:30 PM under Taylor Reed/i);
+      return Response.json({
+        ...result,
+        status: 'ended',
+        endedReason: 'customer-ended-call',
+        artifact: {
+          messages: [
+            { role: 'bot', message: posts[0].assistant.firstMessage },
+            { role: 'user', message: 'Yes, go ahead.' },
+            { role: 'user', message: confirmation },
+          ],
+        },
+      });
+    });
+    assert.match(await turn('book a table for 4 at Cedar Bistro tomorrow night'), /what name/i);
+    assert.match(await turn('Taylor Reed'), /Cedar Bistro.*7:30pm.*call/i);
+    assert.equal(posts.length, 0);
+    assert.match(await turn('yea'), /call.*Cedar Bistro/i);
+    assert.equal(posts.length, 0);
+    assert.ok(await processCall());
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].assistant.firstMessage, /AI assistant.*transcribed.*Cedar Bistro/i);
+    for (let i = 0; i < 2; i++) {
+      await db().query("UPDATE bot_concierge_calls SET due_at=now() WHERE state='polling'");
+      assert.ok(await processCall());
+      if (!i) assert.equal(await deliverNext(api, undefined, browser), false);
+    }
+    await deliver();
+    assert.match(replies.at(-1)!, /Got you a table for 4 at Cedar Bistro.*7:30pm.*Taylor/);
+    assert.equal(posts.length, 1);
+    assert.equal(polls, 2);
+    await noDraft();
+  });
+  await t.test('verified private phone quote, yes, one call, one confirmed receipt', async () => {
+    await reset();
+    await setup();
+    process.env.HUGO_CONCIERGE = '1';
+    const dialed: string[] = [];
+    browser.concierge = {
+      enabled: () => true,
+      start: async (request, ok, check) => {
+        assert.ok(ok && (await check!()));
+        assert.equal(request.name, profile.name);
+        assert.equal(request.party, 4);
+        assert.equal(request.time, '19:30');
+        dialed.push(request.place);
+        return { status: 'pending', callId: 'call-123' };
+      },
+      check: async (request, id) => {
+        assert.equal(id, 'call-123');
+        return { status: 'confirmed' };
+      },
+    };
+    assert.match(
+      await turn('can u get the phone number to reserve a table at that korean place on robson?'),
+      /6044288414/,
+    );
+    await noDraft();
+    assert.match(await turn('what’s the address?'), /1128 Robson Street, Vancouver/i);
+    const request = 'hugo get me a table for 4 at that korean place on robson tomorrow night';
+    assert.match(await turn(request), /Kosoo.*4.*7:30pm.*call/i);
+    assert.equal(dialed.length, 0);
+    assert.match(await turn('yea'), /call/i);
+    const { processCall } = await import('../src/server/concierge-jobs');
+    await Promise.all([processCall(browser.concierge), processCall(browser.concierge)]);
+    assert.deepEqual(dialed, ['Kosoo Robson, Vancouver']);
+    await db().query('UPDATE bot_concierge_calls SET due_at=now()');
+    assert.ok(await processCall(browser.concierge));
+    await deliver();
+    assert.match(replies.at(-1)!, /table for 4.*Kosoo.*7:30pm.*Casey/i);
+    assert.equal(await processCall(browser.concierge), false);
+    assert.match(await turn('reschedule my reservation'), /unchanged.*reschedule.*Kosoo/i);
+    await reset();
+    await setup();
+    assert.match(await turn(request), /call/i);
+    assert.match(await turn('nah'), /cancel|stopped/i);
+    assert.equal(await processCall(browser.concierge), false);
+    delete browser.concierge;
+    delete process.env.HUGO_CONCIERGE;
+  });
+  await t.test('private call dispatch safety', async (calls) => {
+    const { processCall } = await import('../src/server/concierge-jobs');
+    type Tools = NonNullable<FormTransport['concierge']>;
+    const outgoing: Parameters<Tools['start']>[0][] = [];
+    const voice: Tools = {
+      enabled: () => true,
+      start: async (request) => {
+        outgoing.push(request);
+        throw Error('Simulated missing provider receipt');
+      },
+      check: async () => assert.fail('A missing provider ID cannot be polled'),
+    };
+    async function begin(place: string) {
+      await reset();
+      await setup();
+      process.env.HUGO_CONCIERGE = '1';
+      process.env.HUGO_VAPI_VENUES = JSON.stringify([
+        { place: place + ', Vancouver', number: '+16045550198', service: 'restaurant' },
+      ]);
+      outgoing.length = 0;
+      browser.concierge = voice;
+      return 'hugo book a table for 4 at ' + place + ' tomorrow at 7pm';
+    }
+    calls.after(() => {
+      delete browser.concierge;
+      delete process.env.HUGO_VAPI_VENUES;
+      delete process.env.HUGO_CONCIERGE;
+    });
+    await calls.test('a disabled provider or STOP before dispatch prevents dialing', async () => {
+      const request = await begin('Harbour Bistro');
+      browser.concierge = { ...voice, enabled: () => false };
+      assert.match(await turn(request), /calling is off|calls are off/i);
+      await noDraft();
+      assert.equal(await processCall(voice), false);
+      browser.concierge = voice;
+      assert.match(await turn(request), /4.*7pm.*call/i);
+      assert.match(await turn('yea'), /call/i);
+      await receive('stop-' + ++sequence, 'STOP');
+      assert.equal(await processCall(voice), false);
+      assert.deepEqual(outgoing, []);
+      const job = await db().query('SELECT state,payload FROM bot_concierge_calls WHERE chat_id=$1', [
+        metaChatId(account, peer),
+      ]);
+      assert.deepEqual(job.rows, [{ state: 'cancelled', payload: null }]);
+    });
+    await calls.test('changes require a new review and a lost dial receipt never retries', async () => {
+      assert.match(await turn(await begin('Garden Cafe')), /4.*7pm.*saved name/i);
+      assert.match(await turn('use a different name'), /what name/i);
+      assert.match(await turn('Taylor Reed'), /4.*7pm.*call/i);
+      const revised = await turn('actually for 2 in two days at 8pm instead');
+      assert.match(revised, /2.*8pm.*call/i);
+      assert.doesNotMatch(revised, /saved name/i);
+      const { localZone } = await import('../src/zone');
+      const { Temporal } = await import('@js-temporal/polyfill');
+      const editedAt = transcript.at(-2)!.created_time;
+      const revisedDate = Temporal.Instant.from(editedAt)
+        .toZonedDateTimeISO(localZone('America/Vancouver', editedAt))
+        .toPlainDate()
+        .add({ days: 2 });
+      assert.equal(await processCall(voice), false);
+      assert.match(await turn('yea'), /call/i);
+      const claims = await Promise.all([processCall(voice), processCall(voice)]);
+      assert.equal(claims.filter(Boolean).length, 1);
+      await deliver();
+      assert.equal(outgoing.length, 1);
+      assert.equal(outgoing[0].date, revisedDate.toString());
+      assert.equal(outgoing[0].name, 'Taylor Reed');
+      assert.equal(outgoing[0].party, 2);
+      assert.equal(outgoing[0].time, '20:00');
+      assert.match(replies.at(-1)!, /couldn’t verify.*before trying again/i);
+      assert.equal(await processCall(voice), false);
+    });
+    await calls.test('a replacement worker revokes a stalled pre-dial authorization', async () => {
+      assert.match(await turn(await begin('Sky Bistro')), /4.*7pm.*call/i);
+      assert.match(await turn('yes'), /call/i);
+      let mayResume: boolean | undefined;
+      const stalled: Tools = {
+        ...voice,
+        start: async (request, approved, current) => {
+          // Simulate an interrupted provider preflight and expiry without a sleep.
+          await db().query(
+            "UPDATE bot_concierge_calls SET due_at=now() WHERE chat_id=$1 AND state='dialing'",
+            [metaChatId(account, peer)],
+          );
+          await processCall(voice);
+          mayResume = approved && (await current!());
+          if (mayResume) outgoing.push(request);
+          return { status: 'uncertain' };
+        },
+      };
+      assert(await processCall(stalled));
+      await deliver();
+      assert.match(replies.at(-1)!, /couldn’t verify/i);
+      assert.equal(mayResume, false);
+      assert.deepEqual(outgoing, []);
+      assert.equal(await processCall(voice), false);
+    });
+  });
   await t.test(
     'saved details require a fresh quote and a direct yes, with one verified calendar write',
     async () => {
