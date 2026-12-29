@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import { mac, open, seal } from '../src/server/config.ts';
 import { metaChatId } from '../src/server/meta-config.ts';
-import { claimWorkers, releaseWorker } from '../src/server/worker-leases.ts';
+import { claimWorkers, releaseWorker, startWorkerHeartbeat } from '../src/server/worker-leases.ts';
 
 function percentiles(values) {
   if (!values.length) return null;
@@ -208,13 +208,16 @@ export async function simultaneousDMs({
   let next = 0;
   const results = await Promise.allSettled(
     leases.map(async (lease) => {
+      const heartbeat = startWorkerHeartbeat(lease);
       try {
         while (next++ < count) {
           check();
+          assert(await heartbeat.keep(), 'Worker lease expired');
           assert(await processOne());
           assert(await deliverOne());
         }
       } finally {
+        await heartbeat.stop();
         await releaseWorker(lease);
       }
     }),

@@ -1,5 +1,7 @@
 # Hugo private DM and capacity verification
 
+> [Latest worker recovery, AI capacity and group limits](recovery.md) · This page records an earlier configuration.
+
 > **Capacity update** · [See the current limits and deployed recovery tests](expansion.md). Earlier measurements below describe the previous configuration.
 
 December 28, 2026, 21:56 UTC

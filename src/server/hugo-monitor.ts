@@ -39,9 +39,9 @@ const healthQuery = {
   query_timeout: 1500,
   text: `WITH schema_probe AS (
     SELECT t.bot_approved, e.stop_candidate, e.ai_claim, d.defer_until, a.slow_status, a.status_due_at,
-      h.remaining, l.retry_at, u.estimated_usd, m.last_logged, pc.route, wl.slot
+      h.remaining, l.retry_at, u.estimated_usd, m.last_logged, pc.route, wl.slot, ai.usd, ai.ceiling, ai.blocked_until
     FROM threads t, events e, deliveries d, bot_actions a, bot_history_usage h,
-      bot_history_limits l, bot_model_usage u, bot_monitor_alerts m, bot_provider_calls pc, bot_worker_leases wl LIMIT 0
+      bot_history_limits l, bot_model_usage u, bot_monitor_alerts m, bot_provider_calls pc, bot_worker_leases wl, bot_ai_capacity ai LIMIT 0
   )
   SELECT account_id,self_id,bot_handle,bot_direct_since,all_chats,meta_dm_key,meta_dm_since,
     meta_checked_at,meta_credential,meta_issue,unipile_offline,interrupted,
@@ -149,10 +149,12 @@ export function monitorWarnings(s: Activity) {
   }
   if (s.replyP95Ms !== null && s.replyP95Ms >= threshold('HUGO_REPLY_WARN_MS', 8000, 600000))
     warnings.push('slow_replies');
-  return warnings;
+  return [...new Set(warnings)];
 }
 
 type Totals = {
+  ai_high: boolean;
+  ai_cooldown: boolean;
   failed_event: boolean;
   stale_event: boolean;
   allowance: number | null;
@@ -174,6 +176,8 @@ const totalsQuery = {
   text: `SELECT h.allowance,h.remaining,h.reset_at,h.checked_at,l.retry_at,
     EXISTS(SELECT 1 FROM events WHERE retries>=4 AND body IS NULL AND received_at>now()-interval '1 hour') AS failed_event,
     EXISTS(SELECT 1 FROM events WHERE body IS NOT NULL AND run_at<now()-interval '30 seconds') AS stale_event,
+    EXISTS(SELECT 1 FROM bot_ai_capacity WHERE month=date_trunc('month',now() AT TIME ZONE 'UTC')::date AND usd>=ceiling*0.8) AS ai_high,
+    EXISTS(SELECT 1 FROM bot_ai_capacity WHERE blocked_until>now()) AS ai_cooldown,
     u.calls,u.searches,u.usd,u.unpriced,d.sent,d.failed,d.overdue,to_regclass('bot_latency') IS NOT NULL AS latency
   FROM (
     SELECT coalesce(sum(calls),0)::int AS calls,coalesce(sum(searches),0)::int AS searches,
@@ -214,6 +218,8 @@ export async function botActivity(accountId?: string): Promise<Activity> {
         checkedAt: r.checked_at.toISOString(),
       };
     if (r.retry_at) state.historyRetryAt = r.retry_at.toISOString();
+    if (r.ai_high) state.alerts.push('spend_high');
+    if (r.ai_cooldown) state.alerts.push('ai_cooldown');
     state.callsToday = r.calls;
     if (r.stale_event) state.alerts.push('inbox_backlog');
     if (r.failed_event) state.alerts.push('inbox_failed');

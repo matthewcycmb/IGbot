@@ -276,3 +276,16 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS ai_claim uuid;
 CREATE INDEX IF NOT EXISTS hugo_active_ai_claims ON events(chat_id,run_at)
   WHERE ai_claim IS NOT NULL AND body IS NOT NULL;
 ALTER TABLE organizer ADD COLUMN IF NOT EXISTS unipile_offline boolean NOT NULL DEFAULT false;
+
+-- Shared, anonymous monthly model admission. Includes outstanding estimates
+-- so a worker that disappears cannot silently refund a possibly paid request.
+CREATE TABLE IF NOT EXISTS bot_ai_capacity (
+  provider text NOT NULL CHECK(provider IN ('kimi','openai')),
+  month date NOT NULL,
+  usd numeric(20,10) NOT NULL DEFAULT 0 CHECK (usd >= 0),
+  ceiling numeric(20,10) NOT NULL CHECK (ceiling>0),
+  blocked_until timestamptz NOT NULL DEFAULT '-infinity',
+  last_failure timestamptz NOT NULL DEFAULT '-infinity',
+  failures integer NOT NULL DEFAULT 0,
+  PRIMARY KEY(provider,month)
+);

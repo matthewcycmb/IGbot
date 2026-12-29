@@ -143,7 +143,8 @@ export async function transcribeAttachment(
     );
     if (!audio) return;
     const { default: OpenAI } = await import('openai');
-    const client = new OpenAI({ apiKey: key, maxRetries: 0, timeout: 12000 });
+    const { modelFetch } = await import('../server/model-capacity');
+    const client = new OpenAI({ fetch: modelFetch('openai'), apiKey: key, maxRetries: 0, timeout: 12000 });
     const result = await client.audio.transcriptions.create({
       model: 'gpt-transcribe',
       file: audio,

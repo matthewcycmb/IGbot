@@ -3,6 +3,7 @@ import { channelOwner, isMetaChat } from './meta-config';
 import { metaRecipient } from './meta-routing';
 import { MetaError } from './meta-client';
 import { beginMetaTyping } from './meta-typing';
+import { leaseMs, startTurnHeartbeat } from './worker-leases';
 import { isDeepStrictEqual } from 'node:util';
 import { appointmentPlan, withAppointment } from './appointment-plan';
 import { groupAppointment } from './booked-appointment';
@@ -896,6 +897,15 @@ async function currentTurn(
 export async function processNext(api: Client, ai?: BotAI, transport?: FormTransport) {
   const prepared = await prepareNext(api, ai, transport);
   if (typeof prepared === 'boolean') return prepared;
+  const heartbeat = startTurnHeartbeat(prepared.job.id, prepared.claim);
+  try {
+    return await finishTurn(prepared, ai);
+  } finally {
+    await heartbeat.stop();
+  }
+}
+
+async function finishTurn(prepared: Exclude<Awaited<ReturnType<typeof prepareNext>>, boolean>, ai?: BotAI) {
   const { job, org, thread, turn, claim } = prepared;
   // No transaction or borrowed pool client spans either external model call.
   const finishTyping = beginMetaTyping(org, thread, claim);
@@ -1032,10 +1042,10 @@ async function prepareNext(api: Client, ai?: BotAI, transport?: FormTransport) {
             if (await currentTurn(c, org, t, job, turn, 'inbox_expired')) {
               const claim = randomUUID();
               const reserved = await c.query(
-                `UPDATE events SET ai_claim=$2,run_at=clock_timestamp()+interval '75 seconds',
+                `UPDATE events SET ai_claim=$2,run_at=clock_timestamp()+$3*interval '1 millisecond',
                   retries=retries+CASE WHEN ai_claim IS NULL THEN 0 ELSE 1 END
                  WHERE id=$1 AND (ai_claim IS NULL OR retries<3)`,
-                [job.id, claim],
+                [job.id, claim, leaseMs],
               );
               if (reserved.rowCount) return { job, org, thread: t, turn, claim };
             }

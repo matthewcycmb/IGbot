@@ -1,3 +1,4 @@
+import { modelFetch } from './model-capacity';
 // Run one bounded Agent S3 turn. Only the API client sees the application
 // credential. Only the in-memory, sanitized choice panel becomes an image.
 import { spawn } from 'node:child_process';
@@ -13,7 +14,11 @@ export type Inference = (prompt: string, png: Buffer, signal: AbortSignal) => Pr
 // The cloud selector passes only sanitized labels, never a fabricated image.
 export const inferControl: Inference = async (prompt, png, signal) => {
   const model = botModel();
-  const result = await new OpenAI({ maxRetries: 0, timeout: 9500 }).responses.create(
+  const result = await new OpenAI({
+    fetch: modelFetch('openai'),
+    maxRetries: 0,
+    timeout: 9500,
+  }).responses.create(
     {
       model,
       store: false,

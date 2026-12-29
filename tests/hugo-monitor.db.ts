@@ -286,3 +286,103 @@ test('cloud wakeups track inline nudges, newly due work, deferrals and cancellat
   const followUp = await queuedWork();
   assert.ok(followUp.delay && followUp.delay > 55000 && followUp.delay <= 60000);
 });
+
+test('all workers share AI reserves, reconcile known costs and never retry an uncertain charge', async () => {
+  const { guardedModelFetch } = await import('../src/server/model-capacity');
+  const { controlDb } = await import('../src/server/db');
+  try {
+    const gate = Promise.withResolvers<void>();
+    let sent = 0;
+    const provider = async () => {
+      sent++;
+      await gate.promise;
+      return Response.json({ usage: { cost: 0.0002 } });
+    };
+    const call = () =>
+      guardedModelFetch('kimi', provider, 0.003)('https://openrouter.ai/api/v1/chat/completions');
+    let rejected = 0;
+    const timer = setTimeout(() => gate.resolve(), 3000);
+    const batch = Array.from({ length: 30 }, async () => {
+      const r = await call();
+      if (!r.ok && ++rejected === 27) gate.resolve();
+      return r;
+    });
+    const first = await Promise.race(batch);
+    assert.equal(first.status, 429);
+    const settled = await Promise.all(batch);
+    clearTimeout(timer);
+    assert.equal(settled.filter((r) => r.ok).length, 3);
+    assert.equal(sent, 3);
+    assert.equal((await call()).status, 200);
+    const snapshot = async () =>
+      (
+        await db().query(
+          'SELECT usd::float AS usd, blocked_until>now() AS blocked FROM bot_ai_capacity WHERE provider=$1',
+          ['kimi'],
+        )
+      ).rows[0];
+    assert.equal((await snapshot()).usd, 0.0008);
+    const timeout = guardedModelFetch(
+      'kimi',
+      async () => {
+        throw new Error('aborted');
+      },
+      0.003,
+    );
+    await assert.rejects(timeout('https://openrouter.ai/api/v1/chat/completions'), /aborted/);
+    assert.equal((await snapshot()).usd, 0.0018);
+    const limited = guardedModelFetch(
+      'kimi',
+      async () => new Response(null, { status: 429, headers: { 'retry-after': '120' } }),
+      0.003,
+    );
+    assert.equal((await limited('https://openrouter.ai/api/v1/chat/completions')).status, 429);
+    assert.equal((await snapshot()).blocked, true);
+    assert.equal((await call()).status, 429);
+    assert.equal(sent, 4);
+    const openai = guardedModelFetch(
+      'openai',
+      async () =>
+        Response.json({ model: 'gpt-6-luna', output: [], usage: { input_tokens: 100, output_tokens: 20 } }),
+      1,
+    );
+    assert.equal((await openai('https://api.openai.com/v1/responses')).status, 200);
+    assert.equal(
+      (await db().query("select usd::float from bot_ai_capacity where provider='openai'")).rows[0].usd,
+      0.00002,
+    );
+    assert((await monitorSnapshot()).alerts.includes('ai_cooldown'));
+  } finally {
+    await controlDb()
+      .query('delete from bot_ai_capacity')
+      .catch(() => {});
+  }
+});
+
+test('cancelled requests, unknown charges, lower limits and sustained failures stay isolated', async () => {
+  const { guardedModelFetch, modelFetch } = await import('../src/server/model-capacity');
+  const cap = 0.003;
+  const target = 'https://openrouter.ai/api/v1/chat/completions';
+  const request = guardedModelFetch('kimi', async () => new Response('unpriced'), cap);
+  await assert.rejects(request(target, { signal: AbortSignal.abort() }));
+  assert.equal((await db().query('select * from bot_ai_capacity')).rowCount, 0);
+  assert.equal(await (await request(target)).text(), 'unpriced');
+  await db().query("UPDATE bot_ai_capacity SET ceiling=usd WHERE provider='kimi'");
+  assert.equal((await request(target)).status, 429);
+  assert((await monitorSnapshot()).alerts.includes('spend_high'));
+  const down = guardedModelFetch('openai', async () => new Response(null, { status: 500 }), 2);
+  const url = 'https://api.openai.com/v1/responses';
+  for (let i = 0; i < 3; i++) assert.equal((await down(url)).status, 500);
+  assert.equal((await down(url)).status, 429);
+  await db().query('DELETE FROM bot_ai_capacity');
+  process.env.HUGO_CLOUD = '1';
+  try {
+    for (const cap of ['0', 'malformed', '-1']) {
+      process.env.HUGO_KIMI_MONTH_USD = cap;
+      assert.throws(() => modelFetch('kimi'), /ceiling/);
+    }
+  } finally {
+    delete process.env.HUGO_CLOUD;
+    delete process.env.HUGO_KIMI_MONTH_USD;
+  }
+});

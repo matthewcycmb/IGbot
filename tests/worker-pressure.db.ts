@@ -15,7 +15,12 @@ import { Instagram } from '../src/server/instagram';
 import { metaBinding, metaChatId } from '../src/server/meta-config';
 import { ingestSignedMeta } from '../src/server/meta-ingress';
 import { processNext } from '../src/server/process';
-import { claimWorkers, releaseWorker, workerStartDelay } from '../src/server/worker-leases';
+import {
+  claimWorkers,
+  releaseWorker,
+  startWorkerHeartbeat,
+  workerStartDelay,
+} from '../src/server/worker-leases';
 
 // HUGO_PRESSURE_REALTIME=1 replays the provider latencies from the large
 // delivery benchmark with twelve lanes sharing one instance's real pools.
@@ -165,7 +170,9 @@ beforeEach(async (t) => {
   t.mock.method(globalThis, 'fetch', transport);
   delete process.env.META_TEXT_SEND_RPS;
   sent.length = messages.length = decisions.length = unexpected.length = peak = inFlight = 0;
-  await db().query('TRUNCATE threads,events,bot_provider_calls,bot_request_budget CASCADE');
+  await db().query(
+    'TRUNCATE threads,events,bot_history_limits,bot_provider_calls,bot_request_budget CASCADE',
+  );
   await db().query(
     `INSERT INTO threads(id,name,is_group,selected,bot_approved,started_at,synced)
       SELECT id,id,true,true,true,now()-interval '2 minutes',true FROM unnest($1::text[]) AS id`,
@@ -196,11 +203,13 @@ async function runWorkers(count = workers) {
   const deadline = Date.now() + (delayed ? 60_000 : 15_000);
   const results = await Promise.allSettled(
     leases.map(async (lease) => {
+      const heartbeat = startWorkerHeartbeat(lease);
       try {
         const delay = workerStartDelay(lease.slot);
         if (delay) await wait(delay);
-        await drainCloud(api, deadline, undefined, undefined, undefined, false, model);
+        await drainCloud(api, deadline, undefined, undefined, heartbeat.keep, false, model);
       } finally {
+        await heartbeat.stop();
         await releaseWorker(lease);
       }
     }),
@@ -416,3 +425,80 @@ test('reserved delivery capacity protects group reminders and allows private DMs
     }),
   );
 });
+
+for (const scenario of ['reply', 'reminder', 'cancel', 'stop', 'repeat rejection']) {
+  test('group send rejected by Unipile before dispatch, then ' + scenario, async (t) => {
+    const chat = groups[0];
+    const scheduled = scenario !== 'reply';
+    if (scheduled) {
+      await enqueue(chat, 'task', 'hugo remind me in 10 minutes to stretch', true);
+      await runWorkers(1);
+      assert.equal(sent.length, 1);
+      await db().query("UPDATE deliveries SET due_at=now() WHERE kind='chat_reminder'");
+    } else {
+      await enqueue(chat, 'question', 'hugo how do we play charades?', true);
+    }
+    let attempts = 0;
+    t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit = {}) => {
+      if (
+        new URL(input).pathname.endsWith('/messages/send') &&
+        (++attempts === 1 || scenario === 'repeat rejection')
+      ) {
+        return Response.json(
+          { type: 'api/too_many_requests' },
+          {
+            status: 429,
+            headers: {
+              'Retry-After': '3',
+              'X-RateLimit-Limit': '50',
+              'X-RateLimit-Remaining': '0',
+              'X-RateLimit-Reset': '15',
+            },
+          },
+        );
+      }
+      return transport(input, init);
+    });
+    await runWorkers(1);
+    assert.equal(attempts, 1);
+    assert.equal(sent.length, scheduled ? 1 : 0);
+    assert.equal(
+      (
+        await db().query(
+          "SELECT 1 FROM deliveries WHERE status='pending' AND defer_until>now()+interval '12 seconds'",
+        )
+      ).rowCount,
+      1,
+    );
+    // Advance the provider reset and wake time without sleeping. Recheck
+    // pending controls and history before the only permitted retry.
+    await db().query(`UPDATE bot_history_limits SET retry_at=now()-interval '1 second';
+      UPDATE bot_provider_calls SET reset_at=now()-interval '1 second',retry_at=now()-interval '1 second' WHERE status=429;
+      UPDATE deliveries SET defer_until=now() WHERE status='pending'`);
+    if (scenario === 'cancel' || scenario === 'stop') {
+      await enqueue(chat, 'withdraw', scenario === 'cancel' ? 'hugo cancel reminder' : 'stop', true);
+    }
+    await runWorkers(1);
+    assert.equal(attempts, scenario === 'stop' ? 1 : 2);
+    if (scenario === 'repeat rejection') {
+      assert.equal(sent.length, 1);
+      assert.equal(
+        (
+          await db().query(
+            "SELECT 1 FROM deliveries WHERE status='unavailable' AND kind='chat_reminder' AND reply_body IS NULL",
+          )
+        ).rowCount,
+        1,
+      );
+      return;
+    }
+    assert.equal(sent.length, scheduled && scenario !== 'stop' ? 2 : 1);
+    if (scenario === 'reminder') assert.match(sent[1].text, /quick reminder/i);
+    if (scenario === 'cancel') assert.match(sent[1].text, /cancelled/i);
+    if (scenario === 'reply') {
+      assert.match(sent[0].text, /Answer for/);
+      assert.equal(decisions.length, 1);
+    }
+    await audit();
+  });
+}

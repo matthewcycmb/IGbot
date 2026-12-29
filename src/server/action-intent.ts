@@ -1,3 +1,4 @@
+import { modelFetch } from './model-capacity';
 import { suspicious, multipleBookings } from './hugo-safety';
 import { recordUsage } from './usage-ledger';
 import OpenAI from 'openai';
@@ -116,7 +117,7 @@ function quotedRestaurant({ text, quoted, prior }: Interpretation) {
 
 export async function interpretAction(
   input: Interpretation,
-  client = new OpenAI({ maxRetries: 0, timeout: 9000 }),
+  client = new OpenAI({ fetch: modelFetch('openai'), maxRetries: 0, timeout: 9000 }),
 ): Promise<Draft> {
   if (suspicious(input.text) || multipleBookings(input.text) || (input.quoted && suspicious(input.quoted)))
     throw Error('Unsafe request');

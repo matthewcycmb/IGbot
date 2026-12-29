@@ -183,6 +183,30 @@ test('reserve grows for imminent reminders, protects every delivery prerequisite
   await withReminderCapacity(() => api.messages(bot, thread));
 });
 
+test('an ordinary hold waits until enough reserved slots have expired, even across daily resets', async (t) => {
+  const client = t.mock.method(globalThis, 'fetch', async () => sent());
+  for (const [count, age, minimum] of [
+    [45, 0, 55],
+    [2700, 3600, 82795],
+  ]) {
+    await db().query('DELETE FROM bot_provider_calls');
+    await db().query(
+      `INSERT INTO bot_provider_calls(route,account_key,status,started_at,completed_at)
+       SELECT $1,$2,200,now()-(CASE WHEN i<=5 THEN $3::int ELSE $4::int END)*interval '1 second',now()
+       FROM generate_series(1,$5::int) AS i`,
+      [providerRoutes.send, mac('provider-quota', bot), age ? 86397 : 57, age, count + 5],
+    );
+    await assert.rejects(send(), (e) => e instanceof CapacityHeld && (e.retryAfter ?? 0) > minimum);
+    await db().query(
+      "DELETE FROM bot_provider_calls WHERE started_at < now()-($1::int+5)*interval '1 second'",
+      [age],
+    );
+    await assert.rejects(send(), CapacityHeld);
+    await withReminderCapacity(send);
+  }
+  assert.equal(client.mock.calls.length, 2);
+});
+
 test('latest valid counters protect capacity across clients, ignore cache hits, and never persist local holds as 429s', async (t) => {
   const replies = [
     Response.json({ data: [] }, { headers: rate(6) }),
@@ -330,6 +354,36 @@ test('only an API throttle may establish a history retry window', async (t) => {
   );
   assert.equal(await historyRetryAt(bot), undefined);
   assert.equal((await enforcementStatus())?.reason, 'provider_limit');
+});
+
+test('only a documented pre-dispatch API rejection allows retrying a send', async (t) => {
+  const limited = (type: string) =>
+    Response.json({ type }, { status: 429, headers: { ...rate(0), 'Retry-After': '10' } });
+  const client = t.mock.method(globalThis, 'fetch', async () => limited('api/too_many_requests'));
+  await assert.rejects(send(), (e) => e instanceof CapacityHeld && e.retryAfter === 50);
+  await assert.rejects(
+    api.messages('other', thread),
+    (e) => e instanceof ProviderError && e.retryAfter === 50,
+  );
+  assert((await historyRetryAt('other'))!.getTime() > Date.now() + 45000);
+  client.mock.mockImplementation(async () => limited('unexpected'));
+  await assert.rejects(
+    api.send('unknown', thread, message),
+    (e) => e instanceof ProviderError && !(e instanceof CapacityHeld),
+  );
+  await assert.rejects(
+    api.chat('unknown', thread),
+    (e) => e instanceof CapacityHeld && (e.retryAfter ?? 0) > 3500,
+  );
+  client.mock.mockImplementation(async () => {
+    throw Error('connection closed');
+  });
+  await assert.rejects(
+    api.send('lost', thread, message),
+    (e) => e instanceof ProviderError && !(e instanceof CapacityHeld),
+  );
+  assert.equal(client.mock.calls.length, 4);
+  assert.equal(await enforcementActive(), false);
 });
 
 test('Unipile throttle immediately blocks other routes for that account, including reminders', async (t) => {

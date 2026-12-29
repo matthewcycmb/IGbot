@@ -1,5 +1,7 @@
 # Hugo launch review, December 28, 2026
 
+> [Latest worker recovery, AI capacity and group limits](recovery.md) · This page records an earlier configuration.
+
 > **Capacity update** · [See the current limits and deployed recovery tests](expansion.md). Earlier measurements below describe the previous configuration.
 
 > **Current release** · See [launch capacity and costs](launch.md), [100,000 simulated users](evidence/launch-method.md) and [group controls](controls.md). The interactive assessment, PDF and original tests below describe an earlier pilot with a shared 300-turn hourly cap. That cap has been removed.

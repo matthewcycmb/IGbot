@@ -111,8 +111,17 @@ export function agreementClassifier(client: OpenAI, model: string): Classifier {
 export function configuredClassifier(): Classifier | undefined {
   if (!process.env.OPENAI_API_KEY || process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
   let classify: Classifier | undefined;
-  return (input) => {
-    classify ??= agreementClassifier(new OpenAI({ timeout: 3500, maxRetries: 0 }), plannerModel());
+  return async (input) => {
+    if (!classify) {
+      const dispatch =
+        process.env.APPROVED_SCOPE === 'bot' && process.env.HUGO_CLOUD === '1'
+          ? (await import('../server/model-capacity')).modelFetch('openai')
+          : fetch;
+      classify = agreementClassifier(
+        new OpenAI({ fetch: dispatch, timeout: 3500, maxRetries: 0 }),
+        plannerModel(),
+      );
+    }
     return classify(input);
   };
 }

@@ -28,7 +28,7 @@ import {
   instanceWorkerLimit,
   workerDemand,
   workerStartDelay,
-  refreshWorker,
+  startWorkerHeartbeat,
   releaseWorker,
   workerLimit,
   type Lease,
@@ -176,12 +176,18 @@ async function settleLanes(started: Promise<void>[]) {
   // Wait for every lane even if a sibling fails. An early callback return
   // lets the serverless runtime suspend unrelated in-flight work.
   const results = await Promise.allSettled(started);
-  if (results.some((r) => r.status === 'rejected')) console.warn('Hugo worker interrupted, queue retained');
+  const interrupted = results.some((r) => r.status === 'rejected');
+  if (interrupted) console.warn('Hugo worker interrupted, queue retained');
+  return interrupted;
 }
 
 export async function wakeCloud(deadline = Date.now() + 100000) {
   for (const lane of lanes.keys()) lane.signal();
-  await settleLanes(await startLanes(deadline));
+  if (await settleLanes(await startLanes(deadline))) {
+    // A failed model finalization can leave its encrypted input reserved.
+    // Give the queue one supervised restart within this invocation's budget.
+    if (Date.now() < deadline && (await canWork())) await recoverWorkers(deadline);
+  }
 }
 
 const production = 'hugo-instagram.vercel.app';
@@ -222,7 +228,7 @@ async function requestWorker() {
 // when the tick arrives. Recheck while work is queued so a released or
 // expired lease can be replaced without waiting another minute.
 export async function recoverWorkers(deadline: number, primary = false) {
-  const running: Promise<void>[] = [];
+  const running: Promise<unknown>[] = [];
   const width = instanceWorkerLimit();
   let remaining = primary ? Math.min(2, Math.ceil(workerLimit() / width) - 1) : 0;
   for (const lane of lanes.keys()) lane.signal();
@@ -231,9 +237,9 @@ export async function recoverWorkers(deadline: number, primary = false) {
     while (Date.now() + 2000 < deadline && (await canWork())) {
       const demand = await workerDemand();
       if (!demand.ready) {
-        // A crashed invocation can leave both the worker slot and its AI
-        // reservation occupied. In that case no lane owns the usual timer.
-        if (!primary || demand.free) break;
+        // A crash can strand the timer slot and a future AI reservation
+        // even when all other worker slots are free. Watch it from cron.
+        if (!primary) break;
         const { delay } = await queuedWork();
         if (!delay || Date.now() + delay + 2000 >= deadline) break;
         await new Promise((resolve) => setTimeout(resolve, delay + 15));
@@ -255,22 +261,23 @@ async function runLane(deadline: number, lease: Lease) {
   const wake = new CloudWake();
   const api = new Instagram(process.env.UNIPILE_API_KEY!);
   const questions = new Map<string, FollowUpTarget>();
-  let refreshed = Date.now();
-  let owned = true;
-  async function keepLease(waitMs = 0) {
-    if (Date.now() - refreshed < Math.min(30000, 70000 - waitMs)) return owned;
-    refreshed = Date.now();
-    owned = await refreshWorker(lease);
-    return owned;
-  }
+  const heartbeat = startWorkerHeartbeat(lease);
   const active = (async () => {
     const delay = workerStartDelay(lease.slot);
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     do {
       wake.pending = false;
-      await drainCloud(api, deadline, (q) => questions.set(q.chatId, q), wake, keepLease, lease.slot === 1);
-    } while (owned && wake.pending && Date.now() < deadline && (await canWork()));
+      await drainCloud(
+        api,
+        deadline,
+        (q) => questions.set(q.chatId, q),
+        wake,
+        heartbeat.keep,
+        lease.slot === 1,
+      );
+    } while (wake.pending && Date.now() < deadline && (await heartbeat.keep()) && (await canWork()));
   })().finally(async () => {
+    await heartbeat.stop();
     lanes.delete(wake);
     await releaseWorker(lease);
   });

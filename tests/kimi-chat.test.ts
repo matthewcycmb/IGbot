@@ -153,6 +153,71 @@ test('a brevity request is part of a standalone question, never a second instruc
     assert.equal(standaloneQuestion(input(q)), undefined, q);
 });
 
+test('casual standalone science and definition questions use one short request without prior DM context', async () => {
+  const questions: string[] = [];
+  const { ai, astra } = clients(async (_, init) => {
+    const { messages } = JSON.parse(String(init?.body));
+    assert.equal(messages.length, 2);
+    assert.doesNotMatch(String(init?.body), /PRIVATE_TURN|hidden-peer|opaque-id/);
+    questions.push(messages[1].content);
+    return Response.json(completion('Here’s a short fact.'));
+  });
+  for (const text of [
+    'hey what’s a pangolin? one line pls',
+    'yo what is cioppino?',
+    'quick q: why is the sky blue?',
+    'hi, could u explain gravity?',
+    'can u pls explain a haiku?',
+    'how long do otters live?',
+    'how big is a blue whale?',
+    'can penguins fly?',
+    'is a whale a mammal?',
+    'do sea otters swim?',
+    'how fast can cheetahs run?',
+    'How tall is a giraffe?',
+  ]) {
+    const turn = input(text);
+    turn.metaDirect = true;
+    turn.history.unshift({ ...turn.history[0], id: 'other', text: 'PRIVATE_TURN' });
+    assert.deepEqual(await ai.decide(turn), { kind: 'answer', text: 'Here’s a short fact.' });
+    assert.equal(questions.at(-1), text);
+  }
+  assert.equal(questions.length, 12);
+  assert.deepEqual(astra, []);
+});
+
+test('casual openings cannot convert real-world requests, personal data or follow-ups to Kimi questions', () => {
+  for (const q of [
+    'hey what’s my password?',
+    'yo why is he late?',
+    'quick q: what is the weather?',
+    'hey where can we get food?',
+    'hey what’s the plan tonight?',
+    'hey can you explain this?',
+    'can u pls remind me to eat?',
+    'hi, what is a good phone number?',
+    'how fast can they run?',
+    'can penguins fly? book a flight',
+    'how tall is Alice?',
+    'is a flight a good deal?',
+    'how big is a table?',
+    'what’s a mammal? tell me about @ava',
+  ])
+    assert.equal(standaloneQuestion(input(q)), undefined, q);
+});
+
+test('an educational question timeout tries Kimi once and falls back to Astra once', async () => {
+  const { ai, astra, attempts } = clients(async () => {
+    throw new DOMException('timeout', 'TimeoutError');
+  });
+  assert.deepEqual(await ai.decide(input('how long do sea otters live?')), {
+    kind: 'answer',
+    text: 'Fallback reply.',
+  });
+  assert.equal(attempts(), 1);
+  assert.deepEqual(astra, ['gpt-6.3-astra']);
+});
+
 function exchange(text = 'what does it eat?') {
   const turn = input(text);
   turn.metaDirect = true;
@@ -400,4 +465,25 @@ test('only an explicitly enabled, dedicated bot can configure Kimi', (t) => {
   process.env.HUGO_KIMI_ENABLED = '1';
   delete process.env.OPENROUTER_API_KEY;
   assert.equal(configuredChat(), undefined);
+});
+
+test('Luna opt-in covers linked facts only, leaving group context and plans on Astra', async (t) => {
+  const prior = process.env.HUGO_LUNA_FACTS;
+  t.after(() => {
+    if (prior === undefined) delete process.env.HUGO_LUNA_FACTS;
+    else process.env.HUGO_LUNA_FACTS = prior;
+  });
+  process.env.HUGO_LUNA_FACTS = '1';
+  const { ai, prompts, astra, attempts } = clients(async () => assert.fail('unexpected Kimi call'), {
+    kind: 'answer',
+    text: 'They eat ants.',
+  });
+  const turn = exchange('what do they eat?');
+  await ai.decide(turn);
+  await ai.decide({ ...turn, direct: false, metaDirect: false });
+  await ai.decide(input('Can we plan dinner this Friday?'));
+  assert.deepEqual(astra, ['gpt-6-luna', 'gpt-6.3-astra', 'gpt-6.3-astra']);
+  assert.equal(attempts(), 0);
+  assert.equal(prompts[0].text.format.name, 'hugo_fact_reply');
+  assert(!prompts[0].tools);
 });

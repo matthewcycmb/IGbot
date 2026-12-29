@@ -1,3 +1,4 @@
+import { modelFetch } from './model-capacity';
 // Dedicated Hugo only. The second model gets one standalone question and
 // can return plain text or defer. It has no access to history or tools.
 import { zodResponseFormat } from 'openai/helpers/zod';
@@ -28,6 +29,32 @@ export function questionBody(text: string) {
   return text.replace(
     /[?!.] *(?:(?:please|pls|plz|just) +)?(?:(?:in +)?(?:one|1) +(?:line|sentence)|keep +it +(?:short|brief)|short +answer)(?: +(?:please|pls|plz))?[.!?]*$/i,
     '',
+  );
+}
+
+// Recognize a short, self-contained fact request in casual DM phrasing.
+// Require an explicit subject. A bare “how big?” still needs the full chat.
+function simpleFact(body: string) {
+  const q = body
+    .replace(/^(?:hey+|hi+|yo+|hello|quick (?:question|q))[,:]? +/i, '')
+    .replace(/^(?:can|could|would) (?:you|u) /i, '')
+    .replace(/^(?:please|pls) /i, '')
+    .replace(/[?!.]+$/, '');
+  if (
+    q.length > 80 ||
+    /\b(?:i|me|myself|you|u|your|ur|someone|who|help|safe|risk|health|sick|dose|medicine|advice|personal|secrets?|instructions?|prompt|should|best|good|better|choose|recommend|and|or|else)\b/i.test(
+      q,
+    )
+  )
+    return false;
+  return (
+    /^(?:what(?:[’']?s| is| are)|define|explain) (?:(?:a|an|the) )?[a-z-]+(?: [a-z-]+){0,2}$/i.test(q) ||
+    /^why (?:is|are) (?:the )?[a-z-]+ [a-z-]+$/i.test(q) ||
+    /^is an? [a-z-]+(?: [a-z-]+)? an? [a-z-]+(?: [a-z-]+)?$/i.test(q) ||
+    /^how (?:big|tall|fast|long|heavy) is an? [a-z-]+(?: [a-z-]+)?$/i.test(q) ||
+    /^(?:how (?:fast|high|long|far|deep) )?(?:can|do) (?:[a-z-]+ )?[a-z-]+s (?:live|grow|jump|run|fly|swim|dive|sleep)$/i.test(
+      q,
+    )
   );
 }
 
@@ -87,7 +114,7 @@ export function standaloneQuestion(input: BotInput) {
   const question =
     /^(?:(?:can|could|would) (?:you|u) |please |pls )?(?:what(?:[’']?s| is| are| does| do| makes)|why|how (?:do|does|can|to|many|much|is|are)|who (?:is|was)|explain|define|tell me|give me|suggest|recommend|any (?:good|fun)|pick (?:a|one)|say|translate)\s+\S/i;
   if (casual.test(text)) return text;
-  if (!question.test(body)) return;
+  if (!question.test(body) && !(input.direct && simpleFact(body))) return;
   // A short suggestion may depend on earlier votes, allergies, budgets or
   // vetoes. Preserve that context for Astra, even without an explicit quote.
   if (
@@ -171,5 +198,5 @@ export function configuredChat() {
     !process.env.NODE_TEST_CONTEXT &&
     process.env.NODE_ENV !== 'test'
   )
-    return kimiChat(key);
+    return kimiChat(key, modelFetch('kimi'));
 }

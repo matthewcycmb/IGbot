@@ -5,7 +5,13 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { db, owner } from '../src/server/db';
-import { claimWorkers, refreshWorker, releaseWorker, workerStartDelay } from '../src/server/worker-leases';
+import { guardedModelFetch } from '../src/server/model-capacity';
+import {
+  claimWorkers,
+  startWorkerHeartbeat,
+  releaseWorker,
+  workerStartDelay,
+} from '../src/server/worker-leases';
 import { drainCloud } from '../src/server/cloud';
 import { processNext, type Client } from '../src/server/process';
 import { parseMetaEvents, verifyMetaSignature } from '../src/server/meta-events';
@@ -52,7 +58,7 @@ function setup(lab: Lab, key: string) {
     OPENAI_API_KEY: 'fake',
     OPENROUTER_API_KEY: '',
     HUGO_INSTANCE_WORKERS: String(lab.slots),
-    HUGO_MAX_WORKERS: String(lab.slots * 3),
+    HUGO_MAX_WORKERS: String(Math.min(30, lab.slots * 3)),
     IGBOT_RECORD_USAGE: '1',
     META_TYPING_ENABLED: '1',
     META_TEXT_SEND_RPS: '100',
@@ -80,12 +86,22 @@ function setup(lab: Lab, key: string) {
   configured = true;
 }
 const api = new Proxy({} as Client, { get: () => assert.fail('unexpected provider') });
+const syntheticModel = guardedModelFetch(
+  'kimi',
+  async () => {
+    await sleep(1200);
+    return Response.json({ usage: { cost: 0.0002 } });
+  },
+  1,
+);
 const model: BotAI = {
   async decide(input) {
     const m = input.history.at(-1)!;
     const i = Number(m.id.slice(7));
     assert(input.direct && input.addressed && m.id === 'source-' + i && m.text === fixtures[i % 4][0]);
-    await sleep(1200);
+    const completion = await syntheticModel('https://example.invalid/model');
+    assert(completion.ok);
+    await completion.json();
     return { kind: 'answer', text: fixtures[i % 4][1] };
   },
   async restaurants() {
@@ -144,6 +160,9 @@ async function exercise(action: string, n: number, slots: number) {
       'select count(*)::int n from events where ai_claim is not null and run_at>now()',
     );
     assert.equal(r.rows[0].n, 1);
+    await db().query(
+      "insert into bench_control(job) select 'lost:'||chat_id from events where ai_claim is not null",
+    );
     return { abandoned: leases[0].slot, claimed: r.rows[0].n };
   }
   if (action === 'feed') {
@@ -169,7 +188,7 @@ async function exercise(action: string, n: number, slots: number) {
       const jobs = await Promise.allSettled(
         leases.map(async (l) => {
           leased++;
-          let last = Date.now();
+          const heartbeat = startWorkerHeartbeat(l, () => renewed++);
           if (l.slot === 1) reclaimed = true;
           try {
             await sleep(workerStartDelay(l.slot));
@@ -179,17 +198,14 @@ async function exercise(action: string, n: number, slots: number) {
               undefined,
               undefined,
               async () => {
-                if (Date.now() - last > 25000) {
-                  assert(await refreshWorker(l));
-                  renewed++;
-                  last = Date.now();
-                }
+                assert(await heartbeat.keep(), 'Worker lease expired');
                 return true;
               },
               false,
               model,
             );
           } finally {
+            await heartbeat.stop();
             await releaseWorker(l);
           }
         }),
@@ -210,6 +226,11 @@ async function exercise(action: string, n: number, slots: number) {
   }
   const result = (
     await db().query(`select
+    (select round(extract(epoch from m.arrived-b.stamp)*1000)::int from bench_control b
+      join deliveries d on b.job='lost:'||d.chat_id
+      join mock_receipt m on d.provider_id='sent-'||(m.peer::bigint-9007199254740993)::text) as "recoveredMs",
+    (select round(usd*5000)::int from bot_ai_capacity where provider='kimi') as "modelCharges",
+    (select round(avg(duration_ms))::int from bot_latency where stage='reply') as "meanMs",
     (select count(*)::int from events) arrivals,
     (select count(*)::int from events where body is not null) pending,
     (select count(*)::int from deliveries where status<>'sent') incomplete,

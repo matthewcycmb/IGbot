@@ -132,9 +132,26 @@ async function holdSeconds(c: PoolClient, route: string, key: string, reminder: 
   );
   const q = rows[0];
   let hold = Math.max(0, q.retryWait ?? 0);
-  if (q.minute >= minuteLimit - reserve(minuteLimit, q.minuteDue, reminder))
-    hold = Math.max(hold, q.minuteWait ?? 60);
-  if (q.day >= dayLimit - reserve(dayLimit, q.dayDue, reminder)) hold = Math.max(hold, q.dayWait ?? 86400);
+  // When reminders have already spent some reserved capacity, the first
+  // expiry may still leave ordinary traffic above its ceiling. A delivery
+  // has just one deferral, so wait for enough slots to actually reopen.
+  for (const [used, ceiling, seconds, first] of [
+    [q.minute, minuteLimit - reserve(minuteLimit, q.minuteDue, reminder), 60, q.minuteWait],
+    [q.day, dayLimit - reserve(dayLimit, q.dayDue, reminder), 86400, q.dayWait],
+  ]) {
+    if (used < ceiling || hold >= seconds) continue;
+    if (!ceiling || used === ceiling) {
+      hold = Math.max(hold, ceiling ? (first ?? seconds) : seconds);
+      continue;
+    }
+    const next = await c.query<{ wait: number }>(
+      `SELECT ceil(extract(epoch FROM started_at-now())+$3::int)::int AS wait
+       FROM bot_provider_calls WHERE route=$1 AND account_key=$2 AND NOT held AND NOT cached
+       ORDER BY started_at DESC OFFSET $4 LIMIT 1`,
+      [route, key, seconds, ceiling - 1],
+    );
+    hold = Math.max(hold, next.rows[0]?.wait ?? seconds);
+  }
   for (const window of rows) {
     if (
       window.allowance &&
@@ -193,7 +210,7 @@ async function finish(id: string, accountId?: string, response?: Response, error
   // A provider restriction instead requires explicit review, regardless of headers.
   const limited = response?.status === 429 && !restriction(errorType);
   const retry = limited
-    ? Math.max(retrySeconds(response.headers) ?? 0, quota?.seconds ?? 0) || 3600
+    ? Math.max(retrySeconds(response.headers) ?? 0, quota?.seconds ?? 0, rateLimited ? 0 : 3600) || 3600
     : undefined;
   if (retry && accountId) {
     await controlDb().query(
@@ -221,6 +238,7 @@ async function finish(id: string, accountId?: string, response?: Response, error
       ],
     )
     .catch(() => console.warn('Hugo request ledger completion failed'));
+  return retry;
 }
 
 export async function trackProviderRequest(
@@ -232,6 +250,7 @@ export async function trackProviderRequest(
   const id = await admit(endpoint, accountId, chatId);
   let response: Response | undefined;
   let type: unknown;
+  let retryAfter: number | undefined;
   try {
     response = await dispatch();
     if (!response.ok) {
@@ -244,10 +263,17 @@ export async function trackProviderRequest(
         throw new ProviderRestriction(response.status);
       }
     }
-    return response;
   } finally {
-    await finish(id, accountId, response, type);
+    retryAfter = await finish(id, accountId, response, type);
   }
+  if (retryAfter && deliveryRoutes.has(endpoint)) {
+    // Unipile guarantees only api/too_many_requests is rejected before
+    // reaching Instagram. Never replay an ambiguous POST. History reads
+    // have their own durable cooldown and use the same longest wait.
+    if (endpoint === 'messages') throw new ProviderError(429, retryAfter);
+    if (type === 'api/too_many_requests') throw new CapacityHeld(retryAfter);
+  }
+  return response;
 }
 
 type Counts = {

@@ -10,7 +10,7 @@ import {
   claimWorkers,
   instanceWorkerLimit,
   workerStartDelay,
-  refreshWorker,
+  startWorkerHeartbeat,
   releaseWorker,
 } from '../src/server/worker-leases.ts';
 
@@ -169,7 +169,7 @@ export async function drainEveryMessage({
         leases.map((lease) =>
           inInstance(i, async () => {
             leased++;
-            let heartbeat = performance.now();
+            const heartbeat = startWorkerHeartbeat(lease, () => renewed++);
             try {
               const delay = workerStartDelay(lease.slot);
               if (delay) await wait(delay);
@@ -179,11 +179,7 @@ export async function drainEveryMessage({
                 const keep = async () => {
                   if (aborted) return false;
                   check();
-                  if (performance.now() - heartbeat >= 30000) {
-                    assert(await refreshWorker(lease), 'Worker lease expired');
-                    heartbeat = performance.now();
-                    renewed++;
-                  }
+                  assert(await heartbeat.keep(), 'Worker lease expired');
                   if (performance.now() >= nextReport) {
                     nextReport += 30000;
                     out({
@@ -210,11 +206,7 @@ export async function drainEveryMessage({
               }
               while (!aborted && performance.now() < deadline && next++ < n) {
                 check();
-                if (performance.now() - heartbeat >= 30000) {
-                  assert(await refreshWorker(lease), 'Worker lease expired');
-                  heartbeat = performance.now();
-                  renewed++;
-                }
+                assert(await heartbeat.keep(), 'Worker lease expired');
                 await claimOne(processOne);
                 if (overload) {
                   // Late questions produce no delivery. Keep servicing other queued work.
@@ -246,6 +238,7 @@ export async function drainEveryMessage({
             } catch (error) {
               aborted ??= error;
             } finally {
+              await heartbeat.stop();
               await releaseWorker(lease);
             }
           }),

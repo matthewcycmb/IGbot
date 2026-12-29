@@ -1,3 +1,4 @@
+import { modelFetch } from './model-capacity';
 import { routeOrigin, addTravelTimes, warmWalkingMap, nearbyDining, type RouteOrigin } from './hugo-routes';
 import {
   publicCitation,
@@ -203,7 +204,7 @@ function conversation({ now, history, handle }: BotInput) {
 }
 
 // A definition and its immediate follow-up need no planning schema, clock,
-// location or older turns. They stay on Astra. Kimi never gets chat history.
+// location or older turns. Kimi never gets chat history.
 function factFollowUp(input: BotInput, context: ReturnType<typeof conversation>) {
   if (!input.direct || !input.addressed || input.cue || context.recent.length < 3) return;
   const [first, reply, last] = context.recent.slice(-3);
@@ -679,7 +680,7 @@ export function availableBotAI(injected?: BotAI) {
 }
 
 export function createBotAI(
-  client = new OpenAI({ maxRetries: 0, timeout: 12000 }),
+  client = new OpenAI({ fetch: modelFetch('openai'), maxRetries: 0, timeout: 12000 }),
   checkArea?: typeof vancouverCheck,
   routine: ChatResponder | undefined = configuredChat(),
 ): BotAI {
@@ -803,11 +804,15 @@ export function createBotAI(
         }
       }
       const fact = factFollowUp(input, context);
+      // Only immediate, linked, non-action fact follow-ups qualify. Planning,
+      // private data, tools and ambiguous context retain the primary model.
+      const selected =
+        fact && process.env.HUGO_LUNA_FACTS === '1' && model === 'gpt-6.3-astra' ? 'gpt-6-luna' : model;
       const result = await client.responses.parse({
-        model,
+        model: selected,
         store: false,
         instructions: fact ? factInstructions : instructions(input),
-        ...(fact ? responseBudget(model, 256, 768) : responseBudget(model, 512, 1152)),
+        ...(fact ? responseBudget(selected, 256, 768) : responseBudget(model, 512, 1152)),
         input: JSON.stringify(
           fact ?? {
             addressed: input.addressed,

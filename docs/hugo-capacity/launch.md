@@ -1,5 +1,7 @@
 # Hugo launch capacity · December 28, 2026
 
+> [Latest worker recovery, AI capacity and group limits](recovery.md) · This page records an earlier configuration.
+
 > **Capacity update** · [See the current limits and deployed recovery tests](expansion.md). Earlier measurements below describe the previous configuration.
 
 > **December 28, 21:56 UTC.** [Private DM fix and live throughput](private-release.md) and [10,000 delivery results](evidence/full-delivery.md). Twelve workers delivered 990 of 10,000 messages at simulated provider delays of 2.116 and 1.414 seconds. Unipile group delivery is offline. Keep the public rollout limited.

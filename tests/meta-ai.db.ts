@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, beforeEach, describe, test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import type { BotAI, BotDecision } from '../src/server/bot-ai';
 import { mac, open } from '../src/server/config';
 import { controlDb, db, owner } from '../src/server/db';
@@ -14,6 +15,13 @@ import { draftAssistant } from '../src/server/group-bot';
 import { botActivity } from '../src/server/hugo-monitor';
 import { pendingFor } from '../src/server/reconcile';
 import { reminderCalendar } from '../src/server/reminder-calendar';
+import {
+  claimWorkers,
+  leaseMs,
+  refreshWorker,
+  releaseWorker,
+  startWorkerHeartbeat,
+} from '../src/server/worker-leases';
 
 const schema = 'meta_ai_' + randomBytes(10).toString('hex');
 const account = '17841400000000001',
@@ -314,6 +322,68 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     });
     assert.deepEqual(idle, [true]);
     assert.deepEqual(await replies(), ['lunch nearby']);
+  });
+  test('a lost AI transaction recovers on the real clock while a healthy slow call keeps both leases', async (t) => {
+    assert(leaseMs <= 8000);
+    await send(1, 'abandoned');
+    const started = performance.now();
+    const [abandoned] = await claimWorkers(1);
+    await db().query(`CREATE FUNCTION interrupt_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'worker lost'; END $$;
+      CREATE TRIGGER interrupt_turn BEFORE UPDATE ON events FOR EACH ROW
+      WHEN (OLD.ai_claim IS NOT NULL AND NEW.body IS NULL) EXECUTE FUNCTION interrupt_turn()`);
+    try {
+      await assert.rejects(processNext(api, model), /worker lost/);
+    } finally {
+      await db().query('DROP TRIGGER interrupt_turn ON events; DROP FUNCTION interrupt_turn()');
+    }
+    assert.equal(
+      (await db().query('SELECT 1 FROM events WHERE ai_claim IS NOT NULL AND run_at>clock_timestamp()'))
+        .rowCount,
+      1,
+    );
+    await send(2, 'healthy');
+    const [healthy] = await claimWorkers(1);
+    const heartbeat = startWorkerHeartbeat(healthy);
+    const slow = blocked(api, { kind: 'answer', text: 'slow answer' });
+    try {
+      await slow.started;
+      assert.equal(await processNext(api, model), false);
+      // No clock skips or forced SQL expiry. Outlive the nominal lease.
+      await wait(leaseMs + 250);
+      assert.equal(await refreshWorker(abandoned), false);
+      assert(await heartbeat.keep());
+      assert.equal(
+        (await db().query('SELECT 1 FROM bot_worker_leases WHERE expires_at>clock_timestamp()')).rowCount,
+        1,
+      );
+      const [replacement] = await claimWorkers(1);
+      try {
+        assert.equal(replacement.slot, abandoned.slot);
+        assert.notEqual(replacement.claim, abandoned.claim);
+        await releaseWorker(abandoned);
+        assert(await refreshWorker(replacement));
+        assert(await processNext(api, model));
+        assert.deepEqual(await replies(), ['fresh answer']);
+        t.diagnostic(
+          'Elapsed through recovered reply preparation: ' + Math.round(performance.now() - started) + ' ms',
+        );
+        assert.equal(await processNext(api, model), false);
+      } finally {
+        await releaseWorker(replacement);
+      }
+    } finally {
+      slow.release();
+      await slow.work;
+      await heartbeat.stop();
+      await releaseWorker(healthy);
+    }
+    assert.deepEqual((await replies()).sort(), ['fresh answer', 'slow answer']);
+    assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 2);
+    assert.equal(
+      (await db().query('SELECT 1 FROM events WHERE body IS NOT NULL OR ai_claim IS NOT NULL')).rowCount,
+      0,
+    );
   });
   test('an expired worker cannot overwrite a replacement or consume a second admission', async () => {
     await send();

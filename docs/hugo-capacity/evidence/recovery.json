@@ -1,0 +1,330 @@
+{
+  "day": "2026-12-28",
+  "zone": "America/Vancouver",
+  "liveModelTests": {
+    "scope": "Paid model calls only, fixed synthetic inputs",
+    "first": {
+      "routed": true,
+      "target": 1440,
+      "mixed": true,
+      "luna": {
+        "started": 240,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.007538,
+        "failed": 0,
+        "p95SuccessMs": 967
+      },
+      "elapsedMs": 120704,
+      "peak": 15,
+      "valid": 1438,
+      "failed": 0,
+      "skipped": 2,
+      "modelTimeouts": 7,
+      "p50": 832,
+      "p95": 1285,
+      "max": 5168,
+      "kimi": {
+        "started": 1175,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.155949,
+        "failed": 7,
+        "p95SuccessMs": 1142
+      },
+      "astra": {
+        "started": 30,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.423864,
+        "failed": 0,
+        "p95SuccessMs": 2107
+      }
+    },
+    "repeat": {
+      "routed": true,
+      "target": 1440,
+      "mixed": true,
+      "luna": {
+        "started": 240,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.007533,
+        "failed": 0,
+        "p95SuccessMs": 941
+      },
+      "elapsedMs": 120846,
+      "peak": 16,
+      "valid": 1440,
+      "failed": 0,
+      "skipped": 0,
+      "late": 3,
+      "maxScheduleLagMs": 322,
+      "modelTimeouts": 8,
+      "p50": 823,
+      "p95": 1364,
+      "max": 5249,
+      "kimi": {
+        "started": 1176,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.155267,
+        "failed": 8,
+        "p95SuccessMs": 1242
+      },
+      "astra": {
+        "started": 33,
+        "throttled": 0,
+        "unknownCost": 0,
+        "usd": 0.46524,
+        "failed": 0,
+        "p95SuccessMs": 2404
+      }
+    }
+  },
+  "infrastructure": {
+    "scope": "Deployed Vercel workers, sandboxed PostgreSQL schema on managed tier, simulated AI and Instagram. Worker loss after a committed reservation, separate handoff at 37 seconds.",
+    "workerSlots": 30,
+    "perProcess": 12,
+    "expiryMs": 8000,
+    "pulseMs": 2000,
+    "firstWave": 37,
+    "rate": 12,
+    "durationSeconds": 100,
+    "delayMs": {
+      "model": 1200,
+      "provider": 850
+    },
+    "latencyOrder": [
+      "p50",
+      "p95",
+      "p99",
+      "max"
+    ],
+    "replyWithin3000": 435,
+    "heldText": 0,
+    "heldTyping": 97,
+    "previousWorstMs": 77781,
+    "recoveredMs": 10186,
+    "modelCharges": 1237,
+    "meanMs": 3335,
+    "arrivals": 1237,
+    "pending": 0,
+    "incomplete": 0,
+    "sent": 1237,
+    "receipts": 1237,
+    "active": 0,
+    "held": 97,
+    "attempts": 1237,
+    "expired": 0,
+    "admitted": 1237,
+    "latencies": [
+      3194,
+      4639,
+      6671,
+      10376
+    ],
+    "matched": 1237
+  },
+  "localMixed": {
+    "scope": "Local PostgreSQL and simulated providers with injected delays",
+    "passed": 8,
+    "measurements": [
+      {
+        "workers": 12,
+        "modelMs": 2116,
+        "sendMs": 1414,
+        "p95Ms": 15909,
+        "chats": 24,
+        "replays": 48,
+        "receipts": 48,
+        "peakSends": 12,
+        "elapsedMs": 15947
+      },
+      {
+        "scheduled": 16,
+        "cancelled": 4,
+        "receipts": 22,
+        "elapsedMs": 4393
+      },
+      {
+        "reservedGroupReminders": 5,
+        "privateReminders": 1,
+        "resumedReplies": 1,
+        "elapsedMs": 4344
+      }
+    ]
+  },
+  "regression": {
+    "version": "25b7937485cd9208d034aaa195b8f9ac702c4ec7d3eca5f6a89ed203199030b7",
+    "suites": [
+      {
+        "name": "Conversations",
+        "status": "passed",
+        "passed": 131
+      },
+      {
+        "name": "Unit tests",
+        "status": "passed",
+        "passed": 442
+      },
+      {
+        "name": "100,000 conversations",
+        "status": "passed",
+        "passed": 100000
+      },
+      {
+        "name": "Delivery and database",
+        "status": "passed",
+        "passed": 507
+      },
+      {
+        "name": "Production build and types",
+        "status": "passed"
+      },
+      {
+        "name": "Phone and desktop",
+        "status": "passed",
+        "passed": 49
+      }
+    ],
+    "uniqueReplays": 100000,
+    "replayTurns": 354000
+  },
+  "privateSmoke": {
+    "scope": "Private browser replies observed. Elapsed times run from Instagram event timestamp to send receipt.",
+    "receipts": 3,
+    "distinct": 3,
+    "emptyQueue": true,
+    "modelCalls": {
+      "kimi": 1,
+      "luna": 1,
+      "astra": 0
+    },
+    "turns": [
+      {
+        "kind": "definition",
+        "model": "kimi",
+        "ingress": 832,
+        "processing": 1950,
+        "send": 693,
+        "replyMs": 3678
+      },
+      {
+        "kind": "linked follow-up",
+        "model": "luna",
+        "ingress": 821,
+        "processing": 2726,
+        "send": 659,
+        "replyMs": 4347
+      },
+      {
+        "kind": "thanks",
+        "model": "local",
+        "ingress": 645,
+        "processing": 42,
+        "send": 754,
+        "replyMs": 1621
+      }
+    ]
+  },
+  "localBurst": {
+    "scope": "In-process signed webhook, three simulated warm instances, scratch PostgreSQL, real queue and worker loop, simulated model and Instagram. No cloud latency or paid-model capacity guard.",
+    "runs": [
+      {
+        "n": 10000,
+        "lanes": 30,
+        "perInstance": 10,
+        "workerLoop": true,
+        "aiMs": 1200,
+        "graphMs": 850,
+        "admitted": 10000,
+        "acceptedMs": {
+          "p50": 1275.21,
+          "p95": 1817.37,
+          "p99": 1972.44,
+          "max": 1975.12
+        },
+        "replayedBefore": 100,
+        "modelCalls": 7234,
+        "graphCalls": 7204,
+        "distinctMatchingReceipts": 7204,
+        "unanswered": 2796,
+        "expiry": {
+          "inbox": 2766,
+          "inference": 30
+        },
+        "counts": {
+          "pending": 0,
+          "pending_past_cutoff": 0,
+          "sent": 7204,
+          "other_delivery": 0,
+          "expired_consumed": 2766,
+          "other_consumed": 30
+        },
+        "rate": {
+          "holds": 0,
+          "typingshed": 5353,
+          "typingsent": 3778,
+          "successes": 7204,
+          "failures": 0,
+          "peak": 54
+        },
+        "arrivalToMockReceiptMs": {
+          "p50": 151744.72,
+          "p95": 286374.21,
+          "p99": 297714.61,
+          "max": 301436.27
+        },
+        "elapsedMs": 304243
+      },
+      {
+        "n": 10000,
+        "lanes": 48,
+        "perInstance": 16,
+        "workerLoop": true,
+        "aiMs": 1200,
+        "graphMs": 850,
+        "admitted": 10000,
+        "acceptedMs": {
+          "p50": 1165.48,
+          "p95": 1665.55,
+          "p99": 1779.42,
+          "max": 1784.69
+        },
+        "replayedBefore": 100,
+        "modelCalls": 10000,
+        "graphCalls": 10000,
+        "distinctMatchingReceipts": 10000,
+        "unanswered": 0,
+        "expiry": {
+          "inbox": 0,
+          "inference": 0
+        },
+        "counts": {
+          "pending": 0,
+          "pending_past_cutoff": 0,
+          "sent": 10000,
+          "other_delivery": 0,
+          "expired_consumed": 0,
+          "other_consumed": 0
+        },
+        "rate": {
+          "holds": 0,
+          "typingshed": 9959,
+          "typingsent": 158,
+          "successes": 10000,
+          "failures": 0,
+          "peak": 65
+        },
+        "arrivalToMockReceiptMs": {
+          "p50": 133618.47,
+          "p95": 248370.03,
+          "p99": 259430.6,
+          "max": 261905.13
+        },
+        "elapsedMs": 262162
+      }
+    ]
+  }
+}

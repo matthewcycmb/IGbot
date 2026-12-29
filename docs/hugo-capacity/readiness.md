@@ -1,5 +1,7 @@
 # Can Hugo serve 10,000 simultaneous questions?
 
+> [Latest worker recovery, AI capacity and group limits](recovery.md) · This page records an earlier configuration.
+
 > **Capacity update** · [See the current limits and deployed recovery tests](expansion.md). Earlier measurements below describe the previous configuration.
 
 **Keep the rollout small.** With the deployed worker limits, Hugo stored all 10,000 simulated questions but replied to only 1,624. A signed webhook can reach the queue in seconds and still wait minutes for a reply. The current deployment uses 12 shared leases, four per instance. Live model capacity, the cloud database under write load and the lifetime of those workers remain launch constraints. The group provider needs its own qualification.

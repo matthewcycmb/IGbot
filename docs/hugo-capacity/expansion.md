@@ -1,5 +1,7 @@
 # Hugo capacity expansion · December 28, 2026
 
+> [Latest worker recovery, AI capacity and group limits](recovery.md) · This page records an earlier configuration.
+
 **Continue the limited rollout.** The production worker ceiling has increased from 12 to 30. The strongest live model test is six short factual questions per second. The deployed database and worker tests use synthetic inputs, model replies and Instagram responses. Neither test validates 10,000 simultaneous live conversations.
 
 ## Released changes

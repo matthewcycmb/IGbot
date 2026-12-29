@@ -591,10 +591,17 @@ describe('official private inbox and Unipile groups', () => {
       await db().query('UPDATE bot_cloud_control SET enabled=false');
     }
   });
-  for (const orphanedAI of [false, true])
+  for (const [orphanedAI, free] of [
+    [false, 0],
+    [true, 0],
+    [true, 2],
+  ] as const)
     test(
-      'a cron overlapping a full worker pool reclaims an expired slot and ' +
-        (orphanedAI ? 'an abandoned AI claim' : 'a queued message'),
+      'a cron overlapping a lost timer worker reclaims ' +
+        (orphanedAI ? 'an abandoned AI claim' : 'a queued message') +
+        ' with ' +
+        free +
+        ' spare slots',
       async () => {
         const { claimWorkers, refreshWorker, releaseWorker, workerDemand } =
           await import('../src/server/worker-leases');
@@ -608,11 +615,11 @@ describe('official private inbox and Unipile groups', () => {
           HUGO_ACCOUNT_ID: account,
           BOT_EXCLUDED_USER: 'other',
           OPENAI_API_KEY: 'fake',
-          HUGO_MAX_WORKERS: '1',
+          HUGO_MAX_WORKERS: String(free + 1),
         };
         const [held] = await claimWorkers(1);
         try {
-          assert.deepEqual(await workerDemand(), { ready: 1, free: 0 });
+          assert.deepEqual(await workerDemand(), { ready: 1, free });
           await db().query(
             "UPDATE bot_worker_leases SET expires_at=clock_timestamp()+interval '500 milliseconds' WHERE slot=$1",
             [held.slot],
@@ -621,11 +628,11 @@ describe('official private inbox and Unipile groups', () => {
             await db().query(
               "UPDATE events SET ai_claim=gen_random_uuid(),run_at=clock_timestamp()+interval '750 milliseconds' WHERE body IS NOT NULL",
             );
-            assert.deepEqual(await workerDemand(), { ready: 0, free: 0 });
+            assert.deepEqual(await workerDemand(), { ready: 0, free });
           }
           await recoverWorkers(Date.now() + 8000, true);
           assert.equal(await refreshWorker(held), false);
-          assert.deepEqual(await workerDemand(), { ready: 0, free: 1 });
+          assert.deepEqual(await workerDemand(), { ready: 0, free: free + 1 });
           assert.deepEqual(
             graphSends.map((s) => s.recipient.id),
             [peer],

@@ -28,7 +28,11 @@ const prompt = [
   ['what is a capybara?', /rodent/i],
   ['what is photosynthesis?', /light|sun/i],
 ] as const;
-async function routedProbe() {
+async function routedProbe(mixed: boolean) {
+  const count = mixed ? 1440 : 720;
+  const maxAstra = mixed ? 46 : 15;
+  const luna = stat();
+  if (mixed) process.env.HUGO_LUNA_FACTS = '1';
   const start = performance.now();
   let valid = 0,
     failed = 0,
@@ -37,8 +41,9 @@ async function routedProbe() {
     busy = 0,
     modelTimeouts = 0;
   const times: number[] = [];
+  let maxScheduleLagMs = 0,
+    late = 0;
   const dispatch = (route: Route) => async (url: RequestInfo | URL, init?: RequestInit) => {
-    const s = stats[route];
     assert.equal(
       String(url),
       route === 'kimi'
@@ -47,9 +52,17 @@ async function routedProbe() {
     );
     const body = JSON.parse(String(init?.body));
     assert(!body.tools);
-    assert.equal(body.model, route === 'kimi' ? 'moonshotai/kimi-k3.2-flash' : botModel());
-    assert(!s.throttled && !s.unknownCost && s.started < (route === 'kimi' ? 720 : 15));
+    const compact = mixed && route === 'astra' && body.model === 'gpt-6-luna';
+    const s = compact ? luna : stats[route];
+    assert.equal(
+      body.model,
+      route === 'kimi' ? 'moonshotai/kimi-k3.2-flash' : compact ? 'gpt-6-luna' : botModel(),
+    );
+    assert(
+      !s.throttled && !s.unknownCost && s.started < (route === 'kimi' ? count : compact ? 240 : maxAstra),
+    );
     s.started++;
+    const began = performance.now();
     let r: Response;
     try {
       r = await fetch(url, { ...init, redirect: 'error' });
@@ -67,6 +80,7 @@ async function routedProbe() {
     const usage = route === 'kimi' ? kimiUsage(data.usage) : estimateUsage(data);
     if (usage.usd === null) s.unknownCost++;
     else s.usd += usage.usd;
+    s.ms.push(Math.round(performance.now() - began));
     return r;
   };
   const client = new OpenAI({ maxRetries: 0, timeout: 10000, fetch: dispatch('astra') });
@@ -75,20 +89,46 @@ async function routedProbe() {
     const begin = performance.now();
     peak = Math.max(peak, ++busy);
     try {
+      const plan = mixed && i % 60 === 1;
+      const follow = mixed && i % 6 === 0;
       const [q, expected] = prompt[i % prompt.length];
-      const now = new Date().toISOString();
+      const now = '2027-01-04T19:00:00.000Z';
+      const question = { id: 'synthetic', senderId: 'synthetic', text: q, at: now };
       const result = await ai.decide({
         handle: 'hugo',
-        addressed: true,
-        direct: true,
-        metaDirect: true,
+        addressed: !plan,
+        direct: !plan,
+        metaDirect: !plan,
         now,
         timeZone: 'America/Vancouver',
-        history: [
-          { id: 'synthetic', senderId: 'synthetic', text: q + (i % 2 ? ' one line pls' : ''), at: now },
-        ],
+        history: plan
+          ? [
+              { ...question, id: 'plan', text: 'Let’s play tennis on Friday at 7pm?' },
+              { ...question, senderId: 'friend', text: 'yes, I’m in!' },
+            ]
+          : follow
+            ? [
+                { ...question, id: 'first', text: 'what is a pangolin?' },
+                {
+                  ...question,
+                  id: 'second',
+                  replyTo: 'first',
+                  senderId: 'owner',
+                  text: 'Pangolins are mammals covered in scales.',
+                },
+                { ...question, text: 'what do they eat? keep it short' },
+              ]
+            : [
+                {
+                  ...question,
+                  text:
+                    (mixed && i % 5 === 0 && i % 4 !== 1 ? 'yo ' : '') + q + (i % 2 ? ' one line pls' : ''),
+                },
+              ],
       });
-      assert(result.kind === 'answer' && expected.test(result.text));
+      if (plan)
+        assert(result.kind === 'plan' && result.proposer === 0 && result.localStart === '2027-01-08T19:00');
+      else assert(result.kind === 'answer' && (follow ? /ants|termites/i : expected).test(result.text));
       valid++;
     } catch {
       failed++;
@@ -98,18 +138,25 @@ async function routedProbe() {
     }
   };
   const jobs: Promise<void>[] = [];
-  for (let i = 0; i < 720; i++) {
-    const due = start + (i * 1000) / 6;
+  for (let i = 0; i < count; i++) {
+    const due = start + (i * 120000) / count;
     await sleep(Math.max(0, due - performance.now()));
     if (
       failed >= 3 ||
-      stats.astra.started >= 15 ||
-      stats.kimi.failed > 15 ||
-      stats.astra.usd + stats.kimi.usd >= 0.55 ||
+      stats.astra.started >= maxAstra ||
+      stats.kimi.failed > (mixed ? 21 : 15) ||
+      stats.astra.usd + stats.kimi.usd + luna.usd >= (mixed ? 0.9 : 0.55) ||
+      luna.throttled ||
+      luna.unknownCost ||
       Object.values(stats).some((s) => s.throttled || s.unknownCost)
     )
       break;
-    if (busy >= 16 || performance.now() - due > 165) {
+    // Keep a delayed tick in the workload. Bound catch-up to one second
+    // and report scheduling lag separately from provider response time.
+    const lag = Math.max(0, Math.ceil(performance.now() - due));
+    if (lag > 165) late++;
+    maxScheduleLagMs = Math.max(maxScheduleLagMs, lag);
+    if (busy >= (mixed ? 28 : 16) || lag > 1000) {
       skipped++;
       continue;
     }
@@ -117,22 +164,26 @@ async function routedProbe() {
   }
   await Promise.all(jobs);
   times.sort((a, b) => a - b);
-  const counts = ({ started, throttled, unknownCost, usd, failed }: ReturnType<typeof stat>) => ({
+  const counts = ({ started, throttled, unknownCost, usd, failed, ms }: ReturnType<typeof stat>) => ({
     started,
     throttled,
     unknownCost,
     usd: +usd.toFixed(6),
     failed,
+    p95SuccessMs: ms.sort((a, b) => a - b)[Math.ceil(ms.length * 0.95) - 1],
   });
   console.log(
     JSON.stringify({
       routed: true,
-      target: 720,
+      target: count,
+      ...(mixed && { mixed: true, luna: counts(luna) }),
       elapsedMs: Math.ceil(performance.now() - start),
       peak,
       valid,
       failed,
       skipped,
+      late,
+      maxScheduleLagMs,
       modelTimeouts,
       p50: times[Math.ceil(times.length * 0.5) - 1],
       p95: times[Math.ceil(times.length * 0.95) - 1],
@@ -142,15 +193,17 @@ async function routedProbe() {
     }),
   );
   if (
-    valid !== 720 ||
-    stats.kimi.started !== 720 ||
+    valid !== count ||
+    stats.kimi.started !== (mixed ? 1176 : 720) ||
+    (mixed && (luna.started !== 240 || luna.unknownCost || luna.throttled)) ||
     Object.values(stats).some((s) => s.throttled || s.unknownCost)
   )
     process.exitCode = 1;
 }
 async function main() {
   const sustained = process.argv[3] === '--sustained';
-  const routed = sustained && process.argv[4] === '--routed';
+  const mixed = sustained && process.argv[4] === '--mixed';
+  const routed = mixed || (sustained && process.argv[4] === '--routed');
   assert(process.argv.length === (routed ? 5 : sustained ? 4 : 3) && process.argv[2] === '--paid-synthetic');
   assert(process.env.APPROVED_SCOPE === 'bot' && process.env.HUGO_KIMI_ENABLED === '1');
   assert(process.env.OPENAI_API_KEY && process.env.OPENROUTER_API_KEY);
@@ -176,11 +229,12 @@ async function main() {
       JSON.stringify({
         keyChecked: true,
         accountChecked: !!account,
+        kimiAtLeastFiveDollars: Number.isFinite(headroom) ? headroom >= 5 : null,
         kimiAtLeastTwoDollars: Number.isFinite(headroom) ? headroom >= 2 : null,
       }),
     );
   }
-  if (routed) return routedProbe();
+  if (routed) return routedProbe(mixed);
   const start = performance.now();
   let peak = 0,
     busy = 0,

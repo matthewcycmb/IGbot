@@ -9,6 +9,70 @@ export function workerLimit() {
 }
 
 export type Lease = { slot: number; claim: string };
+// Recovery delay is independent of the slowest model or provider operation.
+// Healthy owners renew while waiting for I/O, without holding a connection.
+export const leaseMs = 8000;
+const renewalMs = 2000;
+
+function heartbeat(renew: () => Promise<boolean>, onRenew?: () => void) {
+  let owned = true;
+  let validUntil = performance.now() + leaseMs;
+  let active: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (active) return;
+    const started = performance.now();
+    active = renew()
+      .then((renewed) => {
+        if (!renewed) {
+          owned = false;
+          clearInterval(timer);
+          return;
+        }
+        validUntil = started + leaseMs;
+        onRenew?.();
+      })
+      .catch(() => {
+        // A transient pool failure can recover on the next beat, but never
+        // rely on an unconfirmed extension to claim additional work.
+        if (performance.now() >= validUntil) {
+          owned = false;
+          clearInterval(timer);
+        }
+      })
+      .finally(() => {
+        active = undefined;
+      });
+  }, renewalMs);
+  timer.unref();
+  return {
+    keep: async () => {
+      if (active && performance.now() >= validUntil) await active;
+      return owned && performance.now() < validUntil;
+    },
+    stop: async () => {
+      clearInterval(timer);
+      await active;
+    },
+  };
+}
+
+export function startWorkerHeartbeat(lease: Lease, onRenew?: () => void) {
+  return heartbeat(() => refreshWorker(lease), onRenew);
+}
+
+// Only renewable, side-effect-free model reservations use this timer.
+// Delivery and external-action claims must never be requeued on a timeout.
+export function startTurnHeartbeat(id: string, claim: string) {
+  return heartbeat(async () => {
+    const r = await controlDb().query(
+      `UPDATE events SET run_at=clock_timestamp()+$3*interval '1 millisecond'
+       WHERE id=$1 AND ai_claim=$2 AND body IS NOT NULL AND run_at>clock_timestamp()`,
+      [id, claim, leaseMs],
+    );
+    return r.rowCount === 1;
+  });
+}
+
 const backlog = `(SELECT chat_id FROM events WHERE body IS NOT NULL AND run_at<=now()
        ORDER BY run_at,occurred_at LIMIT 128)
       UNION ALL
@@ -44,9 +108,9 @@ export async function claimWorkers(free: number): Promise<Lease[]> {
         ORDER BY slot LIMIT (SELECT least($2::int,greatest(1,count(DISTINCT chat_id))) FROM backlog)
         FOR UPDATE SKIP LOCKED
     )
-    UPDATE bot_worker_leases l SET claim=$3, expires_at=clock_timestamp()+interval '75 seconds'
+    UPDATE bot_worker_leases l SET claim=$3, expires_at=clock_timestamp()+$4*interval '1 millisecond'
     FROM available a WHERE l.slot=a.slot RETURNING l.slot,l.claim`,
-      [limit, Math.min(limit, free), randomUUID()],
+      [limit, Math.min(limit, free), randomUUID(), leaseMs],
     )
   ).rows;
 }
@@ -57,8 +121,8 @@ export async function refreshWorker(lease: Lease) {
   return (
     (
       await controlDb().query(
-        "UPDATE bot_worker_leases SET expires_at=clock_timestamp()+interval '75 seconds' WHERE slot=$1 AND claim=$2 AND expires_at>now()",
-        [lease.slot, lease.claim],
+        "UPDATE bot_worker_leases SET expires_at=clock_timestamp()+$3*interval '1 millisecond' WHERE slot=$1 AND claim=$2 AND expires_at>clock_timestamp()",
+        [lease.slot, lease.claim, leaseMs],
       )
     ).rowCount === 1
   );
