@@ -307,3 +307,25 @@ export function parseSalonTurn(text: string, now: string, timeZone: string, cont
     turn.barber = '100 Stars';
   return turn;
 }
+
+// A link already identifies the provider. Unparsed constraints cannot be
+// thrown away by the scheduling parser on the way to checkout.
+export function linkWindow(text: string, now: string, zone: string, previous?: SalonWindow) {
+  const value = schedule(
+    clean(text).replace(/^(?:actually[, ]+|make it |change it to )/i, ''),
+    now,
+    zone,
+    previous,
+  );
+  if (
+    !value?.window ||
+    value.rest
+      .replace(
+        /\b(?:on|at|in|the|for|please|pls|instead|morning|afternoon|evening|tonight|night|this)\b/gi,
+        '',
+      )
+      .replace(/[\s,.!]/g, '')
+  )
+    return;
+  return value.window;
+}

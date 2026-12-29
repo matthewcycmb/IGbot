@@ -4,6 +4,8 @@ In a private Instagram DM, try “Hugo, book an appointment at” followed by a 
 
 ## What happens to the request
 
+For a service, time and public HTTPS link in the same DM, see [booking and shopping links](hugo-checkout.md). Hugo can use a supported Cal.com event or a compatible merchant's published guest form even if it has no individual entry in the merchant registry.
+
 1. The existing booking router prioritizes a matching authorized provider or merchant. Public link discovery runs outside the database transaction. Group members must move to private DMs for personal details and takeover.
 2. Hugo reads the public page without cookies. It can follow up to three same-origin booking links. On approved sites it may use an isolated Browserbase session to render one page that needs JavaScript. This mode blocks writes and permits only a limited set of public GETs. If the site publishes a recognized external scheduler, Hugo can return its link to the user.
 3. A single clear public link skips model calls. For a choice between eligible links, Stagehand v4 observes and clicks an inert copy of the menu in Browserbase. Only prefiltered UI labels and a fixed objective reach the selection models. Their output is a candidate number. Hugo validates the number and uses the corresponding real published URL. A failed selection can fall back to one Browser Use run. Ambiguous duplicate labels, unknown destinations, loops and timeouts stop navigation.

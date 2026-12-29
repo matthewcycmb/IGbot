@@ -11,6 +11,40 @@ import { salonStep, finishSalonBooking } from '../src/server/salon-flow.ts';
 import { bookingRoute } from '../src/server/booking-dispatch.ts';
 import { chatVoice } from '../src/server/chat-voice.ts';
 import { services } from './booking-cases.ts';
+import { startLinked, continueLinked, finishLinked, validLinked } from '../src/server/linked-checkout.ts';
+import { documentHtml } from '../src/server/public-document.ts';
+
+// Use the same control layouts and failure conditions against *unregistered*
+// businesses. A public merchant declaration is the only source of authority.
+// These services all have unambiguous labels in the public link interpreter.
+const linked = process.argv.includes('--linked');
+const linkServices = [
+  'restaurant',
+  'haircut',
+  'yoga',
+  'spin class',
+  'pilates class',
+  'massage',
+  'dog grooming',
+  'oil change',
+  'tire rotation',
+  'car wash',
+  'piano lesson',
+  'manicure',
+  'facial',
+  'pedicure',
+  'tutoring',
+  'studio rental',
+  'swimming lesson',
+  'car service',
+  'personal training',
+  'driving lesson',
+  'bike repair',
+  'guitar lesson',
+  'escape room',
+  'fitness class',
+  'yoga class',
+];
 
 const shops = [
   'Maple Bistro',
@@ -68,21 +102,23 @@ const clock = (hour, minutes) =>
 function scenario(i, { day, zone, origin }) {
   const k = i % services.length;
   const variant = Math.floor(i / services.length);
-  const service = services[k],
+  const service = (linked ? linkServices : services)[k],
     name = shops[k];
   const outcome =
     variant === 3 ? problems[k % problems.length] : variant === 2 && k % 5 === 4 ? 'cancel' : 'confirmed';
   const root = '/studio/' + (i + 1),
     menu = root + '/services',
     landing = root + '/availability',
-    action = ['/book', '/appointments', '/online/reservations/submit'][i % 3];
+    action = linked
+      ? root + (i % 2 ? '/book' : '/reserve')
+      : ['/book', '/appointments', '/online/reservations/submit'][i % 3];
   const staff = ['Ari', 'Lee', 'Ana', 'Rae', 'Robin'][i % 5];
   const venue = {
     id: 'venue-' + i,
     name,
     area: ['Burnaby', 'Coquitlam', 'Vancouver', 'Surrey'][variant],
     service,
-    url: origin + root,
+    url: origin + (linked ? menu : root),
     navigate: true,
     discoverSubmit: true,
     durationMinutes: 30 + 15 * (i % 5),
@@ -101,7 +137,7 @@ function scenario(i, { day, zone, origin }) {
   const price = 20 + i,
     field = ['appointment_time', 'slot', 'time'][i % 3];
   const party = k ? undefined : [4, 2, 6, 3][variant];
-  const label = party ? 'Table for ' + party : service + ' with ' + staff;
+  const label = party ? 'Table for ' + party : linked ? service : service + ' with ' + staff;
   const identity = name + ', ' + venue.area + ' · ' + label;
   const quote = display + ' · CAD $' + price;
   const layout = ['select', 'radio', 'buttons'][i % 3];
@@ -158,7 +194,7 @@ function scenario(i, { day, zone, origin }) {
     price: html.replace(quote, display + ' · CAD $' + (price + 1)),
     route: html.replace('action="' + action + '"', 'action="/different/book"'),
     deposit: html.replace('No deposit.', 'Deposit required.'),
-    staff: html.replace('with ' + staff, 'with Jordan'),
+    staff: linked ? html.replace(name, 'Another Studio') : html.replace('with ' + staff, 'with Jordan'),
     unavailable: html.replaceAll(value, '07:00').replace(quote, '7am · CAD $' + price),
   }[outcome];
   const home = '<a href="/about">About</a><a href="' + menu + '">Book now</a>';
@@ -198,6 +234,43 @@ function scenario(i, { day, zone, origin }) {
             ? [' and add it to my calendar', ', save it to my calendar', ' and put it on my calendar'][k % 3]
             : ''),
   );
+  if (linked) {
+    const first =
+      [
+        opener + target + ' tomorrow afternoon ',
+        'can you schedule ' + target + ' ',
+        'reserve ' + target + ' tomorrow at ' + display + ' ',
+        'hey hugo, please book ' + target + ' tomorrow evening ',
+      ][variant] + venue.url;
+    const decision = prompts.at(-1);
+    prompts.length = 0;
+    prompts.push(first);
+    if (variant === 1) prompts.push('tomorrow at ' + display);
+    if (variant === 2 && k % 2 === 0) prompts.push('yea'); // missing contact isn't approval
+    if (variant === 0 && k % 4 === 3) prompts.push('actually, tomorrow at ' + display);
+    const phone = '604-555-01' + String(i).padStart(2, '0');
+    if (variant === 1 && k % 2) prompts.push('Casey Green', phone);
+    else prompts.push('Casey Green, ' + phone);
+    if (variant === 2 && k % 2) prompts.push('yes?'); // uncertain approval
+    prompts.push(decision);
+  }
+  const declaration = linked
+    ? '<!doctype html><head><meta name="hugo-guest-booking" content="v1"><meta name="hugo-guest-timezone" content="' +
+      zone +
+      '"><meta name="hugo-guest-currency" content="CAD"><script type="application/ld+json">' +
+      JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'LocalBusiness',
+        name,
+        address: { addressLocality: venue.area },
+        potentialAction: {
+          '@type': 'ReserveAction',
+          target: origin + action,
+          object: { '@type': 'Service', name: service, duration: 'PT' + venue.durationMinutes + 'M' },
+        },
+      }) +
+      '</script></head>'
+    : '';
   return {
     venue,
     root,
@@ -206,7 +279,7 @@ function scenario(i, { day, zone, origin }) {
     action,
     html,
     home,
-    services: choices,
+    services: declaration + choices,
     display,
     start,
     party,
@@ -238,7 +311,103 @@ function scenario(i, { day, zone, origin }) {
   };
 }
 
+function linkSession(s, i, env) {
+  assert(!process.env.HUGO_CONCIERGE_VENUES);
+  env.use(s);
+  const start = Date.now(),
+    events = env.events.size;
+  const record = { index: i + 1, service: s.venue.service, layout: s.layout, expected: s.outcome, turns: [] };
+  let draft;
+  return {
+    record,
+    async send(text) {
+      const j = record.turns.length,
+        last = j === s.prompts.length - 1,
+        now = env.sentAt;
+      const step = j
+        ? continueLinked(structuredClone(draft), text, now, 'in-' + j, {
+            id: 'out-' + (j - 1),
+            text: record.turns.at(-1).reply,
+          })
+        : await startLinked(text, now, env.zone, (url) =>
+            documentHtml(url, undefined, AbortSignal.timeout(5000)),
+          );
+      assert(step, 'No linked action for ' + text);
+      const answer = 'search' in step ? await step.search() : step;
+      assert.equal(s.writes, 0);
+      assert.equal(env.events.size, events);
+      let response = answer.text;
+      const previous = draft;
+      draft = answer.draft;
+      if (!last) {
+        assert(draft && validLinked(draft) && !draft.delivery, response);
+        const t = draft.target;
+        assert.equal(t.venue.url, s.venue.url);
+        assert.equal(t.venue.service, s.venue.service);
+        assert.equal(t.party, s.party);
+        if (t.offer) {
+          assert.equal(t.offer.start, s.start);
+          assert.equal(t.offer.priceCents, s.price * 100);
+          assert(
+            response.includes(s.venue.name) &&
+              response.includes('$' + s.price + ' CAD') &&
+              response.includes(new URL(s.venue.url).hostname),
+            response,
+          );
+          if (draft.expect === 'confirm') {
+            assert.match(response, /send your name and number/i);
+            assert.deepEqual({ name: draft.values.name, phone: draft.values.phone }, s.contact);
+          } else assert.match(response, /phone number/i);
+        } else assert.match(response, /day and time/i);
+        draft.question = chatVoice(response);
+      } else {
+        assert.equal(previous.expect, 'confirm');
+        if (s.outcome === 'cancel') {
+          assert(!draft);
+          assert.match(response, /stopped/i);
+        } else {
+          assert.equal(draft?.delivery?.prompt.id, 'out-' + (j - 1), response);
+          assert.equal(draft.delivery.approval, 'in-' + j);
+          assert.equal(!!draft.calendar, s.calendar);
+          s.approved = true;
+          response = await finishLinked(
+            draft,
+            randomUUID(),
+            s.actor,
+            'meta:' + s.actor,
+            async () => s.outcome !== 'revoked',
+          );
+        }
+        const confirmed = s.outcome === 'confirmed',
+          uncertain = ['uncertain', 'pending', 'wrong receipt'].includes(s.outcome);
+        if (confirmed) {
+          assert.match(response, /booked!/i);
+          assert(response.includes(s.code) && response.includes(s.venue.name));
+          assert.equal(/added.*calendar/i.test(response), s.calendar);
+          assert(s.dates >= 2 && s.sessions >= 2);
+        } else {
+          assert.doesNotMatch(response, /booked!|added to|confirmation #/i);
+          assert.match(response, uncertain ? /before trying again/i : /stopped|nothing booked/i);
+        }
+        assert.equal(s.writes, Number(confirmed || uncertain));
+        assert.equal(env.events.size - events, Number(confirmed && s.calendar));
+        assert.equal(s.sessions, s.releases);
+        Object.assign(record, {
+          sessions: s.sessions,
+          posts: s.writes,
+          calendar: env.events.size - events,
+          ms: Date.now() - start,
+        });
+      }
+      const reply = chatVoice(response);
+      record.turns.push({ text, reply });
+      return reply;
+    },
+  };
+}
+
 function session(s, i, env) {
+  if (linked) return linkSession(s, i, env);
   const thread = { id: 'meta:' + s.actor, is_group: false };
   const setup = {
     name: !s.noProfile,
@@ -262,7 +431,7 @@ function session(s, i, env) {
       const j = record.turns.length;
       assert.equal(s.prompts[j], text);
       const last = j === s.prompts.length - 1;
-      const m = { id: 'request-' + j, senderId: 'user-' + i, at: new Date().toISOString(), text };
+      const m = { id: 'request-' + j, senderId: 'user-' + i, at: env.sentAt, text };
       const route = j ? null : bookingRoute(text);
       if (!j) {
         assert.equal(route?.method, 'browser', text);
@@ -307,7 +476,7 @@ function session(s, i, env) {
           id: 'answer-' + j,
           senderId: 'owner',
           text: draft.question,
-          at: new Date().toISOString(),
+          at: env.sentAt,
           privateForm: true,
         });
       } else {
@@ -410,10 +579,17 @@ button.onclick=async()=>{
 
 export async function runInBrowser(env) {
   assert.equal(services.length, 25);
+  assert.equal(new Set(linkServices).size, services.length);
+  // The inventory snapshot is for tomorrow. Keep the same relative day even
+  // when a manual run starts minutes before midnight.
+  env.sentAt = Temporal.ZonedDateTime.from(env.day + 'T12:00[' + localZone(env.zone, env.day) + ']')
+    .subtract({ days: 1 })
+    .toInstant()
+    .toString();
   const tasks = Array.from({ length: 100 }, (_, i) => scenario(i, env));
   assert.equal(new Set(tasks.map((s) => s.prompts[0])).size, 100);
   const token = randomBytes(24).toString('hex');
-  const dir = '.local/launch/autonomy';
+  const dir = linked ? '.local/launch/linked' : '.local/launch/autonomy';
   mkdirSync(dir, { recursive: true });
   let index = 0,
     seq = 0,

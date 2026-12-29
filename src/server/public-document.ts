@@ -26,8 +26,33 @@ for (const range of [
 // Pin DNS per request and keep normal hostname/TLS checks. No browser network,
 // credentials, cookies, redirects, retries or third-party page dependencies.
 export type Approval = { expires: number; dispatched: boolean };
-export async function documentHtml(
+export function documentHtml(
   url: URL,
+  post?: { body: string; id: string; approval: Approval },
+  publicPage?: AbortSignal,
+  onPublicLimit?: (retryAfter?: string) => Promise<void>,
+) {
+  return readDocument(url, 'html', post, publicPage, onPublicLimit);
+}
+
+// Read-only catalog metadata. A generated cart link is never a read target.
+export async function storefrontJson(
+  url: URL,
+  signal: AbortSignal,
+  onLimit: (retryAfter?: string) => Promise<void>,
+): Promise<unknown> {
+  if (
+    url.search ||
+    url.hash ||
+    !/^\/(?:products\/[a-z0-9_-]{1,120}\.js|\.well-known\/ucp)$/.test(url.pathname)
+  )
+    throw Error('Invalid catalog document');
+  return JSON.parse(await readDocument(url, 'json', undefined, signal, onLimit));
+}
+
+async function readDocument(
+  url: URL,
+  format: 'html' | 'json',
   post?: { body: string; id: string; approval: Approval },
   publicPage?: AbortSignal,
   onPublicLimit?: (retryAfter?: string) => Promise<void>,
@@ -54,7 +79,7 @@ export async function documentHtml(
       {
         method: post ? 'POST' : 'GET',
         headers: {
-          Accept: 'text/html',
+          Accept: format === 'json' ? 'application/json' : 'text/html',
           ...(publicPage && { 'User-Agent': 'Hugo/1.0' }),
           ...(post && { 'Content-Type': 'application/x-www-form-urlencoded', 'Idempotency-Key': post.id }),
         },
@@ -71,12 +96,20 @@ export async function documentHtml(
           void onPublicLimit(res.headers['retry-after']).then(() => reject(Error()), reject);
           return;
         }
-        if (res.statusCode !== 200 || !/^text\/html\b/i.test(res.headers['content-type'] ?? '')) {
+        // Shopify's Ajax product endpoint can label JSON as JavaScript.
+        // Only that path gets the extra media type. Always use JSON.parse.
+        const type =
+          format === 'html'
+            ? /^text\/html\b/i
+            : url.pathname.endsWith('.js')
+              ? /^(?:application\/json|(?:application|text)\/javascript)(?:\s*;|$)/i
+              : /^application\/json(?:\s*;|$)/i;
+        if (res.statusCode !== 200 || !type.test(res.headers['content-type'] ?? '')) {
           res.destroy();
           return reject(Error());
         }
         const chunks: Buffer[] = [];
-        let remaining = publicPage ? 1536 * 1024 : 128 * 1024;
+        let remaining = format === 'html' && publicPage ? 1536 * 1024 : 128 * 1024;
         res
           .on('error', reject)
           .on('data', (chunk: Buffer) => {

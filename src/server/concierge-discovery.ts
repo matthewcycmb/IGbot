@@ -1,5 +1,6 @@
 import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 import { bookingPageURL } from './booking-page';
+import { calLink } from './cal-link';
 import { publicHost, safeLink } from './computer-request';
 import { documentHtml } from './public-document';
 
@@ -24,6 +25,11 @@ function provider(raw: string) {
   )
     return url.href;
   if (url.search) return;
+  if (url.hostname === 'cal.com') {
+    const link = calLink(raw);
+    if (link && (raw === link || raw === link + '/') && !excluded.test(words(url.pathname))) return link;
+    return;
+  }
   if (/^https:\/\/[a-z0-9-]+\.setmore\.com\/(?:book\/?)?$/.test(raw)) return url.href;
   if (!bookingPageURL(raw)) return;
   if (
@@ -56,20 +62,50 @@ function destination(source: URL, href: string, label: string, widget: boolean) 
   if (href.startsWith('https://')) {
     if (href !== url.href && href + '/' !== url.href) return;
     const target = provider(url.href);
-    if (target && (widget || action.test(words(label)) || action.test(words(url.pathname)))) return target;
+    // Cal.com events often use only a duration as their button caption.
+    // Count each distinct event so a second option cannot be overlooked.
+    if (
+      target &&
+      (url.hostname === 'cal.com' || widget || action.test(words(label)) || action.test(words(url.pathname)))
+    )
+      return target;
   }
   if (!action.test(words(url.pathname)) || !(widget || action.test(words(label)))) return;
   const local = safeLink(source, href);
   if (local && bookingPageURL(local)?.href === local) return local;
 }
 
+// A Cal.com button may expose a literal individual event path. Only accept
+// display settings. Never carry private prefill values into a new booking.
+function calButton(path: string, origin?: string, config?: string) {
+  if (origin !== undefined && origin !== 'https://app.cal.com' && origin !== 'https://cal.com') return;
+  if (config !== undefined) {
+    if (config.length > 256) return;
+    const settings = JSON.parse(config);
+    if (
+      !settings ||
+      typeof settings !== 'object' ||
+      Array.isArray(settings) ||
+      Object.keys(settings).some((key) => key !== 'layout' && key !== 'theme') ||
+      (settings.layout !== undefined &&
+        !['month_view', 'week_view', 'column_view'].includes(settings.layout)) ||
+      (settings.theme !== undefined && !['light', 'dark', 'auto'].includes(settings.theme))
+    )
+      return;
+  }
+  return provider(path.startsWith('https://cal.com/') ? path : 'https://cal.com/' + path);
+}
+
 // Inspect an inert page for an unambiguous published link, including
-// external booking widgets. These links may be returned but never visited.
+// external booking widgets. Discovery never visits the external destination.
 export function publishedBooking(source: URL, html: string): string | undefined {
   try {
     if (html.split('<', 12001).length > 12000) return;
     let depth = 0;
     const page = parse(html, {
+      onParseError(error) {
+        if (error.code === 'duplicate-attribute') throw Error('Ambiguous link');
+      },
       treeAdapter: {
         ...defaultTreeAdapter,
         onItemPush() {
@@ -91,7 +127,9 @@ export function publishedBooking(source: URL, html: string): string | undefined 
         ['script', 'style', 'template', 'noscript', 'svg', 'object', 'embed', 'form'].includes(n.tagName) ||
         attr('hidden') !== undefined ||
         attr('inert') !== undefined ||
-        attr('aria-hidden') === 'true' ||
+        attr('aria-hidden')?.trim().toLowerCase() === 'true' ||
+        attr('disabled') !== undefined ||
+        attr('aria-disabled')?.trim().toLowerCase() === 'true' ||
         /display\s*:\s*none|visibility\s*:\s*hidden/i.test(attr('style') ?? '')
       )
         return '';
@@ -104,14 +142,21 @@ export function publishedBooking(source: URL, html: string): string | undefined 
           : widget
             ? attr(n.tagName === 'iframe' ? 'src' : 'data-url')
             : undefined;
+      const path = attr('data-cal-link');
       if (
-        href &&
+        (href || path !== undefined) &&
         attr('download') === undefined &&
-        attr('onclick') === undefined &&
+        !n.attrs.some((a) => a.name.startsWith('on')) &&
         attr('srcdoc') === undefined
       ) {
         const label = [text, attr('aria-label'), attr('title')].join(' ');
-        const target = destination(source!, href, label, widget);
+        if (path !== undefined && ['a', 'button', 'div', 'span'].includes(n.tagName)) {
+          const link = calButton(path, attr('data-cal-origin'), attr('data-cal-config'));
+          if (!link || (href && href !== '#' && provider(href) !== link)) throw Error('Ambiguous event');
+          const target = destination(source, link, label, true);
+          if (target) results.add(target);
+        }
+        const target = href && destination(source, href, label, widget);
         if (target) results.add(target);
       }
       return text;
@@ -133,6 +178,7 @@ export async function discoverBooking(website: string): Promise<string | undefin
     if (direct) return direct;
     const source = bookingPageURL(website);
     if (!source || (source.href !== website && source.href !== website + '/')) return;
+    if (/(?:^|\.)cal\.com$/.test(source.hostname)) return;
     const signal = AbortSignal.timeout(19500);
     const html = await documentHtml(source, undefined, AbortSignal.any([signal, AbortSignal.timeout(3500)]));
     const published = publishedBooking(source, html);

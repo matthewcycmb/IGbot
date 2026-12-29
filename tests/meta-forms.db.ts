@@ -309,6 +309,186 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
   await t.test(
+    'linked checkout through signed private DMs, source checks and durable delivery',
+    async (tc) => {
+      const before = browser;
+      const env = { ...process.env };
+      const base = 'https://hugo-instagram.vercel.app/guest/cedar/services';
+      const cal = 'https://cal.com/harbour/intro';
+      const guest = 'https://booking.ourcycles.ca/guest/cedar/services';
+      const template = await (
+        await (
+          await import('../src/app/guest/[shop]/[step]/route')
+        ).GET(new Request(base), { params: Promise.resolve({ shop: 'cedar', step: 'services' }) })
+      ).text();
+      const sent: string[] = [];
+      const events: string[] = [];
+      let practice = false,
+        lost = false;
+      try {
+        Object.assign(process.env, { HUGO_WEB_AGENT: '1', HUGO_CONCIERGE: '1' });
+        browser = async (url, post) => {
+          assert(!post);
+          assert([base, guest].includes(url.href));
+          return template.replaceAll('hugo-instagram.vercel.app', url.hostname);
+        };
+        browser.linked = {
+          async find(venue, w, _party, published) {
+            assert.equal(published, true);
+            assert.equal(venue.name, 'Cedar Studio');
+            await db().query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [
+              metaChatId(account, peer),
+            ]);
+            return [{ id: 'a'.repeat(64), start: w.from, priceCents: 2500 }];
+          },
+          async submit(venue, slot, contact, claim, _party, published) {
+            assert(published);
+            assert.deepEqual(
+              contact,
+              practice
+                ? { name: 'Hugo Tester', phone: '+12025550148' }
+                : { name: 'Casey Vale', phone: '+16045550123' },
+            );
+            if (!(await claim())) return { status: 'failed' };
+            sent.push(venue.url);
+            assert(!(await claim()));
+            if (lost) return { status: 'uncertain' };
+            return { status: 'confirmed', reference: practice ? 'HX12AB34' : 'C1234' };
+          },
+          async cal(url, w, timeZone) {
+            assert.equal(url, cal);
+            return {
+              url,
+              host: 'City Studio',
+              title: 'Intro',
+              start: w.from,
+              end: new Date(Date.parse(w.from) + 1800000).toISOString(),
+              eventTypeId: 1234,
+              termsHash: 'x',
+              location: 'cal-video',
+              practice: false,
+              timeZone,
+            };
+          },
+          async submitCal(offer, contact, claim) {
+            assert.deepEqual(contact, { name: 'Casey Vale', email: 'casey@example.org' });
+            if (!(await claim())) return { status: 'stopped' };
+            sent.push(offer.url);
+            return { status: 'confirmed', reference: 'CAL-1' };
+          },
+          async add(_actor, v) {
+            events.push(v.url);
+            return true;
+          },
+        };
+        await tc.test('no static venues, practice site ignores saved profile and real calendar', async () => {
+          await reset();
+          await setup();
+          process.env.HUGO_CHECKOUT_TEST_CHAT = metaChatId(account, peer);
+          practice = true;
+          assert.match(
+            await turn('hugo book me a haircut tomorrow afternoon ' + base),
+            /practice only.*cedar studio.*fictional/i,
+          );
+          assert.match(await turn('yea'), /practice checkout verified.*HX12AB34/i);
+          assert.deepEqual(sent, [base]);
+          assert.deepEqual(events, []);
+          await noDraft();
+          practice = false;
+        });
+        await tc.test('sandbox orders are scoped, use separate claims and cannot charge', async () => {
+          await reset();
+          process.env.HUGO_CHECKOUT_TEST_CHAT = metaChatId(account, peer);
+          process.env.HUGO_ZINC_SANDBOX_KEY = 'zn_test_' + 'a'.repeat(30);
+          let writes = 0;
+          browser.testOrder = async (product, id, claim) => {
+            assert.equal(product, 'test-success');
+            assert(id && (await claim()));
+            assert(!(await claim()));
+            writes++;
+            return { status: 'verified', reference: 'ZN-12345678' };
+          };
+          const request = 'hugo test checkout https://zinc.com/shop/products/test-success';
+          assert.match(await turn(request), /Zinc sandbox/);
+          assert.match(await turn('yes?'), /Stopped/);
+          assert.equal(writes, 0);
+          assert.match(await turn(request), /No charge/);
+          assert.match(await turn('yea'), /Zinc verified.*No real purchase/);
+          assert.equal(writes, 1);
+          await noDraft();
+          let reads = 0;
+          browser.testOrderStatus = async (id, product) => {
+            assert(id);
+            assert.equal(product, 'test-success');
+            return ++reads === 1 ? { status: 'pending' } : { status: 'verified', reference: 'ZN-12345678' };
+          };
+          assert.match(await turn('hugo check test order'), /still processing/);
+          assert.match(await turn('hugo check test order'), /Zinc verified.*ZN-12345678/);
+          assert.equal(writes, 1);
+          assert.equal(reads, 2);
+          await noDraft();
+        });
+        await tc.test('Cal attendee details require explicit approval and live history', async () => {
+          await reset();
+          assert.match(await turn('hugo book me a meeting tomorrow afternoon ' + cal), /name and email/i);
+          assert.match(await turn('Casey Vale, casey@example.org'), /send your name and email to cal.com/i);
+          assert.equal(sent.length, 1);
+          assert.match(await turn('yep'), /^Booked!.*Cal.com/i);
+          assert.deepEqual(sent, [base, cal]);
+          await noDraft();
+        });
+        await tc.test('new browser origin requires fresh contact, price review and approval', async () => {
+          await reset();
+          await setup();
+          assert.match(
+            await turn('book me a haircut tomorrow afternoon ' + guest),
+            /phone number.*ourcycles/i,
+          );
+          assert.match(await turn(contact), /send your name and number.*ourcycles/i);
+          assert.match(await turn('yes and add it to my calendar'), /Booked!.*C1234.*Added/i);
+          assert.deepEqual(sent, [base, cal, guest]);
+          assert.deepEqual(events, [guest]);
+          await noDraft();
+        });
+        await tc.test('edited contact and missing Graph history cannot write', async () => {
+          for (const edit of [true, false]) {
+            await reset();
+            await turn('book me a haircut tomorrow afternoon ' + guest);
+            assert.match(await turn(contact), /send your name/i);
+            if (edit) transcript[2].message = 'Different Name, 6045550182';
+            else haveHistory = false;
+            await receive('approve-' + ++sequence, 'yes');
+            await deliver();
+            if (edit) {
+              // The delivery pass queues the changed inbound as a recovery
+              // event. The next worker consumes it before the old approval.
+              assert(await processNext(api, undefined, browser));
+              await deliverNext(api, undefined, browser);
+            }
+            assert.equal(sent.length, 3);
+            assert.deepEqual(events, [guest]);
+            await noDraft();
+          }
+        });
+        await tc.test('lost receipt cannot add calendar event or retry at the same time', async () => {
+          await reset();
+          lost = true;
+          for (let n = 0; n < 2; n++) {
+            assert.match(await turn('book me a haircut tomorrow at 4pm ' + guest), /phone number/i);
+            await turn(contact);
+            assert.doesNotMatch(await turn('yes and add it to my calendar'), /^Booked!/);
+            assert.equal(sent.length, 4);
+            assert.deepEqual(events, [guest]);
+            await noDraft();
+          }
+        });
+      } finally {
+        browser = before;
+        process.env = env;
+      }
+    },
+  );
+  await t.test(
     'unfamiliar site discovery and single-use takeover go through signed DM delivery',
     async () => {
       await reset();

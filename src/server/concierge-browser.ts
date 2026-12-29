@@ -21,7 +21,7 @@ const label = z
   .max(80)
   .regex(/^[\p{L}\d][\p{L}\p{M}\d &'’.-]+$/u);
 const endpoint = z.string().refine((value) => validFormURL(value) && new URL(value).href === value);
-const merchant = z
+export const merchant = z
   .strictObject({
     id: z.string().regex(/^[\w-]{1,64}$/),
     name: label,
@@ -32,6 +32,10 @@ const merchant = z
     submitUrl: endpoint.optional(),
     navigate: z.boolean().optional(),
     discoverSubmit: z.boolean().optional(),
+    formTool: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     durationMinutes: z.int().min(5).max(480),
     currency: z.enum(['CAD', 'USD']),
     timeZone: z
@@ -74,6 +78,28 @@ export function conciergeVenues(): ConciergeVenue[] {
 
 function driver() {
   return tableBrowser({ ...process.env, IGBOT_TABLE_BROWSER: 'browserbase' });
+}
+
+export function practiceVenue(v: ConciergeVenue) {
+  return (
+    /^https:\/\/hugo-instagram\.vercel\.app\/guest\/(cedar|birch|fern)\/services$/.test(v.url) &&
+    v.submitUrl === v.url.replace(/services$/, 'book')
+  );
+}
+
+// An encrypted draft is evidence of the user's selection, not continuing
+// authority to send. Require the public opt-in to still match on every read.
+async function verifyPublished(v: ConciergeVenue) {
+  if (
+    process.env.HUGO_WEB_AGENT !== '1' ||
+    process.env.HUGO_CONCIERGE !== '1' ||
+    process.env.HUGO_WEB_ENABLED !== '1' ||
+    process.env.HUGO_LINK_CHECKOUT === '0' ||
+    !v.id.startsWith('guest-')
+  )
+    return false;
+  const { discoverGuest } = await import('./guest-discovery');
+  return isDeepStrictEqual(await discoverGuest(v.url), v);
 }
 
 function approved(venue: ConciergeVenue) {
@@ -604,29 +630,38 @@ function schedulingForm(html: string, url: URL, expected?: string) {
 
 // Re-discover on every quote and checkout. The terminal page is only
 // evidence of where to look. Never use its unfiltered price or slots.
-async function availability(v: ConciergeVenue) {
+async function availability(v: ConciergeVenue, published: boolean) {
   const home = new URL(v.url);
   if (!v.navigate) return { url: home, endpoint: v.submitUrl ?? v.url };
   requireMatch(v.submitUrl || v.discoverSubmit);
   const { navigateBooking } = await import('./web-agent');
   const page = await navigateBooking(home, { goal: 'availability', target: v.submitUrl, service: v.service });
   requireMatch(
-    page && approved(v) && page.url.origin === new URL(v.url).origin && validFormURL(page.url.href),
+    page &&
+      (published || approved(v)) &&
+      page.url.origin === new URL(v.url).origin &&
+      validFormURL(page.url.href),
   );
   const endpoint = schedulingForm(page.html, page.url, v.submitUrl);
   return { url: new URL(page.url), endpoint };
 }
 
-async function inspect(v: ConciergeVenue, when: string, party?: number, request?: SalonSlot) {
+async function inspect(
+  v: ConciergeVenue,
+  when: string,
+  party?: number,
+  request?: SalonSlot,
+  published = false,
+) {
   const engine = driver();
-  requireMatch(engine && approved(v));
+  requireMatch(engine && (published ? await verifyPublished(v) : approved(v)));
   requireMatch(
     party === undefined
       ? !restaurant(v)
       : restaurant(v) && Number.isInteger(party) && party > 0 && party <= 99,
   );
   const date = dayOf(v, when);
-  const { url, endpoint } = await availability(v);
+  const { url, endpoint } = await availability(v, published);
   const discovered = v.navigate ? url.href : undefined;
   url.searchParams.set('date', date);
   if (party) url.searchParams.set('party_size', String(party));
@@ -639,6 +674,13 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
   try {
     requireMatch(html.status === 'fulfilled' && session.sessionId);
     if (v.discoverSubmit) requireMatch(schedulingForm(html.value, url) === endpoint);
+    if (v.formTool) {
+      // Do not carry toolautosubmit over to a manual-only date or tenant.
+      const { discoverGuest } = await import('./guest-discovery');
+      requireMatch(
+        discovered === v.url && isDeepStrictEqual(await discoverGuest(v.url, async () => html.value), v),
+      );
+    }
     const page = await session.browser.newPage({
       javaScriptEnabled: false,
       offline: true,
@@ -711,11 +753,12 @@ export async function findConciergeSlots(
   v: ConciergeVenue,
   window: SalonWindow,
   party?: number,
+  published = false,
 ): Promise<SalonSlot[]> {
   const from = Date.parse(window.from),
     until = Date.parse(window.until);
   if (!(from < until && until > Date.now())) return [];
-  const { slots } = await inspect(v, window.from, party);
+  const { slots } = await inspect(v, window.from, party, undefined, published);
   return slots
     .filter((s) => {
       const time = Date.parse(s.start);
@@ -781,10 +824,19 @@ export function confirmation(
   guest?: SalonContact,
 ) {
   let title = '';
+  let practice = false;
   function read(node: Tree.ChildNode, depth: number): string {
     requireMatch(depth < 50);
     if ('value' in node) return node.value.replace(/\s+/g, ' ');
     if (!('tagName' in node)) return '';
+    if (node.attrs.some((a) => a.name === 'data-hugo-practice')) {
+      requireMatch(
+        !practice &&
+          node.tagName === 'main' &&
+          node.attrs.some((a) => a.name === 'data-hugo-practice' && a.value === 'v1'),
+      );
+      practice = true;
+    }
     if (node.tagName === 'head') {
       // A demo banner in the page title can invalidate the receipt. A
       // positive title can never substitute for proof in the body.
@@ -849,6 +901,9 @@ export function confirmation(
     ),
   ];
   requireMatch(codes.length === 1 && bookingReference(codes[0][1]));
+  requireMatch(practice === practiceVenue(v));
+  if (practice) requireMatch(codes[0][1].startsWith('HX'));
+  else requireMatch(!/\b(?:practice only|fictional business|zero real appointments)\b/i.test(text));
   checkSummaryDetails(rows, v, guest);
   const date = dayOf(v, slot.start);
   // Keep the end of a numeric reference separate from a following
@@ -866,12 +921,15 @@ export async function bookConciergeSlot(
   contact: SalonContact,
   beforeSubmit: () => Promise<boolean>,
   party?: number,
+  published = false,
 ): Promise<SalonReceipt> {
   const approval = { dispatched: false, expires: Math.min(Date.now() + 30000, Date.parse(slot.start)) };
   try {
     requireMatch(approval.expires > Date.now() && /^[a-f0-9]{64}$/.test(slot.id));
     requireMatch(validFormValue('name', contact.name) && /^\+1\d{10}$/.test(contact.phone));
-    const { verified } = await inspect(v, slot.start, party, slot);
+    if (practiceVenue(v))
+      requireMatch(published && contact.name === 'Hugo Tester' && contact.phone === '+12025550148');
+    const { verified } = await inspect(v, slot.start, party, slot, published);
     if (!verified) return { status: 'unavailable' };
     verified.body.set(verified.name, contact.name);
     verified.body.set(verified.phone, contact.phone);
@@ -881,8 +939,9 @@ export async function bookConciergeSlot(
         ? guestAction(endpoint.href, new URL(v.url)) === endpoint.href
         : endpoint.href === (v.submitUrl ?? v.url);
     requireMatch(validEndpoint());
-    requireMatch(Date.now() < approval.expires && approved(v) && (await beforeSubmit()));
-    requireMatch(Date.now() < approval.expires && approved(v) && validEndpoint());
+    requireMatch(published ? await verifyPublished(v) : approved(v));
+    requireMatch(Date.now() < approval.expires && (await beforeSubmit()));
+    requireMatch(Date.now() < approval.expires && (published || approved(v)) && validEndpoint());
     const html = await documentHtml(endpoint, { body: verified.body.toString(), id: randomUUID(), approval });
     requireMatch(approval.dispatched);
     return { status: 'confirmed', reference: confirmation(html, v, slot, party, contact) };

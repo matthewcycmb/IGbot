@@ -1,0 +1,37 @@
+# Booking and shopping links in Hugo
+
+In a private Instagram DM, send a service, time and the business's public booking link together. For example, “Hugo book me a haircut tomorrow afternoon” followed by a space and the link. Hugo can ask for the time or party size if missing. Give a different time to start a new quote. Review the business, time, price when available, and destination before saying yes. Send “stop” before submission to drop the request.
+
+## What can finish automatically
+
+| Link | What Hugo can do | How Hugo checks the result |
+| --- | --- | --- |
+| [Cal.com public event](https://cal.com/docs/agents) | Read the event's own agent instructions and availability. Book a single eligible individual event after collecting name, email and a separate approval. | Recheck the exact offer. Require the create response and a separate lookup by booking UID to show an accepted booking with the same event, times and attendee. Cal.com handles the invite. |
+| Compatible guest site | Discover the provider's service and a native booking form, read the openings in Browserbase, collect name and phone and wait for approval. No Square token or individual registry entry is needed on this path. | Recheck the declaration, terms and exact slot, then submit once. Require a matching receipt and reference. A requested private calendar entry follows verification. |
+| [Shopify product](https://shopify.dev/docs/agents/carts-and-checkout/permalinks) | Prepare a store link for one unambiguous, available physical item when the storefront advertises a compatible cart. | The buyer reviews shipping and price and pays on the store. Opening the link can replace their cart. Hugo never opens that cart or claims an order. |
+| Other sites | Use existing reviewed integrations, a direct link or [private handoff](hugo-web-agent.md) where available. | Opening a site, selecting an item or handing over a browser does not establish a completed transaction. |
+
+Cal.com discovery accepts canonical individual event links and unambiguous links from the business page. Extra required fields, payment or verification requirements and demo events prevent automatic submission. No calendar account, Square credentials or paid Places key is necessary for this route. A saved profile is never silently forwarded to a newly discovered host.
+
+A second message can change the offer. Hugo checks that the approval belongs to the current private thread, the question is still current and automation is enabled. A durable claim protects against replay. If a receipt is missing after dispatch, check with the business before making another attempt. Stopping a pending request does not cancel a completed booking.
+
+## Guest site contract
+
+See the [three runnable example forms](../src/app/guest/%5Bshop%5D/%5Bstep%5D/route.ts) and [browser tests](../tests/guest-sandbox.test.ts). The server reads a bounded HTTPS document without credentials. The page must publish one [ReserveAction](https://schema.org/ReserveAction) describing its business, locality, service, duration and exact sibling HTTPS target ending in `book` or `reserve`. The directory matters on a shared host.
+
+The merchant also has to opt in. It can publish `<meta name="hugo-guest-booking" content="v1">` in the head or a compatible, unambiguous native POST form declaring [WebMCP attributes](https://developer.chrome.com/docs/ai/webmcp/declarative-api) including `toolname`, `tooldescription` and `toolautosubmit`. Hugo parses the declaration as data. It does not execute tool descriptions or remote scripts. Outside Vancouver the declaration must specify `hugo-guest-timezone` and `hugo-guest-currency`. This version supports American time zones and CAD or USD.
+
+A server-rendered guest checkout needs a supported slot control, name and telephone fields, clear pay-later terms and no fee or deposit. Hugo keeps real contact data out of the isolated browser, validates the outbound form and posts to the checked endpoint. Unsupported layouts, conflicting details and unverified destinations fall back to the merchant. Check the independently configured provider flows before enabling their own write permissions.
+
+## Operator controls and tests
+
+Private Meta DMs require the bot deployment and `HUGO_WEB_ENABLED=1`, `HUGO_WEB_AGENT=1` and `HUGO_CONCIERGE=1`. Set `HUGO_LINK_CHECKOUT=0` to stop pending and new link checkouts. Browserbase credentials are required for browser slots. Keep production secrets server-side. Cal.com and storefront reads share provider cooldowns across workers. These reads do not launch cloud browsers. Browser jobs are budgeted per actor, chat and deployment.
+
+- Run `npm run qa` for automated tests, including browser fixtures, signed message handling, delivery retries and database checks.
+- Run `npm run test:local-haircuts -- --conversations --linked` and open the single-use loopback link in Chrome. Start the 100 checks. Each new turn waits until Chrome acknowledges the last displayed reply. The runner checks real Hugo logic with isolated Chromium, synthetic businesses, fake contacts and simulated calendars. Results are under `.local/launch/linked`. Omit `--linked` for the separate registered merchant suite.
+- For a supervised practice DM, set `HUGO_CHECKOUT_TEST_CHAT` to one internal private Meta thread identifier. Cedar, Birch and Fern under `/guest/{shop}/services` accept fictional details only. The public fixtures are stateless. Test receipts have the HX prefix and do not create appointments.
+- For the optional external [Zinc sandbox](https://api.zinc.com/sandbox/quickstart), add a test-only `HUGO_ZINC_SANDBOX_KEY` to that deployment. An approved tester can send `hugo test checkout https://zinc.com/shop/products/test-success` and review the prompt. The adapter restricts items to four fixtures, sets a USD 25 ceiling and uses a fixed test address. If the result is pending, send `hugo check test order`. Hugo matches the latest sandbox claim for the same sender and private chat in the past 24 hours and uses only GET requests. An absent or ambiguous match stays unverified. The adapter rejects production keys. Test keys expire after seven inactive days. Remove the two test settings to disable the pilot.
+
+Live customer purchases, paid deposits, automatic acceptance of third-party terms and unrestricted form submission are outside these routes. A site that changes its terms or asks for payment or account verification can require the user's own action.
+
+[Read the 100 Chrome conversations and outcomes](hugo-linked-checkout-results.md).

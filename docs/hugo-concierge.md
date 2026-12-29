@@ -43,7 +43,7 @@ Obtain authorization for the exact merchant, service, data sharing and submissio
 
 Use a canonical HTTPS URL. Optional `submitUrl` must share its origin and defaults to `url`. Omit `staff` when the merchant has no named provider. Only supported server-rendered forms with exact terms and explicit no-deposit and no-fee language qualify. Browserbase inspects the public page. Hugo inserts the customer’s name and phone server-side for the approved submission. Test the form and receipt contract in `tests/concierge-browser.test.ts` before enabling a merchant. A missing or changed receipt requires a direct check with the venue before trying again. An explicit calendar request can accompany a supported browser booking. The automatic calendar preference applies to confirmed haircuts.
 
-For a merchant whose booking page moves, see [website navigation and private handoff](hugo-web-agent.md). The optional `navigate` setting requires a fixed `submitUrl`. Public discovery alone never enables automatic checkout.
+For a merchant whose booking page moves, see [website navigation and private handoff](hugo-web-agent.md). [Booking and shopping links](hugo-checkout.md) covers public Cal.com events and websites that explicitly publish compatible guest checkout. A business listing or an ordinary booking link alone never enables submission.
 
 ### Restaurant links in private DMs
 

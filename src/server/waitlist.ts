@@ -16,6 +16,9 @@ type Browser = Pick<typeof import('./snappy-browser'), 'inspectSnappy' | 'submit
 export type FormTransport = (typeof documentHtml | Browser) & {
   concierge?: import('./concierge-jobs').PhoneTools;
   salon?: import('./salon-flow').SalonTools;
+  linked?: import('./linked-checkout').LinkedTools;
+  testOrderStatus?: typeof import('./zinc-sandbox').checkZincSandbox;
+  testOrder?: typeof import('./zinc-sandbox').runZincSandbox;
 };
 export function documentTransport(transport?: FormTransport) {
   if (typeof transport === 'function') return transport;

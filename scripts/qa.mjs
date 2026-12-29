@@ -214,7 +214,7 @@ function run() {
   // Concurrent Chrome processes can starve each other and exceed the real
   // checkout deadline. Exercise each browser fixture in order with no retries.
   const browser = unit.filter((s) =>
-    /(?:-browser|-setmore|^setmore-guest|^web-agent-(?:browser-use|render|live|stagehand))\.test\.ts$/.test(
+    /(?:-browser|-setmore|^guest-sandbox|^setmore-guest|^web-agent-(?:browser-use|render|live|stagehand))\.test\.ts$/.test(
       s,
     ),
   );

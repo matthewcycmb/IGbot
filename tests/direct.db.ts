@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, beforeEach, describe, mock, test, type TestContext } from 'node:test';
 import { Temporal } from '@js-temporal/polyfill';
+import { localZone } from '../src/zone';
 import { GET as calendarPage, POST as calendarFile } from '../src/app/reminder/route';
 import { ProviderError, type Chat, type RemoteMessage, type ProviderEvent } from '../src/provider';
 import { voiceMarker } from '../src/provider/voice';
@@ -652,7 +653,7 @@ describe('dedicated private bot', () => {
 
     function tomorrow(at: string) {
       return Temporal.Instant.from(at)
-        .toZonedDateTimeISO('America/Vancouver')
+        .toZonedDateTimeISO(localZone('America/Vancouver', at))
         .toPlainDate()
         .add({ days: 1 })
         .toString();
