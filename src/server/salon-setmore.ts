@@ -4,8 +4,9 @@ import { tableBrowser } from './table-browser';
 import type { SalonWindow, SalonSlot } from './salon-types';
 
 const origin = 'https://100starsbarberampsalon.setmore.com';
-const staff = 'r2b36676715289c21804afd0b228d63ff7282d794-d';
-const product = 'sff5105da8d8a01477284b6010f85b5827cc1e301';
+export const staff = 'r2b36676715289c21804afd0b228d63ff7282d794-d';
+export const product = 'sff5105da8d8a01477284b6010f85b5827cc1e301';
+export const company = '1db49ffe-ffc6-4b8d-8388-d50cb00c9694';
 const params = '&products=' + product + '&type=service&staff=' + staff;
 
 export const setmoreShop = {
@@ -16,6 +17,16 @@ export const setmoreShop = {
   durationMinutes: 30,
 } as const;
 
+export const guestShop = { ...setmoreShop, name: '100 Stars', id: 'setmore-guest', currency: 'CAD' } as const;
+export function guestBookingEnabled() {
+  return (
+    process.env.HUGO_WEB_ENABLED === '1' &&
+    process.env.HUGO_CONCIERGE === '1' &&
+    process.env.HUGO_SALON_SETMORE === '1' &&
+    process.env.HUGO_SETMORE_GUEST === '1'
+  );
+}
+
 // Recreate only the exact link checked against the shop, staff and
 // service below. Never put a customer or any other profile value in it.
 export function setmoreSlotURL(slot: Pick<SalonSlot, 'id' | 'start'>) {
@@ -24,7 +35,7 @@ export function setmoreSlotURL(slot: Pick<SalonSlot, 'id' | 'start'>) {
 }
 
 // This public calendar uses POST for a read-only GraphQL query. Pin the
-// exact operation, tenant and service. Never visit the customer detail links.
+// exact operation, tenant and service. Checkout has a separate network policy.
 const getSlots =
   `query GetSlots($allStaff: Boolean, $companyId: ID!, $durationMins: Int!, $endDateISO: String!, $serviceIds: [ID!]!, $staffId: ID, $startDateISO: String!, $timeZone: String!) {
  slots(
@@ -60,7 +71,7 @@ function permitted(r: Request) {
     const { query, variables: v } = r.postDataJSON();
     return (
       query.trim().replace(/\s+/g, ' ') === getSlots &&
-      v.companyId === '1db49ffe-ffc6-4b8d-8388-d50cb00c9694' &&
+      v.companyId === company &&
       v.durationMins === 30 &&
       v.timeZone === setmoreShop.timeZone &&
       v.staffId === staff &&
@@ -74,7 +85,7 @@ function permitted(r: Request) {
   }
 }
 
-async function read(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
+export async function readSetmoreCalendar(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
   const from = Date.parse(window.from),
     until = Date.parse(window.until);
   const timeZone = localZone(setmoreShop.timeZone, window.from);
@@ -169,7 +180,7 @@ export async function publicHaircutSlots(window: SalonWindow): Promise<SalonSlot
         acceptDownloads: false,
       });
       page.setDefaultTimeout(6500);
-      return read(page, window);
+      return readSetmoreCalendar(page, window);
     });
     return await Promise.race([job, timeout]);
   } catch {

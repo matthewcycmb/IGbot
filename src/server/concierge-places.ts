@@ -28,7 +28,7 @@ export function placesConfigured() {
 
 // These are suggestions only. The caller must verify a chosen branch and
 // resolve any actual call or checkout against an independent reviewed destination.
-function reviewed(query: string, area: string): ConciergePlace | undefined {
+export function reviewed(query: string, area: string): ConciergePlace | undefined {
   const robson = /^robson(?: st(?:reet)?)?(?:,? vancouver)?(?:,? bc)?$/i;
   const vancouver = /^vancouver(?:,? bc)?$/i;
   const korean = /^(?:(?:the|that|a) )?korean(?: (?:place|restaurant|spot))?(?: (?:on|in|at) (.+))?$/i.exec(

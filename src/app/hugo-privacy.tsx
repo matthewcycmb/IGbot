@@ -53,6 +53,10 @@ export const hugoGuides: Record<string, Guide> = {
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
       ],
       [
+        'Restaurant booking links',
+        'In a private chat, a link can identify a restaurant that Hugo supports. For these bookings, Hugo checks openings in Browserbase and asks you to approve the specific offer before sending your name, phone number and reservation details to the restaurant’s booking site.',
+      ],
+      [
         'Places and travel',
         'Hugo may use Google Places to find a business, Browserbase to check booking pages, and OpenTable or Mindbody to look for openings. For flight and hotel searches, Hugo may send Duffel airports or a city centre, dates and the number of adults. A search does not make a booking. Keep passport and payment details out of chat. If you open a separate travel site, its own privacy policy applies.',
       ],
@@ -66,7 +70,22 @@ export const hugoGuides: Record<string, Guide> = {
       ],
       [
         'Haircut appointments',
-        'Hugo can check public appointment listings using Browserbase and Stagehand. Hugo keeps your name and phone number out of the remote browser. When you supply the requested details or confirm a specific offer that uses your saved details, Hugo sends them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
+        'Hugo can check public appointment listings using Browserbase and Stagehand. Looking up an opening does not require your name or phone number. When you supply the requested details or approve a specific offer that uses your saved details, Hugo can send them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
+      ],
+      [
+        '100 Stars guest checkout',
+        <>
+          By default you finish booking on Setmore yourself. If Hugo offers to book a haircut with Alex at 100
+          Stars in Coquitlam, Hugo waits for you to say yes to the quoted appointment. The shop allows
+          cancellation or rescheduling up to one hour before your appointment. Contact the shop to make a
+          change after booking.
+          <br />
+          <br />
+          After your approval, Hugo enters your name and phone number into Setmore’s guest form in a remote
+          browser hosted by Browserbase in the United States. Hugo requests that Browserbase turn off session
+          recording and logging. Setmore and the shop may keep a customer record even if the booking fails.
+          You may receive appointment reminders by text or WhatsApp. Hugo leaves email and comments blank.
+        </>,
       ],
       [
         'Where information goes',

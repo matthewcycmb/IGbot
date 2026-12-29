@@ -307,6 +307,40 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     process.env.APP_ORIGIN = 'https://bot.example';
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
+  await t.test('a signed restaurant link needs a unique approved guest page and direct yes', async (tc) => {
+    const url = 'https://bistro.samplefixtures.ca/reservations';
+    const venue = { ...shop, id: 'guest', name: 'Cedar Bistro', service: 'restaurant', url };
+    const request = 'hugo book a table for 4 tomorrow at 7pm ';
+    process.env.HUGO_CONCIERGE = '1';
+    tc.after(() => {
+      delete process.env.HUGO_CONCIERGE_VENUES;
+      delete process.env.HUGO_CONCIERGE;
+    });
+    for (const link of [url + '/another', url + '?token=test', url]) {
+      const { writes, queries } = await reset();
+      await setup();
+      const branches = link === url ? [venue, { ...venue, id: 'second', area: 'Vancouver' }] : [venue];
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify(branches);
+      await receive('link-' + ++sequence, request + link);
+      await deliverNext(api, undefined, browser);
+      assert.deepEqual([queries, writes], [[], []]);
+      assert.doesNotMatch(replies.join(' '), /works for u|booked!|saved name/i);
+      await noDraft();
+    }
+    const { writes, queries, tools, calendars } = await reset();
+    await setup();
+    process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([venue]);
+    tools.find = async (v, w) => {
+      queries.push(v.url);
+      return [{ id: 'table', start: w.from, priceCents: 0 }];
+    };
+    assert.match(await turn(request + url), /table for 4 at Cedar Bistro.*7pm.*Works for u/i);
+    assert.deepEqual(queries, [url]);
+    assert.deepEqual(writes, []);
+    assert.match(await turn('yea'), /Booked! Table for 4 at Cedar Bistro.*7pm.*CUT-42/);
+    assert.deepEqual([writes, calendars], [[venue.name], []]);
+    await noDraft();
+  });
   await t.test(
     'approved browser merchant uses the signed quote and saved contact across services',
     async () => {
@@ -952,6 +986,135 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     assert.equal(writes.length, 0);
     await noDraft();
     delete process.env.HUGO_SALON_SETMORE;
+  });
+  await t.test('100 Stars guest checkout only submits a reviewed slot after a direct yes', async (tc) => {
+    const request = start + ' at 100 Stars';
+    async function guest(saved = true) {
+      const fixture = await reset();
+      delete process.env.HUGO_SALON_VENUES;
+      process.env.HUGO_CONCIERGE = '1';
+      process.env.HUGO_SALON_SETMORE = '1';
+      process.env.HUGO_SETMORE_GUEST = '1';
+      process.env.HUGO_SETMORE_GUEST_CHAT = metaChatId(account, peer);
+      if (saved) await setup();
+      fixture.tools.publicSlots = async (w) => {
+        const at = Date.parse(w.from) + 3 * 3600000;
+        return [{ id: String(at), start: new Date(at).toISOString(), priceCents: 2500 }];
+      };
+      const book = tc.mock.method(fixture.tools, 'book');
+      return { ...fixture, book };
+    }
+    tc.after(() => {
+      delete process.env.HUGO_SETMORE_GUEST;
+      delete process.env.HUGO_SETMORE_GUEST_CHAT;
+      delete process.env.HUGO_SALON_SETMORE;
+      delete process.env.HUGO_CONCIERGE;
+    });
+    await tc.test('a reviewed address does not require a model, a calendar or a booking', async () => {
+      const { writes, calendars, book } = await guest(false);
+      assert.match(
+        await turn('hugo what’s the address of 100 stars barber shop in coquitlam?'),
+        /403-100 Schoolhouse St, Coquitlam/i,
+      );
+      assert.equal(book.mock.callCount(), 0);
+      assert.deepEqual([writes, calendars], [[], []]);
+      await noDraft();
+    });
+    await tc.test('unscoped or other chats can only use the public booking link', async () => {
+      for (const chat of ['', metaChatId(account, peer + '2')]) {
+        const { writes, calendars, book } = await guest();
+        process.env.HUGO_SETMORE_GUEST_CHAT = chat;
+        assert.match(await turn(request), /finish booking here/i);
+        assert.equal(book.mock.callCount(), 0);
+        assert.deepEqual([writes, calendars], [[], []]);
+        await noDraft();
+      }
+    });
+    function review(text: string) {
+      for (const field of [
+        /100 stars/i,
+        /Alex/i,
+        /\$25 CAD/,
+        /3pm/i,
+        /cancel/i,
+        /(?:one|1)[ -]h(?:ou)?r/i,
+        /works for u\?/i,
+      ])
+        assert.match(text, field);
+      assert.doesNotMatch(text, /booked!|confirmation #/i);
+    }
+    await tc.test(
+      'saved details release once, then the verified receipt triggers one calendar write',
+      async () => {
+        const { tools, writes, calendars, starts, book } = await guest();
+        const add = tools.add;
+        tools.add = async (...args) => {
+          assert.equal(writes.length, 1);
+          return add(...args);
+        };
+        const offer = await turn(request);
+        review(offer);
+        assert.match(offer, /saved name and number/i);
+        assert.match(offer, /calendar/i);
+        assert.equal(book.mock.callCount(), 0);
+        assert.deepEqual([writes, calendars], [[], []]);
+        const receipt = await turn('yea');
+        for (const field of [
+          /Booked!/,
+          /100 stars/i,
+          /Alex/i,
+          /3pm/,
+          /Confirmation #CUT-42/,
+          /added.*calendar/i,
+        ])
+          assert.match(receipt, field);
+        assert.equal(book.mock.callCount(), 1);
+        assert.equal(starts.length, 1);
+        assert.deepEqual(book.mock.calls[0].arguments[1], {
+          id: String(Date.parse(starts[0])),
+          start: starts[0],
+          priceCents: 2500,
+        });
+        assert.equal(writes.length, 1);
+        assert.match(writes[0], /100 stars/i);
+        assert.deepEqual(calendars, writes);
+        await noDraft();
+      },
+    );
+    await tc.test('contact details alone cannot approve the guest booking', async () => {
+      const { writes, calendars, book } = await guest(false);
+      assert.match(await turn(start), /barber|nearby/i);
+      assert.match(await turn('100 Stars in Coquitlam'), /name and number/i);
+      review(await turn(contact));
+      assert.equal(book.mock.callCount(), 0);
+      assert.deepEqual([writes, calendars], [[], []]);
+      assert.match(await turn('yes'), /Booked!.*Confirmation #CUT-42/);
+      assert.equal(writes.length, 1);
+      assert.deepEqual(calendars, []);
+      await noDraft();
+    });
+    await tc.test('a stale slot yields no booking or calendar event', async () => {
+      const { tools, writes, calendars } = await guest();
+      review(await turn(request));
+      tools.book = async () => ({ status: 'unavailable' });
+      const reply = await turn('yea');
+      assert.match(reply, /changed|unavailable|no longer/i);
+      assert.doesNotMatch(reply, /Booked!|Confirmation #|added.*calendar/i);
+      assert.deepEqual([writes, calendars], [[], []]);
+      await noDraft();
+    });
+    await tc.test('declining the quote or disabling checkout immediately revokes it', async () => {
+      for (const disable of [false, true]) {
+        const { writes, calendars, book } = await guest();
+        review(await turn(request));
+        if (disable) process.env.HUGO_SETMORE_GUEST = '0';
+        const reply = await turn(disable ? 'yea' : 'cancel');
+        assert.match(reply, /closed|stopped|cancelled|nothing booked/i);
+        assert.equal(book.mock.callCount(), 0);
+        assert.deepEqual([writes, calendars], [[], []]);
+        await noDraft();
+      }
+    });
   });
   await t.test('missing Graph history and changed merchant config block contact disclosure', async () => {
     const { writes } = await reset();

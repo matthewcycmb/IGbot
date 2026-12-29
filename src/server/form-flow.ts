@@ -1,4 +1,5 @@
-import { matchBrowserPlan, placeSearch, type BrowserPlan } from './concierge-routing';
+import { matchMerchantLink } from './concierge-link';
+import { matchBrowserPlan, placeSearch, reviewedAddress, type BrowserPlan } from './concierge-routing';
 import { partnerRequest } from './concierge-partner';
 import { travelRequest } from './concierge-travel';
 import { scheduleChatReminder } from './chat-reminders';
@@ -110,7 +111,7 @@ const valid = (r: Row, t: Thread, d: Draft) =>
   +r.created_at >= +t.started_at &&
   Date.now() - +r.created_at < 600000 &&
   (isSalon(d)
-    ? !t.is_group && isMetaChat(t.id) && validSalon(d)
+    ? !t.is_group && isMetaChat(t.id) && validSalon(d, t.id)
     : d.snappy
       ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
       : destinations().some(
@@ -495,9 +496,10 @@ export async function formTurn(
       return (await admit())
         ? scheduleChatReminder(c, t, m, { action: reminder }, timeZone, new Date().toISOString())
         : null;
-    const follow = phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
+    const follow =
+      reviewedAddress(text) ?? phoneFollowUp(text, context.at(-1)) ?? manageBooking(text, context);
     if (follow) return (await admit()) ? safeReply(follow) : null;
-    const plan = matchBrowserPlan(text);
+    const plan = matchBrowserPlan(text) ?? matchMerchantLink(text);
     if (plan) return (await admit()) ? haircut(undefined, undefined, plan) : null;
     const phone = phoneIntent(text);
     if (phone) return (await admit()) ? haircut(undefined, phone) : null;

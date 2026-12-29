@@ -6,7 +6,7 @@ Use these settings on Hugo’s dedicated server and workers. A person can start 
 
 1. Set up [official Meta DMs](hugo-meta.md) with `APPROVED_SCOPE=bot`, `IGBOT_DIRECT_MESSAGES=1` and `META_DM_MODE=active`. The new routes accept fresh text from the verified private sender. Use fixtures for groups.
 2. Confirm the target database is Hugo’s. Apply `scripts/schema.sql` before deploying the worker. The worker needs read and write access to `bot_concierge_calls`. Keep the table private and use the same server secrets across workers. Run the [cloud worker and periodic maintenance](hugo-cloud.md).
-3. Configure only authorized providers in the server secret store. Check their billing, quotas, data retention and permitted use before enabling them. Redact request bodies, tokens and provider responses from logs. Publish the matching privacy policy. Start with `HUGO_VAPI_LIVE=0` and `HUGO_DUFFEL_TRAVEL=0`.
+3. Configure only authorized providers in the server secret store. Check their billing, quotas, data retention and permitted use before enabling them. Redact request bodies, tokens and provider responses from logs. Publish the matching privacy policy. Start with `HUGO_VAPI_LIVE=0`, `HUGO_DUFFEL_TRAVEL=0` and `HUGO_SETMORE_GUEST=0`.
 4. Set `HUGO_CONCIERGE=1` and redeploy the app and workers. This enables configured routes, including eligible merchants. Keep merchant settings empty during read-only testing. The existing salon, form and waitlist controls are separate.
 
 ## Lookups
@@ -42,6 +42,16 @@ Obtain authorization for the exact merchant, service, data sharing and submissio
 ```
 
 Use a canonical HTTPS URL. Optional `submitUrl` must share its origin and defaults to `url`. Omit `staff` when the merchant has no named provider. Only supported server-rendered forms with exact terms and explicit no-deposit and no-fee language qualify. Browserbase inspects the public page. Hugo inserts the customer’s name and phone server-side for the approved submission. Test the form and receipt contract in `tests/concierge-browser.test.ts` before enabling a merchant. A missing or changed receipt requires a direct check with the venue before trying again. An explicit calendar request can accompany a supported browser booking. The automatic calendar preference applies to confirmed haircuts.
+
+### Restaurant links in private DMs
+
+A customer can send “book a table for 4 tomorrow at 7pm” followed by one approved restaurant’s public booking link in the same message. The canonical HTTPS link must exactly match the `url` of one configured entry with service `restaurant`, `dining` or `table`. A link with extra tracking parameters, a different path or multiple matching branches cannot select a venue. Hugo uses the approved configuration for lookup and submission. The pasted link can neither change the submission destination nor authorize a booking.
+
+This supported browser flow needs no restaurant API key. It still requires operator approval and a compatible form and receipt. Hugo collects missing details, shows the offer and waits for a direct yes before submitting. A Google Places result or an arbitrary restaurant website is only a lead for discovery. Test link selection with `tests/concierge-link.test.ts` and signed messages with `tests/meta-forms.db.ts`.
+
+### Separate Setmore guest checkout
+
+The [100 Stars flow](hugo-salon.md#100-stars-guest-checkout) has its own browser controls. With public lookup enabled, `HUGO_SETMORE_GUEST=0` returns a link for the customer to finish. The optional guest flow enters the approved name and phone in Browserbase for a $25 CAD haircut with Alex. Setmore may save a customer record and send text or WhatsApp reminders. No real receipt has been verified. Obtain operator permission before enabling any submission and keep it off for general traffic pending verification.
 
 ## Paid AI phone calls
 

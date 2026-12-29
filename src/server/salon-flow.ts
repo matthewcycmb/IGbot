@@ -18,7 +18,14 @@ import { salonVenues } from './salon-venues';
 import { parseSalonTurn } from './salon-language';
 import { salonBrowserReady, findSalonSlots, bookSalonSlot } from './salon-browser';
 import { squareSalonReady, findSquareSlots, bookSquareSlot } from './salon-square';
-import { setmoreShop, setmoreSlotURL, publicHaircutSlots } from './salon-setmore';
+import { bookSetmoreGuest } from './setmore-guest';
+import {
+  guestShop,
+  guestBookingEnabled,
+  setmoreShop,
+  setmoreSlotURL,
+  publicHaircutSlots,
+} from './salon-setmore';
 import { salonBusy, addSalonEvent } from './salon-calendar';
 import type { SalonContact, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
@@ -49,7 +56,8 @@ function bookingTools(d: SalonDraft, injected?: SalonTools): SalonTools {
   return (
     injected ?? {
       ...providers,
-      ready: (v) => (browserVenue(v) ? conciergeReady(v) : providers.ready(v)),
+      ready: (v) =>
+        isGuestShop(v) ? guestBookingEnabled() : browserVenue(v) ? conciergeReady(v) : providers.ready(v),
       find: (v, w) =>
         browserVenue(v) ? findConciergeSlots(v, w, d.browserPlan?.party) : providers.find(v, w),
       book: (v, s, c, before) =>
@@ -65,8 +73,9 @@ function serviceName(plan?: BrowserPlan) {
   return plan.service[0].toUpperCase() + plan.service.slice(1);
 }
 
-// The public shop is read-only and is deliberately excluded from salonVenues().
-// Only the configured merchant path may create an offer or collect contact data.
+// Public availability never authorizes checkout. Only the separate exact
+// guest venue is eligible to collect contact details and request approval.
+const isGuestShop = (venue: SalonVenue) => venue.id === guestShop.id && isDeepStrictEqual(venue, guestShop);
 const publicShop: SalonVenue = { ...setmoreShop, id: 'setmore-public', currency: 'CAD' };
 type Offer = { venue: SalonVenue; slot: SalonSlot };
 // Saved contact values stay in the private profile until the verified
@@ -126,7 +135,7 @@ function slotLabel({ venue, slot }: Offer) {
     ' at ' +
     at +
     (slot.priceCents ? ' for $' + price + ' ' + venue.currency : '') +
-    (browserVenue(venue) && venue.staff ? ' with ' + venue.staff : '')
+    (isGuestShop(venue) ? ' with Alex' : browserVenue(venue) && venue.staff ? ' with ' + venue.staff : '')
   );
 }
 function contactPrompt(d: SalonDraft) {
@@ -136,13 +145,20 @@ function contactPrompt(d: SalonDraft) {
   const needPhone = !phone && !d.contact?.phone;
   const need = needName && needPhone ? 'name and number' : needPhone ? 'phone number' : 'name';
   const saved = name && phone ? 'name and number' : name ? 'name' : phone ? 'number' : '';
-  const profile = d.offer!.venue.square ? ' The shop needs a customer profile for the booking.' : '';
+  const guest = isGuestShop(d.offer!.venue);
+  const profile = guest
+    ? ' Cancel or reschedule up to 1 hour before. Setmore saves your details and may text or WhatsApp reminders.'
+    : d.offer!.venue.square
+      ? ' The shop needs a customer profile for the booking.'
+      : '';
   const quote =
-    (d.browserPlan
-      ? d.browserPlan.party
-        ? 'Found a table for ' + d.browserPlan.party + ' at '
-        : 'Found a ' + d.browserPlan.service + ' opening at '
-      : 'Found a spot at ') +
+    (guest
+      ? 'Found a haircut at '
+      : d.browserPlan
+        ? d.browserPlan.party
+          ? 'Found a table for ' + d.browserPlan.party + ' at '
+          : 'Found a ' + d.browserPlan.service + ' opening at '
+        : 'Found a spot at ') +
     slotLabel(d.offer!) +
     '.' +
     profile;
@@ -172,11 +188,24 @@ function handoff(d: SalonDraft, venue?: SalonVenue): SalonAnswer {
   };
 }
 
-export function validSalon(d: SalonDraft) {
+// Guest checkout is a private pilot. Missing or malformed scope must
+// preserve the public handoff even when the feature switch is on.
+function guestChat(chat: string) {
+  return (
+    guestBookingEnabled() && /^meta:[\w-]{43}$/.test(chat) && process.env.HUGO_SETMORE_GUEST_CHAT === chat
+  );
+}
+
+export function validSalon(d: SalonDraft, chat: string) {
   if (d.phonePlan) return process.env.HUGO_CONCIERGE === '1' && !d.offer;
   if (!d.offer) return !d.contact && !d.delivery;
   const { venue, slot } = d.offer;
   const at = Date.parse(slot.start);
+  if (
+    isGuestShop(venue) &&
+    (!guestChat(chat) || !setmoreSlotURL(slot) || slot.priceCents !== 2500 || d.browserPlan)
+  )
+    return false;
   return (
     !!d.window &&
     d.timeZone === venue.timeZone &&
@@ -190,7 +219,7 @@ export function validSalon(d: SalonDraft) {
             v.service === d.browserPlan!.service &&
             isDeepStrictEqual(v, venue),
         )
-      : salonVenues().some((v) => isDeepStrictEqual(v, venue)))
+      : isGuestShop(venue) || salonVenues().some((v) => isDeepStrictEqual(v, venue)))
   );
 }
 
@@ -320,7 +349,7 @@ export function salonStep(
     // Every concierge quote and any use of saved details requires a
     // direct affirmative. Legacy salon guests can still confirm by
     // supplying the requested details in response to the quote.
-    const needsYes = d.browserPlan || d.saved?.name || d.saved?.phone;
+    const needsYes = isGuestShop(d.offer.venue) || d.browserPlan || d.saved?.name || d.saved?.phone;
     if (needsYes ? !turn.confirm : !d.contact?.name || !d.contact.phone || (!turn.phone && !turn.name))
       return contactPrompt(d);
     const last = recent.at(-1);
@@ -447,6 +476,10 @@ async function findOffer(
   if (offers[0].venue === publicShop) {
     const link = setmoreSlotURL(offers[0].slot);
     if (!link) return handoff(d, publicShop);
+    if (guestChat(thread.id) && offers[0].slot.priceCents === 2500) {
+      d.offer = { venue: guestShop, slot: offers[0].slot };
+      return contactPrompt(d);
+    }
     return {
       text:
         'I found a spot at ' +
@@ -477,7 +510,7 @@ export async function finishSalonBooking(
     !d.delivery ||
     !d.contact?.name ||
     !d.contact.phone ||
-    !validSalon(d) ||
+    !validSalon(d, thread.id) ||
     !tools.ready(offer.venue)
   )
     return stopped;
@@ -487,7 +520,7 @@ export async function finishSalonBooking(
   let authorized = false;
   let duplicate = false;
   const beforeSubmit = async () => {
-    if (attempted || !validSalon(d)) return false;
+    if (attempted || !validSalon(d, thread.id)) return false;
     if (d.checkCalendar) {
       const busy = await tools.busy(actor, {
         from: slot.start,
@@ -516,17 +549,26 @@ export async function finishSalonBooking(
       return result.rowCount === 1;
     });
     duplicate = !attempted;
-    authorized = attempted && validSalon(d) && (await stillCurrent()) && !(await enforcementActive());
+    authorized =
+      attempted && validSalon(d, thread.id) && (await stillCurrent()) && !(await enforcementActive());
     return authorized;
   };
   try {
-    const receipt = await tools.book(
-      venue,
-      slot,
-      { name: d.contact.name, phone: d.contact.phone },
-      beforeSubmit,
-    );
+    const contact = { name: d.contact.name, phone: d.contact.phone };
+    const guest = isGuestShop(venue);
+    const receipt =
+      guest && !injected
+        ? await bookSetmoreGuest(
+            slot,
+            contact,
+            beforeSubmit,
+            async () => validSalon(d, thread.id) && (await stillCurrent()) && !(await enforcementActive()),
+          )
+        : await tools.book(venue, slot, contact, beforeSubmit);
     if (duplicate || receipt.status === 'uncertain') return unknown;
+    if (guest && !attempted && receipt.status === 'failed' && (await stillCurrent())) {
+      return 'Setmore needs you to finish this one. Nothing booked.\n' + setmoreSlotURL(slot);
+    }
     if (receipt.status === 'unavailable')
       return 'That spot or price changed. Nothing booked. Send a new request or check here.\n' + venue.url;
     if (receipt.status !== 'confirmed') return stopped;

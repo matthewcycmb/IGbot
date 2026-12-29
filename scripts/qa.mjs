@@ -210,7 +210,7 @@ function run() {
   const unit = tests.filter((s) => s.endsWith('.test.ts') && s !== 'simulations.test.ts');
   // Concurrent Chrome processes can starve each other and exceed the real
   // checkout deadline. Exercise each browser fixture in order with no retries.
-  const browser = unit.filter((s) => /-(?:browser|setmore)\.test\.ts$/.test(s));
+  const browser = unit.filter((s) => /(?:-browser|-setmore|^setmore-guest)\.test\.ts$/.test(s));
   suite('Unit tests', nodeTests(unit.filter((s) => !browser.includes(s))));
   suite('Browser adapters', nodeTests(browser, 1));
   // The archive persists across snapshots. Reuse it only when both the

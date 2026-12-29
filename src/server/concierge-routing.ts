@@ -1,7 +1,7 @@
 import { areaReply } from './bot-location';
 import { conciergeVenues, type ConciergeVenue } from './concierge-browser';
 import { discoverBooking } from './concierge-discovery';
-import { findConciergePlaces, placesConfigured } from './concierge-places';
+import { findConciergePlaces, placesConfigured, reviewed } from './concierge-places';
 import { partyCount } from './form-fields';
 import { multipleBookings, suspicious } from './hugo-safety';
 
@@ -12,6 +12,15 @@ export function merchants() {
 }
 const clean = (s: string) =>
   s.normalize('NFKC').toLowerCase().replaceAll('’', "'").trim().replace(/\s+/g, ' ');
+export function reviewedAddress(text: string) {
+  const place =
+    /^(?:hugo[, ]+)?(?:(?:(?:what's|what is|whats|send me) (?:the )?)?(?:street )?(?:address|location) (?:for|of)|where(?:'s| is)) (.+?)\??$/.exec(
+      clean(text),
+    );
+  if (!place || !/^[a-z0-9 &'.,-]{2,85}$/.test(place[1])) return;
+  const match = reviewed(place[1], '');
+  if (match) return match.name + ' is at ' + match.address + '.';
+}
 function contains(s: string, name: string) {
   return (' ' + s.replace(/[,!?]/g, ' ') + ' ').includes(' ' + clean(name) + ' ');
 }
@@ -41,7 +50,7 @@ export function matchBrowserPlan(text: string): BrowserPlan | undefined {
 // Keep the requested party out of clock parsing. A late change must invalidate
 // the previous quote even if the next search returns the same time.
 export function merchantTurn(text: string, venue: ConciergeVenue, plan: BrowserPlan, initial: boolean) {
-  let body = text;
+  let body = initial ? text.replace(venue.url, ' ') : text;
   const previous = plan.party;
   if (dining(venue.service)) {
     const n = partyCount(text, !initial && !plan.party);

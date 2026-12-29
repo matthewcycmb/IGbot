@@ -5,6 +5,7 @@ import { appointmentInstant } from './appointment-plan';
 import { dining, merchants } from './concierge-routing';
 import { vapiVenues } from './concierge-vapi';
 import { resolveRestaurant } from './reservation-directory';
+import { guestShop } from './salon-setmore';
 import { salonVenues } from './salon-venues';
 
 type Destination = {
@@ -71,6 +72,7 @@ function destination(message: Message, now: number): Destination | undefined {
   const [, label, when, currency, staff] = web;
   const venues = [
     ...salonVenues().map((v) => ({ ...v, service: 'haircut', staff: undefined })),
+    { ...guestShop, service: 'haircut', staff: 'Alex' },
     ...merchants(),
   ];
   const matches = venues.filter((v) => {

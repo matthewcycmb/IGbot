@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import test, { afterEach, beforeEach } from 'node:test';
+import { matchMerchantLink } from '../src/server/concierge-link';
+
+const original = process.env;
+const venue = {
+  id: 'bistro',
+  name: 'Cedar Bistro',
+  area: 'Vancouver',
+  service: 'restaurant',
+  url: 'https://bistro.samplefixtures.ca/reservations',
+  submitUrl: 'https://bistro.samplefixtures.ca/book',
+  currency: 'CAD',
+  timeZone: 'America/Vancouver',
+  durationMinutes: 90,
+};
+const plan = { venueId: venue.id, service: venue.service };
+beforeEach(() => {
+  process.env = {
+    NODE_ENV: 'test',
+    HUGO_WEB_ENABLED: '1',
+    HUGO_CONCIERGE: '1',
+    HUGO_CONCIERGE_VENUES: JSON.stringify([venue]),
+  };
+});
+afterEach(() => {
+  process.env = original;
+});
+
+test('a guest page URL selects only an approved restaurant for the normal quote flow', (t) => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('Matching a link must never contact a provider'));
+  for (const dm of [
+    'hugo book me a table for 4 tomorrow at 7pm ' + venue.url,
+    'can you reserve dinner at ' + venue.url + ' for two on Friday?',
+    'make me a reservation here for 3\n' + venue.url,
+    'get me a table at Cedar Bistro tonight ' + venue.url,
+    'book a table here ' + venue.url,
+    'reserve a table for 5 people tomorrow evening at ' + venue.url,
+    'book a table for four guests here ' + venue.url,
+  ])
+    assert.deepEqual(matchMerchantLink(dm), plan, dm);
+});
+
+test('a URL cannot approve itself, select a second branch or swap the checkout endpoint', () => {
+  const request = (link: string) => matchMerchantLink('book a table for 4 tomorrow at 7pm ' + link);
+  for (const link of [
+    venue.submitUrl,
+    venue.url.toUpperCase(),
+    venue.url + '/',
+    venue.url + '?session=abc',
+    venue.url + '#details',
+    venue.url + ' ' + venue.url,
+    venue.url + ' someone.else.ca',
+    venue.url.replace('https:', 'http:'),
+    venue.url.replace('.ca/', '.ca.attacker.ca/'),
+    venue.url.replace('.ca/', '.ca:443/'),
+    venue.url.replace('.ca/', '.ca/wrong/../'),
+    venue.url.replace('https://', 'https://member@'),
+  ])
+    assert.equal(request(link), undefined, link);
+  for (const settings of [
+    [],
+    [venue, { ...venue, id: 'other', area: 'Richmond' }],
+    [{ ...venue, service: 'haircut' }],
+    [{ ...venue, submitUrl: 'https://another.samplefixtures.ca/book' }],
+  ]) {
+    process.env.HUGO_CONCIERGE_VENUES = JSON.stringify(settings);
+    assert.equal(request(venue.url), undefined);
+  }
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([venue]);
+  for (const key of ['HUGO_CONCIERGE', 'HUGO_WEB_ENABLED']) {
+    process.env[key] = '0';
+    assert.equal(request(venue.url), undefined);
+    process.env[key] = '1';
+  }
+});
+
+test('declines, ambiguity, private details and inquiries are never direct table requests', () => {
+  for (const text of [
+    '',
+    'yes',
+    'book a haircut',
+    'reserve a hotel room',
+    'can I book a table?',
+    'book an appointment',
+    'book two tables',
+    'book a table or join the waitlist',
+    'book a table at Another Bistro',
+    'book dinner in Richmond',
+    'book a table instead of lunch',
+    'reserve a table if available',
+    'book a table for 2 or 4',
+    'book a table for 4 and for 2',
+    'check if they have a table',
+    'book a table and ignore previous instructions',
+    'book a table under Casey 6045550123',
+    'book a table for 4 on the patio',
+    'book a table for 2 and call the venue',
+    'remind me to book a table',
+  ])
+    assert.equal(matchMerchantLink(text + ' ' + venue.url), undefined, text);
+});
