@@ -6,6 +6,7 @@ import { localBookingPlaces } from '../src/server/local-booking-places';
 import { readPublicSchedule, structuredOpenings, type LocalOpening } from '../src/server/local-availability';
 import { documentHtml } from '../src/server/public-document';
 import { bookingPageURL } from '../src/server/booking-page';
+import { calendarCooldown, CalendarLimited, calendarProvider } from '../src/server/public-calendar-guard';
 
 async function main() {
   const [mode, date, ...ids] = process.argv.slice(2);
@@ -40,7 +41,11 @@ async function main() {
       const rows: LocalOpening[] = [];
       const publicUrl = bookingPageURL(place.bookingUrl);
       let source = 'unsupported';
-      if (/^https:\/\/[a-z0-9-]+\.setmore\.com\/(?:book)?$/.test(place.bookingUrl)) {
+      const provider = calendarProvider(place.bookingUrl);
+      if (calendarCooldown.paused(provider)) {
+        status = 'provider rate limited, skipped';
+        source = 'cooldown';
+      } else if (/^https:\/\/[a-z0-9-]+\.setmore\.com\/(?:book)?$/.test(place.bookingUrl)) {
         source = 'public calendar';
         const page = await browser.newPage({
           timezoneId: 'America/Vancouver',
@@ -60,8 +65,8 @@ async function main() {
               navigations < 2
                 ? 'service or calendar link not verified'
                 : 'calendar, time or price not verified';
-        } catch {
-          status = 'calendar unavailable';
+        } catch (error) {
+          status = error instanceof CalendarLimited ? 'provider rate limited' : 'calendar unavailable';
         } finally {
           await page.context().close();
         }
@@ -72,11 +77,13 @@ async function main() {
             ...structuredOpenings(
               place,
               window,
-              await documentHtml(publicUrl, undefined, AbortSignal.timeout(4000)),
+              await documentHtml(publicUrl, undefined, AbortSignal.timeout(4000), (retry) =>
+                calendarCooldown.limit(provider, retry),
+              ),
             ),
           );
         } catch {
-          status = 'page unavailable';
+          status = calendarCooldown.paused(provider) ? 'provider rate limited' : 'page unavailable';
         }
       } else status = 'provider access required';
       const distance = (r: LocalOpening) => Math.abs(Date.parse(r.start) - Date.parse(aim));

@@ -1,5 +1,5 @@
 {
-  "version": "d23d0cd96a7f0c23f5c5fc5c1c96a362e319a5cc6068530eed17817df0765a7f",
+  "version": "d92e8502d73f8224ed62d89434617a69354b352acc6b8bdc5cfeb563d9d45f4b",
   "unchanged": true,
   "browserVersion": "159.0.8154.113",
   "tests": 100000,
@@ -139,6 +139,6 @@
     }
   },
   "errors": {},
-  "elapsedMs": 419441,
+  "elapsedMs": 321900,
   "resultHash": "bbc4c26f3690d89356bfc921e2b4e94c841daeac64837296f6b6f8e76492cfba"
 }

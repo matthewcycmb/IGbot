@@ -344,3 +344,30 @@ test('directory Live View is opt-in, pinned to exact official entry URLs and rec
   }
   assert.equal(state.started, 0);
 });
+
+test('a reviewed guest checkout allows takeover at the exact entry point only and revokes pending links', async (t) => {
+  const { state, redeem } = fixture(t);
+  delete process.env.HUGO_LIVE_VIEW_HOSTS;
+  process.env.HUGO_WEB_AGENT = '1';
+  process.env.HUGO_CONCIERGE = '1';
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([
+    {
+      id: 'guest',
+      name: 'Local Studio',
+      area: 'Coquitlam',
+      url: site,
+      service: 'manicure',
+      currency: 'CAD',
+      durationMinutes: 30,
+      timeZone: 'America/Vancouver',
+      navigate: true,
+      discoverSubmit: true,
+    },
+  ]);
+  assert.equal(await createHandoff(site + '/account'), undefined);
+  assert.equal(await createHandoff('https://other.studio.ca/appointments'), undefined);
+  const key = await invite();
+  delete process.env.HUGO_CONCIERGE_VENUES;
+  assert.equal(await redeem(key), undefined);
+  assert.equal(state.started, 0);
+});

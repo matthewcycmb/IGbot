@@ -3,6 +3,7 @@ import { bookingPageURL, inspectBookingPage } from './booking-page';
 import { publishedBooking } from './concierge-discovery';
 import { safeLink } from './computer-request';
 import { documentHtml } from './public-document';
+import { calendarCooldown, calendarProvider, setmoreProvider } from './public-calendar-guard';
 import { browserUseChoice, eligible, menu, type Goal } from './web-agent-browser-use';
 import { createHandoff } from './web-agent-live';
 import { renderBookingPage } from './web-agent-render';
@@ -11,6 +12,7 @@ import type { stagehandChoice } from './web-agent-stagehand';
 type Options = {
   goal?: Exclude<Goal, 'cancellation'>;
   target?: string;
+  service?: string;
   read?: typeof documentHtml;
   render?: typeof renderBookingPage;
   primary?: typeof stagehandChoice;
@@ -37,7 +39,7 @@ const excluded = new Set([
 
 // The only model output we honor is an index into this page's menu. Never
 // use a model-supplied URL, script, form action, selector or field value.
-function analyze(url: URL, html: string, goal: Goal, target?: string) {
+function analyze(url: URL, html: string, goal: Goal, target?: string, service?: string) {
   if (Buffer.byteLength(html) > 1536 * 1024 || html.split('<', 20002).length > 20000) throw Error();
   let depth = 0;
   const doc = parse(html, {
@@ -52,6 +54,9 @@ function analyze(url: URL, html: string, goal: Goal, target?: string) {
     },
   });
   const links = new Map<string, string>();
+  const exact = new Map<string, string>();
+  const clean = (s: string) => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  const requested = service && clean(service);
   let form = false,
     guarded = false;
   function visit(node: Tree.ChildNode, inside = false): string {
@@ -113,10 +118,16 @@ function analyze(url: URL, html: string, goal: Goal, target?: string) {
     if (!href || href.startsWith('//') || /(?:^|\/)\.{1,2}(?:\/|$)|[\p{C}]/u.test(href)) return '';
     const safe = safeLink(url, href);
     if (!safe || bookingPageURL(safe)?.href !== safe) return '';
-    const label = menu(
-      [(get('aria-label') || body || get('title') || '').replace(/\s+/g, ' ').trim()],
-      goal,
-    )?.[0];
+    const caption = (get('aria-label') || body || get('title') || '').replace(/\s+/g, ' ').trim();
+    // Match service menus locally. Do not expose the request, business or
+    // free-form link text to a model. Reject conflicting visible labels.
+    const subject = (label: string) =>
+      clean(label)
+        .replace(/^(?:book|schedule|reserve|choose|select|view (?:times|availability) for) (?:an? )?/, '')
+        .replace(/ (?:appointments?|availability|times|slots|sessions)$/, '');
+    const matches = (label: string) => clean(label) === requested || subject(label) === requested;
+    const specific = requested && matches(caption) && (!body.trim() || matches(body));
+    const label = specific ? 'view availability' : menu([caption], goal)?.[0];
     if (
       !label ||
       !eligible(label, goal) ||
@@ -133,11 +144,12 @@ function analyze(url: URL, html: string, goal: Goal, target?: string) {
       )
     )
       return '';
-    links.set(safe, label);
+    if (specific) exact.set(safe, label);
+    else links.set(safe, label);
     return body;
   }
   doc.childNodes.forEach((n) => visit(n));
-  return { form, guarded, links };
+  return { form, guarded, links: exact.size ? exact : links };
 }
 
 export async function navigateBooking(start: URL, options: Options = {}): Promise<Result | undefined> {
@@ -162,25 +174,33 @@ export async function navigateBooking(start: URL, options: Options = {}): Promis
     return;
   const timeout = AbortSignal.timeout(19500);
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  const calendar = calendarProvider(start.href) === setmoreProvider;
   const seen = new Set<string>();
   let url = new URL(start);
   let asked = false,
     rendered = false;
   try {
+    if (calendar && (await calendarCooldown.blocked(setmoreProvider))) return;
     for (let hop = 0; hop <= 3; hop++) {
       signal.throwIfAborted();
       if (seen.has(url.href) || url.origin !== start.origin) return;
       seen.add(url.href);
-      let html = await read(new URL(url), undefined, signal);
+      if (calendar && calendarCooldown.paused(setmoreProvider)) return;
+      let html = await read(
+        new URL(url),
+        undefined,
+        signal,
+        calendar ? (retry) => calendarCooldown.limit(setmoreProvider, retry) : undefined,
+      );
       signal.throwIfAborted();
-      let page = analyze(url, html, goal, target);
+      let page = analyze(url, html, goal, target, options.service);
       if (!page.form && !page.guarded && !page.links.size && !rendered) {
         rendered = true;
         const dom = await render(new URL(url), signal);
         signal.throwIfAborted();
         if (dom) {
           html = dom;
-          page = analyze(url, html, goal, target);
+          page = analyze(url, html, goal, target, options.service);
         }
       }
       if (target && page.guarded) return;

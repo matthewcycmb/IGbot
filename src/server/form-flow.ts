@@ -34,7 +34,7 @@ import {
   type FormTransport,
 } from './waitlist';
 import { acceptsBooking, cancelHaircut, haircutRequest, combinedCut } from './salon-language';
-import { serviceRequest, servicePrompt, isServicePrompt } from './service-request';
+import { serviceIntent, servicePrompt, isServicePrompt } from './service-request';
 import { readPreferences } from './personal-setup';
 import { finishSalonBooking, salonStep, validSalon, type SalonDraft, type SalonAnswer } from './salon-flow';
 import { pendingFor } from './reconcile';
@@ -681,7 +681,8 @@ export async function formTurn(
   const selecting = prior === choosePlace && /^[\p{L}\d &'’.-]{2,75}$/u.test(text);
   const url = link ? bookingPageURL(text) : undefined;
   const branchLead = isBranchQuestion(prior) && branchSelection(text) ? lead : undefined;
-  const service = serviceRequest(text);
+  const appointment = serviceIntent(text);
+  const service = appointment?.kind;
   const readOnly = service === 'sensitive' || (link && isServicePrompt(prior));
   const join = !readOnly && (!link || url) ? joinRequest(text, branchLead, url) : undefined;
   const kind =
@@ -788,6 +789,7 @@ export async function formTurn(
         run: async () => {
           const answer = await bookingHelp(url, {
             read,
+            service: appointment?.label,
             goal: /\b(?:availability|openings|times)\b/i.test(text) ? 'availability' : 'booking',
           });
           return async () => answer;

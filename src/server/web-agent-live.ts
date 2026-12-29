@@ -1,6 +1,7 @@
 import type { Browser } from 'playwright';
 import { z } from 'zod';
 import { localBookingPlaces } from './local-booking-places';
+import { conciergeVenues } from './concierge-browser';
 import { bookingPageURL } from './booking-page';
 import { directMessages, mac, open, origin, seal, token } from './config';
 import { controlDb } from './db';
@@ -40,6 +41,9 @@ function destination(raw: string) {
     site.origin === base.origin ||
     !(
       process.env.HUGO_LIVE_VIEW_HOSTS?.split(',').some((h) => h.trim().toLowerCase() === site.hostname) ||
+      // Approved single-merchant guest sites need no second domain list.
+      // A deployed change must revoke even pending invitations at redemption.
+      conciergeVenues().some((v) => v.discoverSubmit && v.url === site.href) ||
       (process.env.HUGO_LOCAL_LIVE_VIEW === '1' &&
         localBookingPlaces.some((p) => p.website !== p.bookingUrl && p.website === site.href))
     )

@@ -179,3 +179,24 @@ test('declines, ambiguity, private details and inquiries are never direct table 
   ])
     assert.equal(matchMerchantLink(text + ' ' + venue.url), undefined, text);
 });
+
+test('shared menus require one exact service at one reviewed branch', () => {
+  process.env.HUGO_WEB_AGENT = '1';
+  const first = { ...shop, navigate: true };
+  const other = { ...first, id: 'spa', service: 'massage' };
+  const link = (what: string) => matchMerchantLink('book a ' + what + ' tomorrow at 3pm ' + shop.url);
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([first, other]);
+  assert.deepEqual(link('massage'), { venueId: 'spa', service: 'massage' });
+  assert.equal(link('haircut')?.venueId, first.id);
+  assert.equal(link('haircut or massage'), undefined);
+  assert.equal(link('haircut and massage'), undefined);
+  assert.equal(link('haircut with Jordan'), undefined);
+  for (const item of [
+    { ...other, area: 'Burnaby' },
+    { ...other, name: 'New shop' },
+    { ...other, service: 'haircut' },
+  ]) {
+    process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([first, item]);
+    assert.equal(link('haircut'), undefined);
+  }
+});

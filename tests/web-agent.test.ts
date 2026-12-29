@@ -214,3 +214,53 @@ test('a public router button can lead to availability, without touching form-ass
   assert.equal(result?.url.pathname, '/availability');
   assert.deepEqual(visits, ['/', '/availability']);
 });
+
+test('an exact service menu beats generic links without sharing service names with a model', async () => {
+  const { read, visits } = fixture({
+    '/': '<a href="/calendar">View calendar</a><a href="/slots/colour">Book colour</a><a href="/services/cuts">Book a haircut</a>',
+    '/services/cuts': form,
+  });
+  let calls = 0;
+  const page = await navigateBooking(home, {
+    read,
+    service: 'Haircut',
+    target: home.origin + '/commit',
+    primary: async () => calls++,
+  });
+  assert.deepEqual(visits, ['/', '/services/cuts']);
+  assert.equal(page?.url.pathname, '/services/cuts');
+  assert.equal(calls, 0);
+});
+
+test('a service label never authorizes duplicate branches, conflicting titles or a state-changing path', async () => {
+  for (const html of [
+    '<a href="/slots/a">Haircut</a><a href="/slots/b">Reserve haircut</a>',
+    '<a href="/slots/hold">Book a haircut</a>',
+    '<a href="/slots/a" aria-label="Haircut">Book massage</a>',
+    '<a href="https://other.example.com/slots">Book haircut</a>',
+  ]) {
+    const { read, visits } = fixture({ '/': html });
+    const page = await navigateBooking(home, {
+      read,
+      service: 'haircut',
+      target: home.origin + '/commit',
+      render: async () => undefined,
+    });
+    assert.equal(page, undefined);
+    assert.deepEqual(visits, ['/']);
+  }
+});
+
+test('a pasted Setmore URL honors the same provider cooldown as local calendar lookup', async () => {
+  const { calendarCooldown, setmoreProvider } = await import('../src/server/public-calendar-guard');
+  let calls = 0;
+  const read: typeof documentHtml = async (_url, _post, _signal, onLimit) => {
+    calls++;
+    await onLimit?.('60');
+    throw Error();
+  };
+  assert.equal(await navigateBooking(new URL('https://one.setmore.com/'), { read }), undefined);
+  assert(calendarCooldown.paused(setmoreProvider));
+  assert.equal(await navigateBooking(new URL('https://two.setmore.com/'), { read }), undefined);
+  assert.equal(calls, 1);
+});

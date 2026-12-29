@@ -55,3 +55,38 @@ The live Instagram check used two private messages and a Selenium demonstration 
 Stagehand v4 chose the calendar on a controlled menu in a live Browserbase session. In a separate forced-fallback run against simulated pages, hosted Browser Use chose the availability option and Hugo reached the expected terminal form in 3.72 seconds including cleanup. No customer credentials or merchant destinations were supplied to that selection agent.
 
 The pilot allows public rendering and manual Live View for www.selenium.dev, kosoo.ca, www.luppolobrewing.ca, www.sunbokong.com and www.bigwayhotpot.com. The four restaurant sites passed an initial public HTML read. Only the demonstration form was used for the end-to-end takeover check. No new merchant booking or cancellation endpoints are enabled. The existing private Setmore pilot remains separate.
+
+## Guest checkout and public lookup limits
+
+Square credentials are optional for a website booking. With an approved guest site in HUGO_CONCIERGE_VENUES and Browserbase configured, Hugo can navigate a service menu, inspect time slots and check the site's native form without any seller API. For a business offering several services, use separate ids with the same name, area, time zone and canonical URL and set `navigate` on every entry. A pasted link must match the entry point exactly and identify one service. A link to another site can still be inspected as a public page.
+
+- Hugo compares visible service links locally. An exact match takes precedence over generic links. Duplicate branches, unsafe paths and mismatched labels cannot select a checkout. A discovery site can use native dropdowns, labelled radio options or named submit buttons for time slots. Every enabled slot button needs a single time, a verifiable price and the same booking verb and field name as its peers.
+- Browserbase rehearses the selection offline with fictional inputs. The server rechecks the quote and sends only the approved fields to the verified endpoint after acquiring the booking claim. A changed schedule, fee, price, service or destination stops submission. Missing, pending or conflicting receipts remain unverified. Check with the business before retrying. No automatic website or phone fallback follows a write.
+- For a single-merchant origin approved for automatic form discovery, the exact configured entry URL can start a private Live View. Hugo rechecks eligibility at redemption. This grants no wildcard access to the host. A separate login, payment or customer verification can still require the original site.
+- A user's saved auto-calendar setting covers haircuts. For other appointments they can reply “yes and add it to my calendar”. The calendar write requires a verified booking and a working private calendar connection.
+
+### Rate limits
+
+A public site may send [HTTP 429](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429) even when Hugo still has browser capacity. A Setmore page did so during a series of manual public reads. No threshold or response headers were saved for that observation. Square's sandbox separately returned a 429 before its first availability check completed.
+
+Hugo now interprets Retry-After as seconds or an HTTP date. The default is one minute with bounds of one second and one day. Setmore shares one pause across subdomains. Square uses separate keys for production and sandbox. Workers coordinate through bot_history_limits. The keys identify the provider only. Identical public calendar searches in flight on a worker share a single read. Checkout always gets a fresh check. Hugo skips paused providers and can return the original link without claiming a slot is sold out.
+
+### Square permissions
+
+A read-only token status and business profile check against the US sandbox confirmed that the token included APPOINTMENTS_ALL_WRITE and the matching seller reported support_seller_level_writes=false. [Square's permission levels](https://developer.squareup.com/docs/bookings-api/what-it-is) explain the earlier 403. Use a buyer token with APPOINTMENTS_WRITE and CUSTOMERS_WRITE, the required read permissions, and no APPOINTMENTS_ALL_WRITE for that configuration. This release leaves the existing token untouched.
+
+Hugo verifies token ownership and write access on nonempty Square results before quoting and again before submitting. If a read fails and the same shop has an eligible, approved web route, Hugo can look there without creating a Square customer. Explicit website requests stay on that site. The browser cannot grant a seller permission or waive the merchant’s terms.
+
+### Manual browser verification
+
+Run `node --import tsx scripts/check-local-haircuts.mjs --conversations` locally and open its private loopback URL in a new tab. Click **Start 100 checks** once. The tab sends each user turn to the booking router, displays Hugo's response and acknowledges the rendered text before advancing. Each case uses fresh Chromium contexts with real browser form controls. Provider transports, saved profiles, the booking claim store, merchants and calendar events are isolated fixtures. The runner never connects to Instagram. The run ends after 100 cases and writes the transcript under `.local/launch/autonomy/dialogues.json`. Keep the local run URL private. Run full QA separately for signed Meta events, database persistence, worker behavior and the mobile UI.
+
+### December 28 browser checks
+
+[Read the 100 conversations](hugo-browser-conversations.md). The first run expected a single reply to submit after a pause. Eight cases showed Hugo correctly reissued the offer. The corrected run checked the fresh approval, new time requests and tentative replies. It verified 268 visible replies, 199 isolated Chromium sessions, 78 single submissions, 70 matching receipts, 22 stops before submission and eight unverified outcomes. Only 38 approved bookings requested calendar entries and all 38 entries matched. The controls comprised 34 dropdowns, 33 radio groups and 33 button grids.
+
+Separately, six Browserbase sessions ran three two-session cases with a restaurant, a haircut and a yoga class. All three matched the expected form payload, receipt and private calendar response at simulated destinations. These checks used the real cloud browser connection and a 13-second pause between turns for provider pacing. No business received a customer profile. See the [100,000 offline checkout checks](hugo-booking-results.json) for changes in inventory, prices and receipt integrity.
+
+The public directory is separate. The follow-up check retained the original 12 business and calendar matches. Four candidate listings lacked independent evidence linking the specific scheduler to the business at that address. There were no additional live bookings or calendar entries. On the release candidate, Browserbase is connected and the separate scoped guest pilot is configured. The general merchant write list is empty.
+
+After deployment, a private Instagram check requested bike repair using Selenium’s demonstration form, then asked “open it in live view”. The replies appeared once each after 4.86 s and 2.50 s. The chat model counters stayed unchanged. Isolated Chrome sessions at mobile and desktop widths opened both Browserbase invitations. Both sessions closed with HTTP 204 and both links rejected reuse. The database recorded zero booking attempts during this check.

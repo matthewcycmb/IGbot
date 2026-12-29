@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { bookingRoute, checkoutOptions, phoneForVenue } from '../src/server/booking-dispatch';
+import { bookingRoute, bookingTiers, checkoutOptions, phoneForVenue } from '../src/server/booking-dispatch';
 import { offerPhoneInstead, phoneTurn } from '../src/server/concierge-phone';
 import type { PhoneTools } from '../src/server/concierge-jobs';
 import type { SalonDraft } from '../src/server/salon-flow';
@@ -15,7 +15,7 @@ const square = {
   currency: 'CAD' as const,
   durationMinutes: 30,
   url: 'https://north.samplefixtures.ca/square',
-  square: { locationId: 'L', serviceVariationId: 'V', teamMemberId: 'B', noDeposit: true },
+  square: { locationId: 'L', serviceVariationId: 'V', teamMemberId: 'B', noDeposit: true as const },
 };
 const online = {
   id: 'web',
@@ -83,6 +83,13 @@ test('booking intent prefers authorized slots while explicit channel choices and
   delete process.env.HUGO_CONCIERGE_VENUES;
   assert.equal(bookingRoute('book me a haircut at North Cuts tomorrow')?.method, 'salon');
   assert.equal(bookingRoute(source.text)?.method, 'phone');
+});
+
+test('a browser route remains available even when two API readers are configured', () => {
+  const second = { ...square, id: 'other' };
+  assert.deepEqual(bookingTiers([square, second, online]), [[square], [online]]);
+  assert.deepEqual(bookingTiers([square, second]), [[square, second]]);
+  assert.deepEqual(bookingTiers([online]), [[online]]);
 });
 
 test('Square must match the exact shop, service, terms and branch', () => {

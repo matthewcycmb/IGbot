@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chatVoice } from '../src/server/chat-voice';
-import { isServicePrompt, servicePrompt, serviceRequest } from '../src/server/service-request';
+import { isServicePrompt, serviceIntent, servicePrompt, serviceRequest } from '../src/server/service-request';
+import { bookingHelp } from '../src/server/web-agent';
 
 test('a direct service request asks for the public booking page without asking again for a time', () => {
   for (const text of [
@@ -76,4 +77,77 @@ test('a link can continue either exact prompt after delivery formatting', () => 
   }
   assert.equal(isServicePrompt(), false);
   assert.equal(isServicePrompt('Can you send the reservation link?'), false);
+});
+
+test('only a fixed label from this request can guide service menu matching', () => {
+  const link = 'https://studio.samplefixtures.ca/';
+  for (const [request, label] of [
+    ['hugo book me a tire rotation for my car', 'tire rotation'],
+    ['can you reserve a studio rental for Casey?', 'studio rental'],
+    ['schedule a piano lesson with Jordan tomorrow at 3pm', 'piano lesson'],
+    ['book an escape room for four', 'escape room'],
+    ['I want to book a bicycle repair in Vancouver', 'bike repair'],
+    ['book a bike tune-up tomorrow', 'bike tune up'],
+    ['hugo book me a haircut tomorrow afternoon', 'haircut'],
+    ['schedule a hair cut with Alex', 'haircut'],
+    ['book a yoga class for Alex', 'yoga class'],
+    ['schedule a tyre rotation for next week', 'tire rotation'],
+  ]) {
+    assert.deepEqual(serviceIntent(request + ' ' + link), { kind: 'appointment', label }, request);
+  }
+  for (const request of [
+    'book a tire rotation and bike repair',
+    'book me a haircut or a manicure',
+    'book my lesson for Casey',
+    'book a haircut at my medical clinic',
+    'book a massage with my physiotherapist',
+    'book a dental appointment after my piano lesson',
+    'book me in at https://north.samplefixtures.ca/haircut',
+    'remind me to book my haircut',
+    'check when piano lessons are available',
+    'book a table before my piano lesson',
+    'book a haircut if it is under $30',
+    link,
+  ])
+    assert.equal(serviceIntent(request)?.label, undefined, request);
+  assert.deepEqual(serviceIntent('book a haircut at a medical clinic ' + link), { kind: 'sensitive' });
+  assert.deepEqual(serviceIntent('schedule a massage therapist ' + link), { kind: 'sensitive' });
+  assert.equal(serviceRequest('book a haircut tomorrow'), undefined);
+});
+
+test('public handoffs select the matching service locally and never send guest data or a POST', async (t) => {
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
+  });
+  process.env = { NODE_ENV: 'test', HUGO_WEB_AGENT: '1', HUGO_WEB_ENABLED: '1' };
+  const home = new URL('https://studio.samplefixtures.ca/');
+  const menu = ['tire rotation', 'piano lesson', 'studio rental', 'escape room', 'bike repair', 'haircut'];
+  const links = menu
+    .map((label, i) => '<a href="/services/appointments-' + i + '">Book ' + label + '</a>')
+    .join('');
+  for (const [i, label] of menu.entries()) {
+    const intent = serviceIntent('hugo book me a ' + label + ' for Casey tomorrow at 3pm ' + home.href);
+    assert.equal(intent?.label, label);
+    const requests: string[] = [];
+    const blocked = t.mock.fn(async () => undefined);
+    const answer = await bookingHelp(home, {
+      service: intent?.label,
+      read: async (url, post) => {
+        requests.push((post ? 'POST ' : 'GET ') + url.href);
+        return url.pathname === '/'
+          ? links
+          : '<form method="post" action="/booking"><input type="email" required><button>Book</button></form>';
+      },
+      render: blocked,
+      primary: blocked,
+      alternate: blocked,
+    });
+    const destination = home.href + 'services/appointments-' + i;
+    assert.deepEqual(requests, ['GET ' + home.href, 'GET ' + destination]);
+    assert.equal(blocked.mock.callCount(), 0);
+    assert.equal(answer.browserPage, destination);
+    assert.match(answer.text, /nothing submitted/i);
+    assert.doesNotMatch(answer.text, /Casey|tomorrow|3pm/i);
+  }
 });

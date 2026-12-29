@@ -2,11 +2,24 @@ import { createHash, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { salonVenues } from './salon-venues';
+import { calendarCooldown, CalendarLimited } from './public-calendar-guard';
 import { bookingReference } from './salon-types';
 import type { SalonContact, SalonReceipt, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
 const instant = z.iso.datetime({ offset: true });
 const id = z.string().regex(/^[\w-]{1,64}$/);
+const tokenStatus = z.object({ merchant_id: id, scopes: z.array(z.string()) });
+const denied = z.strictObject({
+  errors: z
+    .array(
+      z.object({
+        category: z.literal('AUTHENTICATION_ERROR'),
+        code: z.enum(['FORBIDDEN', 'INSUFFICIENT_SCOPES']),
+      }),
+    )
+    .nonempty(),
+});
+class SquarePermissionDenied extends Error {}
 const segment = z.object({
   duration_minutes: z.int(),
   team_member_id: id,
@@ -100,13 +113,20 @@ async function inspect(venue: SalonVenue, window: SalonWindow) {
   const from = Date.parse(instant.parse(window.from)),
     until = Date.parse(instant.parse(window.until));
   if (!(from < until && until > Date.now() && until - from <= 31 * 86400000)) return;
+  const provider = new URL(base).hostname;
+  const shared = process.env.DATABASE_URL || process.env.HUGO_CLOUD === '1';
+  if (shared ? await calendarCooldown.blocked(provider) : calendarCooldown.paused(provider))
+    throw new CalendarLimited();
   const signal = AbortSignal.timeout(15000);
   function authorized() {
-    return !signal.aborted && isDeepStrictEqual(config, configuration(venue));
+    return (
+      !signal.aborted && !calendarCooldown.paused(provider) && isDeepStrictEqual(config, configuration(venue))
+    );
   }
   async function request(path: string, body?: object) {
-    const res = await fetch(base + path, {
-      method: body ? 'POST' : 'GET',
+    const introspect = path === '/oauth2/token/status';
+    const res = await fetch(introspect ? new URL(path, base).href : base + path, {
+      method: body || introspect ? 'POST' : 'GET',
       body: body ? JSON.stringify(body) : undefined,
       redirect: 'error',
       cache: 'no-store',
@@ -117,7 +137,25 @@ async function inspect(venue: SalonVenue, window: SalonWindow) {
         'content-type': 'application/json',
       },
     });
-    if (!res.ok || !/^application\/json\b/i.test(res.headers.get('content-type') ?? '')) throw Error();
+    if (res.status === 429) {
+      await res.body?.cancel().catch(() => {});
+      await calendarCooldown.limit(provider, res.headers.get('retry-after') ?? undefined);
+      throw new CalendarLimited();
+    }
+    if (!/^application\/json\b/i.test(res.headers.get('content-type') ?? '')) throw Error();
+    if (!res.ok) {
+      if (
+        res.status === 403 &&
+        (path === '/bookings' || path === '/customers') &&
+        denied.safeParse(await res.json()).success
+      )
+        throw new SquarePermissionDenied(
+          path === '/customers'
+            ? 'Square denied customer creation. Check CUSTOMERS_WRITE.'
+            : 'Square denied booking creation. Check APPOINTMENTS_WRITE and seller-level booking access.',
+        );
+      throw Error();
+    }
     const data = await res.json();
     if (data.errors !== undefined && (!Array.isArray(data.errors) || data.errors.length)) throw Error();
     return data;
@@ -217,6 +255,22 @@ async function inspect(venue: SalonVenue, window: SalonWindow) {
   }
   slots.sort((a, b) => a.start.localeCompare(b.start));
   if (!authorized()) return;
+  // Check a nonempty result before both quoting and claiming. Subscription
+  // support alone cannot establish that this token has write access.
+  if (slots.length) {
+    const status = tokenStatus.safeParse(await request('/oauth2/token/status'));
+    if (!status.success || status.data.merchant_id !== seller.seller_id)
+      throw new SquarePermissionDenied('Square could not verify the booking token for this seller.');
+    const { scopes } = status.data;
+    // Square selects the write level from scopes, even for customer bookings.
+    if (scopes.includes('APPOINTMENTS_ALL_WRITE') && seller.support_seller_level_writes !== true)
+      throw new SquarePermissionDenied(
+        'Square seller-level writes are not verified. Use buyer OAuth with APPOINTMENTS_WRITE and omit APPOINTMENTS_ALL_WRITE.',
+      );
+    if (!scopes.includes('APPOINTMENTS_WRITE') || !scopes.includes('CUSTOMERS_WRITE'))
+      throw new SquarePermissionDenied('Square booking requires APPOINTMENTS_WRITE and CUSTOMERS_WRITE.');
+    if (!authorized()) return;
+  }
   return { slots, authorized, request, matches, expected, config };
 }
 
@@ -224,8 +278,9 @@ export async function findSquareSlots(venue: SalonVenue, window: SalonWindow): P
   try {
     const result = await inspect(venue, window);
     if (result) return result.slots;
-  } catch {
+  } catch (error) {
     // Keep Square payloads and network errors out of the conversation and logs.
+    if (error instanceof SquarePermissionDenied) console.warn(error.message);
   }
   throw Error('Square availability could not be verified');
 }
@@ -283,7 +338,12 @@ export async function bookSquareSlot(
     if (!matches(saved) || saved.customer_id !== customer.id || Date.parse(saved.start_at) !== at)
       return { status: 'uncertain' };
     return { status: 'confirmed', reference: saved.id };
-  } catch {
+  } catch (error) {
+    if (error instanceof SquarePermissionDenied) {
+      // Only static diagnostics. Never log headers, contact details or Square's error payload.
+      console.warn(error.message);
+      return { status: 'failed' };
+    }
     return { status: dispatched ? 'uncertain' : 'failed' };
   }
 }

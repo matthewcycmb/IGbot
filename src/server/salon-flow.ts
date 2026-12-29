@@ -27,6 +27,7 @@ import { claimBooking } from './booking-claim';
 import { bindWebBooking } from './web-agent-cancel';
 import type { Thread } from './db';
 import { reserveBrowserJobs } from './computer-use';
+import { calendarCooldown, CalendarLimited, setmoreProvider } from './public-calendar-guard';
 import { BrowserCapacityError } from './table-browser';
 import { salonVenues } from './salon-venues';
 import { parseSalonTurn } from './salon-language';
@@ -182,7 +183,7 @@ function contactPrompt(d: SalonDraft) {
       : d.browserPlan
         ? d.browserPlan.party
           ? 'Found a table for ' + d.browserPlan.party + ' at '
-          : 'Found a ' + d.browserPlan.service + ' opening at '
+          : 'Found a spot for ' + d.browserPlan.service + ' at '
         : 'Found a spot at ') +
     slotLabel(d.offer!) +
     '.' +
@@ -197,6 +198,7 @@ function contactPrompt(d: SalonDraft) {
 function handoff(d: SalonDraft, venue?: SalonVenue): SalonAnswer {
   if (venue)
     return {
+      ...(browserVenue(venue) && venue.discoverSubmit && { browserPage: venue.url }),
       text:
         'I couldn’t verify a slot at ' + venue.name + '. Nothing booked. You can check here.\n' + venue.url,
     };
@@ -319,10 +321,15 @@ export function salonStep(
     delete turn.area;
     delete turn.barber;
   }
-  if (turn.cancel) return { text: 'Got it, I stopped the haircut request and cleared your details.' };
+  if (turn.cancel)
+    return {
+      text: merchant
+        ? 'Got it, I stopped the request. Nothing booked.'
+        : 'Got it, I stopped the haircut request and cleared your details.',
+    };
   if (/^wait[.! ]*$/i.test(text)) {
     delete d.contact;
-    return ask(d, 'Okay, I’ll wait. Nothing booked. Say “go ahead” to pick this back up.');
+    return ask(d, 'Okay, I’ll wait. Nothing booked. Say “go ahead” to review the details again.');
   }
   if (d.skipCalendarPrompt) {
     if (/^(?:yes|yep|yeah|ok|okay|sure|go ahead|without (?:it|my calendar))[.! ]*$/i.test(text))
@@ -419,7 +426,9 @@ export function salonStep(
 
   const tools = bookingTools(d, injected);
   const matchesArea: SalonVenue[] = merchant
-    ? checkoutOptions(merchant)
+    ? d.onlineOnly
+      ? [merchant]
+      : checkoutOptions(merchant)
     : [...salonVenues(), ...merchants().filter((v) => /^haircut$/i.test(v.service))].filter(
         (v) => (!d.area || matches(v.area, d.area)) && (!d.barber || matches(v.name, d.barber)),
       );
@@ -515,7 +524,9 @@ async function findOffer(
   let busyBrowser = false;
   let busy: Awaited<ReturnType<SalonTools['busy']>>;
   for (const tier of bookingTiers(venues)) {
-    const allowed = tier.slice(0, await reserveBrowserJobs(thread, actor, tier.length));
+    // The dedicated public reader reserves once for concurrent identical searches.
+    const shared = tier.length === 1 && tier[0] === publicShop && tools.publicSlots === publicHaircutSlots;
+    const allowed = shared ? tier : tier.slice(0, await reserveBrowserJobs(thread, actor, tier.length));
     if (!allowed.length) {
       if (checked || busyBrowser) break;
       // Do not turn a spent search quota into an outbound call.
@@ -534,7 +545,11 @@ async function findOffer(
       Promise.allSettled(
         allowed.map(async (venue) => ({
           venue,
-          slots: venue === publicShop ? await tools.publicSlots!(window) : await tools.find(venue, window),
+          slots: shared
+            ? await publicHaircutSlots(window, (count) => reserveBrowserJobs(thread, actor, count))
+            : venue === publicShop
+              ? await tools.publicSlots!(window)
+              : await tools.find(venue, window),
         })),
       ),
     ]);
@@ -547,6 +562,7 @@ async function findOffer(
     busy = calendar;
     for (const result of results) {
       if (result.status !== 'fulfilled') {
+        if (shared && result.reason instanceof CalendarLimited) return handoff(d, publicShop);
         if (result.reason instanceof BrowserCapacityError) busyBrowser = true;
         continue;
       }
@@ -661,6 +677,8 @@ export async function finishSalonBooking(
       if (claimRequested || !(await current())) return stopped;
       if (receipt.status === 'unavailable')
         return 'That spot or price changed. Nothing booked. Send a new request or check here.\n' + venue.url;
+      if (guest && calendarCooldown.paused(setmoreProvider))
+        return 'I couldn’t recheck that time. Nothing booked. Check the calendar here.\n' + venue.url;
       return guest
         ? 'Setmore needs you to finish this one. Nothing booked.\n' + setmoreSlotURL(slot)
         : 'I stopped before booking. You can finish directly here.\n' + venue.url;

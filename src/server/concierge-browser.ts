@@ -207,11 +207,11 @@ function hour(copy: string) {
 }
 
 type Control = { name: string; type: string; value: string };
-type Choice = { value: string; label: string; datetime?: string };
+type Choice = { value: string; label: string; datetime?: string; disabled?: boolean };
 export type View = { summary: string; controls: Control[]; choices: Choice[]; cta: string };
 
 // Inspect static, server-rendered pages in an isolated browser. Scripts,
-// subresources, external POST overrides and any second submitter are blocked.
+// subresources, external POST overrides and competing actions are blocked.
 async function inspectForm(page: Page, endpoint: string): Promise<View> {
   return page.evaluate(readBookingForm, endpoint);
 }
@@ -244,6 +244,7 @@ export function readBookingForm(endpoint: string): View {
   // conditions on an option group or a selected party-size label.
   if (form.querySelector('optgroup')) throw Error();
   const radioLabels = new Set<HTMLLabelElement>();
+  const slotButtons: HTMLButtonElement[] = [];
   for (const el of form.elements) {
     if (el instanceof HTMLFieldSetElement) continue;
     if (!(
@@ -253,6 +254,45 @@ export function readBookingForm(endpoint: string): View {
     ))
       throw Error();
     const visible = el.getClientRects().length && !el.closest(hidden);
+    // A native slot grid uses the clicked button as both the submitter
+    // and the time field. Accept one contiguous group with a single verb,
+    // one field name and no alternative accessible labels or actions.
+    if (el instanceof HTMLButtonElement && el.type === 'submit' && el.name) {
+      const caption = /^(book|reserve|confirm)\s+(.+)$/i.exec(el.innerText.trim().replace(/\s+/g, ' '));
+      if (
+        !visible ||
+        !caption ||
+        !/^(?:appointment[_-]?)?(?:time|slot)(?:[_-]?id)?$/i.test(el.name) ||
+        el.getAttribute('type')?.toLowerCase() !== 'submit' ||
+        !el.value ||
+        el.closest('label,[aria-disabled=true]') ||
+        el.labels?.length ||
+        el
+          .getAttributeNames()
+          .some((k) => !['id', 'class', 'type', 'name', 'value', 'disabled'].includes(k)) ||
+        el.querySelectorAll('time').length > 1 ||
+        (cta &&
+          (cta !== caption[1] || slotButtons[0]?.name !== el.name || controls.at(-1)?.type !== 'submit'))
+      )
+        throw Error();
+      for (const child of el.querySelectorAll('*')) {
+        if (
+          !child.matches('span,time,b,strong') ||
+          child.getAttributeNames().some((k) => k !== 'class' && !(k === 'datetime' && child.matches('time')))
+        )
+          throw Error();
+      }
+      cta = caption[1];
+      if (!slotButtons.length) controls.push({ name: el.name, type: 'submit', value: '' });
+      slotButtons.push(el);
+      choices.push({
+        value: el.value,
+        label: caption[2],
+        datetime: el.querySelector('time')?.dateTime || undefined,
+        disabled: el.matches(':disabled'),
+      });
+      continue;
+    }
     if (el.type === 'submit') {
       if (cta || el.name || el.matches(':disabled') || !visible) throw Error();
       cta = el instanceof HTMLInputElement ? el.value : el.innerText.trim();
@@ -307,7 +347,7 @@ export function readBookingForm(endpoint: string): View {
   }
   // Read the visible page excluding the choices, which have their own
   // per-slot price. Never mistake the first option for a common price.
-  const omitted = [...radioLabels, ...form.querySelectorAll('select')];
+  const omitted = [...radioLabels, ...slotButtons, ...form.querySelectorAll('select')];
   for (const el of omitted) el.hidden = true;
   const summary = document.body.innerText;
   for (const el of omitted) el.hidden = false;
@@ -335,7 +375,7 @@ function fields(view: View, v: ConciergeVenue, date: string, party?: number) {
     requireMatch(field && !result[field]);
     switch (field) {
       case 'slot':
-        requireMatch(c.type === 'radio' || c.type === 'select-one');
+        requireMatch(c.type === 'radio' || c.type === 'select-one' || c.type === 'submit');
         break;
       case 'phone':
         requireMatch(!c.value && (c.type === 'tel' || c.type === 'text'));
@@ -382,21 +422,21 @@ export function listing(
     requireMatch(
       discovered && validFormURL(discovered) && new URL(discovered).origin === new URL(v.url).origin,
     );
-  if (v.discoverSubmit) {
+  if (v.discoverSubmit)
     requireMatch(v.navigate && !v.submitUrl && action && guestAction(action, new URL(v.url)) === action);
-    // Reject an otherwise plausible venue heading followed by a different
-    // location, service or staff assignment anywhere in the actual offer.
-    checkSummaryDetails(view.summary, v, null);
-  }
   identity(view.summary, v, date, party);
   requireMatch(!/\b(?:\d{1,2}:\d\d|\d{1,2}\s*[ap]m|noon|midnight)\b/i.test(view.summary));
   policy(view.summary);
   const common = amount(view.summary, v);
   const controls = fields(view, v, date, party);
+  // A valid heading must not conceal a different location, service
+  // or staff assignment alongside the available times.
+  const bindAction = v.discoverSubmit || controls.slot.type === 'submit';
+  if (bindAction) checkSummaryDetails(view.summary, v, null);
   const seen = new Set<string>();
   const starts = new Set<string>();
   requireMatch(view.choices.length <= 128);
-  const slots = view.choices.map((choice) => {
+  const slots = view.choices.flatMap((choice) => {
     requireMatch(choice.value.length <= 128 && /^[\w.:+-]+$/.test(choice.value) && !seen.has(choice.value));
     seen.add(choice.value);
     const text = normalized(choice.label);
@@ -427,6 +467,9 @@ export function listing(
     const amountHere = amount(text, v);
     const priceCents = amountHere ?? common;
     requireMatch(priceCents !== undefined && (common === undefined || priceCents === common));
+    // Validate even disabled button labels so hiding the grid during
+    // summary extraction cannot conceal fees or conflicting slot data.
+    if (choice.disabled) return [];
     // Bind the exact user-visible terms and field mapping but not the
     // availability of unrelated times that can change between turns.
     const digest = createHash('sha256')
@@ -436,7 +479,8 @@ export function listing(
           v.url,
           v.submitUrl,
           ...(v.navigate ? [discovered] : []),
-          ...(v.discoverSubmit ? [v.name, v.area, action, view.cta] : []),
+          ...(v.discoverSubmit ? [v.name, v.area, action] : []),
+          ...(bindAction ? [view.cta] : []),
           v.service,
           v.staff,
           v.timeZone,
@@ -533,13 +577,16 @@ function schedulingForm(html: string, url: URL, expected?: string) {
       inside = true;
     }
     if (attr('hidden') !== undefined || attr('inert') !== undefined || attr('aria-hidden') === 'true') return;
-    if (inside && (tag === 'input' || tag === 'select')) {
+    if (inside && (tag === 'input' || tag === 'select' || tag === 'button')) {
       const field = key(attr('name') ?? ''),
         type = attr('type')?.toLowerCase();
       requireMatch(type !== 'password' && !/^(?:cc-|one-time-code)/i.test(attr('autocomplete') ?? ''));
       if (
-        (aliases.slot.test(field) && (tag === 'select' || type === 'radio')) ||
-        (aliases.date.test(field) && type === 'date')
+        (aliases.slot.test(field) &&
+          (tag === 'select' ||
+            (tag === 'input' && type === 'radio') ||
+            (tag === 'button' && type === 'submit' && attr('value')))) ||
+        (tag === 'input' && aliases.date.test(field) && type === 'date')
       )
         schedule = true;
     }
@@ -562,7 +609,7 @@ async function availability(v: ConciergeVenue) {
   if (!v.navigate) return { url: home, endpoint: v.submitUrl ?? v.url };
   requireMatch(v.submitUrl || v.discoverSubmit);
   const { navigateBooking } = await import('./web-agent');
-  const page = await navigateBooking(home, { goal: 'availability', target: v.submitUrl });
+  const page = await navigateBooking(home, { goal: 'availability', target: v.submitUrl, service: v.service });
   requireMatch(
     page && approved(v) && page.url.origin === new URL(v.url).origin && validFormURL(page.url.href),
   );
@@ -642,13 +689,17 @@ async function inspect(v: ConciergeVenue, when: string, party?: number, request?
       await input(controls.slot.name)
         .and(page.locator('input[value="' + value + '"]'))
         .check();
-    else await input(controls.slot.name).selectOption({ value: value });
+    else if (controls.slot.type === 'select-one') await input(controls.slot.name).selectOption({ value });
     await input(controls.name.name).fill(placeholder.name);
     await input(controls.phone.name).fill(placeholder.phone);
     const valid = await form.evaluate((el) => el instanceof HTMLFormElement && el.checkValidity());
     requireMatch(valid && !blocked && page.url() === url.href);
     expected = body.toString();
-    await form.getByRole('button', { name: view.cta, exact: true }).click();
+    const submit =
+      controls.slot.type === 'submit'
+        ? input(controls.slot.name).and(page.locator('button[value="' + value + '"]'))
+        : form.getByRole('button', { name: view.cta, exact: true });
+    await submit.click();
     requireMatch(clicked && !blocked && page.url() === endpoint);
     return { slots: [], verified: { body, name: controls.name.name, phone: controls.phone.name, endpoint } };
   } finally {

@@ -2,9 +2,17 @@ import { localZone } from '../zone';
 import { localHaircuts, type LocalBookingPlace } from './local-booking-places';
 import { localAvailability, type LocalOpening } from './local-availability';
 import { reserveBrowserJobs } from './computer-use';
+import {
+  calendarCooldown,
+  calendarProvider,
+  PublicCalendarReads,
+  setmoreProvider,
+} from './public-calendar-guard';
 import type { SalonWindow } from './salon-types';
 import type { Thread } from './db';
 import type { SalonAnswer } from './salon-flow';
+
+const discovery = new PublicCalendarReads<LocalOpening>();
 
 // A public listing can offer a link. It cannot create an executable draft,
 // spend a stored profile, initiate a call or write a calendar event.
@@ -75,11 +83,35 @@ export async function nearbyOpening(
     )
     .slice(0, 2);
   if (!candidates.length) return direct;
-  const allowed = await reserve(thread, actor, candidates.length);
+  const providers = new Set(candidates.map((p) => calendarProvider(p.bookingUrl)));
+  const holds = new Map(
+    await Promise.all(
+      Array.from(
+        providers,
+        async (provider) => [provider, await calendarCooldown.blocked(provider)] as const,
+      ),
+    ),
+  );
+  const ready = candidates.filter((p) => !holds.get(calendarProvider(p.bookingUrl)));
+  if (!ready.length) return direct;
   const stop = AbortSignal.timeout(16000);
+  const jobs = discovery.batch(
+    ready.map((place) => {
+      const isPublic =
+        calendarProvider(place.bookingUrl) === setmoreProvider ||
+        new URL(place.website).origin === new URL(place.bookingUrl).origin;
+      return {
+        key: isPublic
+          ? JSON.stringify([place.id, place.bookingUrl, place.service, window.from, window.until])
+          : undefined,
+        read: () => read(place, window, stop),
+      };
+    }),
+    (count) => reserve(thread, actor, count),
+  );
   const choices = await Promise.all(
-    candidates.slice(0, allowed).map(async (place) => {
-      const rows = await read(place, window, stop).catch(() => []);
+    ready.map(async (place, index) => {
+      const rows = await jobs[index].catch(() => []);
       return rows.map((opening) => ({ place, opening }));
     }),
   );

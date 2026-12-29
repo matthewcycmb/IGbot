@@ -46,6 +46,7 @@ function setup(t: TestContext) {
   };
   const seller = {
     seller_id: 'SELLER',
+    support_seller_level_writes: true,
     booking_enabled: true,
     booking_policy: 'ACCEPT_ALL',
     business_appointment_settings: settings,
@@ -83,6 +84,10 @@ function setup(t: TestContext) {
   const customer = { id: 'CUSTOMER', given_name: 'Ava', phone_number: '+1 (604) 555-0100' };
   const booking = { ...appointment, customer_id: customer.id, id: 'REF', status: 'ACCEPTED' };
   const replies: Record<string, unknown> = {
+    '/oauth2/token/status': {
+      merchant_id: seller.seller_id,
+      scopes: ['APPOINTMENTS_WRITE', 'APPOINTMENTS_ALL_WRITE', 'CUSTOMERS_WRITE'],
+    },
     '/bookings/business-booking-profile': { business_booking_profile: seller },
     '/bookings/location-booking-profiles/SHOP': { location_booking_profile: branch },
     '/locations/SHOP': { location },
@@ -92,15 +97,20 @@ function setup(t: TestContext) {
     '/bookings': { booking, errors: [] },
   };
   const calls: { url: string; init: RequestInit; body: ReturnType<typeof JSON.parse> }[] = [];
+  const tokenChecks: typeof calls = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    const path = url.split('/v2/')[1];
-    calls.push({ url, init, body: init.body && JSON.parse(String(init.body)) });
+    const path =
+      new URL(url).pathname === '/oauth2/token/status' ? 'oauth2/token/status' : url.split('/v2/')[1];
+    const log = path === 'oauth2/token/status' ? tokenChecks : calls;
+    log.push({ url, init, body: init.body && JSON.parse(String(init.body)) });
     const reply = replies['/' + path];
     if (reply instanceof Error) throw reply;
+    if (reply instanceof Response) return reply;
     return Response.json(reply);
   });
   return {
     calls,
+    tokenChecks,
     replies,
     settings,
     seller,
@@ -284,4 +294,134 @@ test('Square honors a revocation between customer creation and the booking mutat
   assert.equal(result.status, 'uncertain');
   assert.equal(calls.filter((c) => c.url.endsWith('/customers')).length, 1);
   assert.equal(calls.filter((c) => c.url.endsWith('/bookings')).length, 0);
+});
+
+test('a seller without seller-level writes can book using buyer-only OAuth', async (t) => {
+  const { seller, replies, calls, tokenChecks } = setup(t);
+  seller.support_seller_level_writes = false;
+  replies['/oauth2/token/status'] = {
+    merchant_id: seller.seller_id,
+    scopes: ['APPOINTMENTS_WRITE', 'APPOINTMENTS_ALL_READ', 'CUSTOMERS_WRITE'],
+  };
+  const [offer] = await discover();
+  assert.equal(calls.length, 5);
+  assert.equal(tokenChecks.length, 1);
+  const result = await bookSquareSlot(venue, offer, contact, async () => {
+    assert.equal(calls.length, 10);
+    assert.equal(tokenChecks.length, 2);
+    return true;
+  });
+  assert.deepEqual(result, { status: 'confirmed', reference: 'REF' });
+  for (const check of tokenChecks) {
+    assert.equal(check.url, 'https://connect.squareupsandbox.com/oauth2/token/status');
+    assert.equal(check.init.method, 'POST');
+    assert.equal(check.body, undefined);
+    assert.equal(check.init.redirect, 'error');
+    assert.equal(check.init.cache, 'no-store');
+    assert.equal(new Headers(check.init.headers).get('Authorization'), 'Bearer test-token');
+  }
+  assert(!JSON.stringify(calls.slice(0, 10)).includes(contact.phone));
+  assert.equal(calls.length, 12);
+});
+
+test('nonempty Square quotes require compatible write scopes, with no claims or token disclosure', async (t) => {
+  const { seller, replies, slots, calls, tokenChecks } = setup(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  process.env.HUGO_SALON_SQUARE_ENV = 'production';
+  const denied = /^Error: Square availability could not be verified$/;
+  seller.support_seller_level_writes = false;
+  await assert.rejects(discover(), denied);
+  seller.support_seller_level_writes = true;
+  replies['/oauth2/token/status'] = { merchant_id: seller.seller_id, scopes: ['CUSTOMERS_WRITE'] };
+  await assert.rejects(discover(), denied);
+  replies['/oauth2/token/status'] = new Error('test-token ' + contact.phone);
+  await assert.rejects(discover(), denied);
+  slots.length = 0;
+  assert.deepEqual(await discover(), []);
+  assert.equal(tokenChecks.length, 3);
+  assert(tokenChecks.every((c) => c.url === 'https://connect.squareup.com/oauth2/token/status'));
+  assert(calls.every((c) => c.init.method === 'GET' || c.url.endsWith('/availability/search')));
+  const diagnostics = JSON.stringify(warn.mock.calls.map((c) => c.arguments));
+  assert.equal(warn.mock.calls.length, 2);
+  assert(!diagnostics.includes('test-token') && !diagnostics.includes(contact.phone));
+});
+
+test('Square stops before the claim and customer creation on an incompatible or unverified token', async (t) => {
+  const { seller, replies, calls, tokenChecks } = setup(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const [offer] = await discover();
+  seller.support_seller_level_writes = false;
+  const scopes = ['APPOINTMENTS_WRITE', 'CUSTOMERS_WRITE'];
+  let claims = 0;
+  for (const reply of [
+    { merchant_id: 'SELLER', scopes: [...scopes, 'APPOINTMENTS_ALL_WRITE'] },
+    { merchant_id: 'SELLER', scopes: ['APPOINTMENTS_WRITE'] },
+    { merchant_id: 'SELLER', scopes: ['CUSTOMERS_WRITE'] },
+    { merchant_id: 'OTHER', scopes },
+    { merchant_id: 'SELLER', scopes: 'invalid' },
+    new Error('timeout'),
+    Response.json({ errors: [{ code: 'UNAUTHORIZED' }] }, { status: 401 }),
+  ]) {
+    replies['/oauth2/token/status'] = reply;
+    const result = await bookSquareSlot(venue, offer, contact, async () => {
+      claims++;
+      return true;
+    });
+    assert.deepEqual(result, { status: 'failed' });
+  }
+  assert.equal(claims, 0);
+  assert.equal(tokenChecks.length, 8);
+  assert(!calls.some((c) => /\/(?:customers|bookings)$/.test(c.url)));
+  assert(!JSON.stringify(calls).includes(contact.phone));
+  assert.match(String(warn.mock.calls[0].arguments[0]), /omit APPOINTMENTS_ALL_WRITE/);
+});
+
+test('only explicit permission refusals yield static diagnostics and writes are never retried', async (t) => {
+  const { replies, calls, booking } = setup(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const [offer] = await discover();
+  const detail = contact.phone + ' test-token';
+  const errors = [{ category: 'AUTHENTICATION_ERROR', code: 'FORBIDDEN', detail }];
+  for (const [response, status] of [
+    [Response.json({ errors }, { status: 403 }), 'failed'],
+    [Response.json({ errors, booking }, { status: 403 }), 'uncertain'],
+    [Response.json({ errors }, { status: 500 }), 'uncertain'],
+    [Response.json({ errors: [{ code: 'FORBIDDEN' }] }, { status: 403 }), 'uncertain'],
+    [Response.json({ errors: [{ ...errors[0], category: 'API_ERROR' }] }, { status: 403 }), 'uncertain'],
+    [new Response('Forbidden', { status: 403 }), 'uncertain'],
+  ] as const) {
+    const n = calls.length;
+    replies['/bookings'] = response;
+    assert.equal((await bookSquareSlot(venue, offer, contact, accept)).status, status);
+    assert.equal(calls.length, n + 7);
+  }
+  const n = calls.length;
+  replies['/customers'] = Response.json({ errors }, { status: 403 });
+  assert.deepEqual(await bookSquareSlot(venue, offer, contact, accept), { status: 'failed' });
+  assert.equal(calls.length, n + 6);
+  assert(calls.at(-1)!.url.endsWith('/customers'));
+  const messages = warn.mock.calls.map((call) => String(call.arguments[0]));
+  assert.equal(messages.length, 2);
+  assert.match(messages[0], /APPOINTMENTS_WRITE/);
+  assert.match(messages[1], /CUSTOMERS_WRITE/);
+  assert(!messages.some((m) => m.includes('test-token') || m.includes(contact.phone)));
+});
+
+test('Square availability honors even a non-JSON 429 before another lookup or checkout', async (t) => {
+  const { replies, calls, tokenChecks } = setup(t);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const slots = replies['/bookings/availability/search'];
+  replies['/bookings/availability/search'] = new Response('slow down', {
+    status: 429,
+    headers: { 'Retry-After': '74' },
+  });
+  await assert.rejects(discover(), /could not be verified/);
+  replies['/bookings/availability/search'] = slots;
+  t.mock.method(Date, 'now', () => now + 73000);
+  await assert.rejects(discover(), /could not be verified/);
+  assert.equal(calls.length, 5);
+  assert.equal(tokenChecks.length, 0);
+  t.mock.method(Date, 'now', () => now + 75000);
+  assert.equal((await discover()).length, 1);
 });

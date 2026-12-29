@@ -148,6 +148,17 @@ const html = `<!doctype html><html><head><title>Booking</title><script src="/app
 <button type="submit"><span>Confirm appointment</span></button></form></main></body></html>`;
 const receipt =
   '<h2>Booking confirmed</h2><p>Sample Studio, Coquitlam · Yoga with Lee · 2099-01-02 at 3pm · CAD $25.00</p><p>Confirmation #STU-19</p>';
+const grid = html
+  .replace('<script src="/app.js"></script>', '')
+  .replace(/<label>Choose a time[\s\S]*?<\/select><\/label>/, '')
+  .replace(
+    '<button type="submit"><span>Confirm appointment</span></button>',
+    `<fieldset><legend>Choose a time</legend>
+     <button type="submit" name="appointment_time" value="15:00">Book 3pm · CAD $25</button>
+     <button type="submit" name="appointment_time" value="15:30" disabled>Book 3:30 pm · CAD $25</button>
+     <button type="submit" name="appointment_time" value="16:00">Book <time datetime="2099-01-02T16:00:00-07:00">4pm</time> · <span>CAD $30.50</span></button>
+     </fieldset>`,
+  );
 const offer = { id: 'a'.repeat(64), start, priceCents: 2500 };
 test('receipt identity must match every explicit summary field, including the submitted guest', () => {
   const check = (extra: string) => confirmation(receipt + extra, studio, offer, undefined, contact);
@@ -631,6 +642,101 @@ test(
       confirmation = receipt.replace('3pm', '4pm');
       assert.deepEqual(await checkout(), { status: 'uncertain' });
       assert.equal(submissions.length, initial[1] + 2);
+      pages.clear();
+    });
+    await t.test('a grid of native submitters rehearses only the quoted time and exact price', async () => {
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio]);
+      pageHTML = grid;
+      const before = [claims, submissions.length, clicks.length];
+      const available = await findConciergeSlots(studio, range);
+      assert.deepEqual(
+        available.map((s) => [s.start, s.priceCents]),
+        [
+          [start, 2500],
+          ['2099-01-02T23:00:00.000Z', 3050],
+        ],
+      );
+      const checkout = () => bookConciergeSlot(studio, available[1], contact, claim);
+      for (pageHTML of [
+        grid.replace('16:00:00-07', '15:00:00-07'),
+        grid.replace('value="16:00"', 'value="15:00"'),
+        grid.replace('value="16:00"', 'value="17:00"'),
+        grid.replace('value="16:00"', 'value="16:00" aria-label="Book at 7pm"'),
+        grid.replace('value="16:00"', 'value="16:00" formaction="/other"'),
+        grid.replace('name="appointment_time"', 'name="slot"'),
+        grid.replace('Book 3pm', 'Cancel 3pm'),
+        grid.replace('Book 3pm', 'Reserve 3pm'),
+        grid.replace('Book 3:30 pm', 'Book 3:30 pm plus fees'),
+        grid.replace('CAD $30.50', 'CAD $30.50 plus tax'),
+        grid.replace('CAD $30.50', 'USD $30.50'),
+        grid.replace('No deposit', 'Deposit required'),
+        grid.replace('Choose a time', 'Location: Richmond'),
+        grid.replace('Choose a time', 'Service: Meditation'),
+        grid.replace('Choose a time', 'Instructor: Taylor'),
+        grid.replace('</fieldset>', '<button>Book</button></fieldset>'),
+        grid.replace('</fieldset>', '<input type="radio" name="slot" value="other"></fieldset>'),
+        grid.replace('<span>', '<span hidden>'),
+      ])
+        await assert.rejects(findConciergeSlots(studio, range), pageHTML);
+      for (pageHTML of [
+        grid.replace('$30.50', '$35'),
+        grid.replaceAll('Book ', 'Reserve '),
+        grid.replace('value="16:00"', 'value="16:00" disabled'),
+        grid.replace('name="mobile"', 'name="phone"'),
+        html,
+      ])
+        assert.deepEqual(await checkout(), { status: 'unavailable' });
+      assert.deepEqual([claims, submissions.length, clicks.length], before);
+      pageHTML = grid;
+      assert.deepEqual(await bookConciergeSlot(studio, available[1], contact, async () => false), {
+        status: 'failed',
+      });
+      assert.equal(submissions.length, before[1]);
+      confirmation = receipt.replace('3pm', '4pm').replace('$25.00', '$30.50');
+      assert.deepEqual(await checkout(), { status: 'confirmed', reference: 'STU-19' });
+      assert.equal(claims, before[0] + 1);
+      assert.equal(submissions.length, before[1] + 1);
+      assert.equal(submissions.at(-1)?.endpoint, studio.submitUrl);
+      assert.equal(
+        submissions.at(-1)?.body,
+        'date=2099-01-02&full_name=Casey+Vale&mobile=%2B16045550123&appointment_time=16%3A00',
+      );
+      assert.equal(
+        clicks.at(-1),
+        'date=2099-01-02&full_name=Test+Guest&mobile=%2B16045550100&appointment_time=16%3A00',
+      );
+      confirmation = receipt;
+      assert.deepEqual(
+        await checkout(),
+        { status: 'uncertain' },
+        'a receipt for the first button is not a booking at the second time',
+      );
+    });
+    await t.test('a reviewed guest page with only slot buttons can publish its booking URL', async () => {
+      process.env.HUGO_WEB_AGENT = '1';
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([guestStudio]);
+      const listing = guestStudio.url + 'appointments';
+      const filtered = listing + '?date=2099-01-02';
+      const published = grid.replace('/book', '/guest/appointments/create');
+      pageHTML = published;
+      pages.set(guestStudio.url, '<a href="/appointments">Book now</a>');
+      pages.set(listing, published);
+      pages.set(filtered, published);
+      const [quote] = await findConciergeSlots(guestStudio, range);
+      assert.equal(quote.priceCents, 2500);
+      assert.deepEqual(lookups.slice(-3), [guestStudio.url, listing, filtered]);
+      const checkout = () => bookConciergeSlot(guestStudio, quote, contact, claim);
+      const before = submissions.length;
+      pages.set(filtered, published.replace('/guest/appointments/create', '/book'));
+      assert.deepEqual(await checkout(), { status: 'failed' });
+      assert.equal(submissions.length, before);
+      // A different slot sold out. The chosen offer and terms remain unchanged.
+      pages.set(filtered, published.replace('value="16:00"', 'value="16:00" disabled'));
+      confirmation = receipt;
+      assert.deepEqual(await checkout(), { status: 'confirmed', reference: 'STU-19' });
+      assert.equal(submissions.length, before + 1);
+      assert.equal(submissions.at(-1)?.endpoint, guestStudio.url + 'guest/appointments/create');
+      assert.equal(new URLSearchParams(submissions.at(-1)?.body).get('appointment_time'), '15:00');
       pages.clear();
     });
     await t.test('only the final verified restaurant page receives the date and party filters', async () => {

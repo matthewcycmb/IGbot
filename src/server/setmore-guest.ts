@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { calendarCooldown, setmoreProvider } from './public-calendar-guard';
 import type { Page, Request } from 'playwright';
 import { localZone } from '../zone';
 import { validFormValue } from './request-form';
@@ -242,6 +243,7 @@ export async function bookSetmoreGuest(
     !/^\+1\d{10}$/.test(contact.phone)
   )
     return { status: 'failed' };
+  if ((await calendarCooldown.blocked(setmoreProvider)) || !live()) return { status: 'failed' };
   const session = await engine.open('setmore.com').catch(() => undefined);
   if (!session) return { status: 'failed' };
   const opts = {

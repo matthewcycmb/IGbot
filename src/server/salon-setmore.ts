@@ -1,6 +1,13 @@
 import type { Page, Request } from 'playwright';
 import { localZone } from '../zone';
 import { BrowserCapacityError, tableBrowser } from './table-browser';
+import {
+  calendarCooldown,
+  CalendarLimited,
+  setmoreProvider,
+  PublicCalendarReads,
+  watchCalendar,
+} from './public-calendar-guard';
 import type { SalonWindow, SalonSlot } from './salon-types';
 
 const origin = 'https://100starsbarberampsalon.setmore.com';
@@ -86,6 +93,11 @@ function permitted(r: Request) {
 }
 
 export async function readSetmoreCalendar(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
+  // Checkout uses this uncached read directly in its own fresh browser.
+  return watchCalendar(page, () => readCalendar(page, window));
+}
+
+async function readCalendar(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
   const from = Date.parse(window.from),
     until = Date.parse(window.until);
   const timeZone = localZone(setmoreShop.timeZone, window.from);
@@ -100,8 +112,13 @@ export async function readSetmoreCalendar(page: Page, window: SalonWindow): Prom
   await page.context().routeWebSocket('**/*', (socket) => socket.close());
   await page
     .context()
-    .route('**/*', (route) => (permitted(route.request()) ? route.continue() : route.abort()));
-  await page.goto(setmoreShop.url, { waitUntil: 'domcontentloaded' });
+    .route('**/*', (route) =>
+      !calendarCooldown.paused(setmoreProvider) && permitted(route.request())
+        ? route.continue()
+        : route.abort(),
+    );
+  const response = await page.goto(setmoreShop.url, { waitUntil: 'domcontentloaded' });
+  if (!response?.ok()) throw Error('Public calendar unavailable.');
   // This is the only UI interaction. The calendar exposes slots as links.
   const button = page.locator(cell + ' > button[type="button"]');
   await button.waitFor();
@@ -153,10 +170,28 @@ export async function readSetmoreCalendar(page: Page, window: SalonWindow): Prom
   return slots;
 }
 
-export async function publicHaircutSlots(window: SalonWindow): Promise<SalonSlot[]> {
+const discovery = new PublicCalendarReads<SalonSlot>();
+export async function publicHaircutSlots(
+  window: SalonWindow,
+  reserve = async (_count: number) => 1,
+): Promise<SalonSlot[]> {
+  if (process.env.HUGO_WEB_ENABLED !== '1' || (await calendarCooldown.blocked(setmoreProvider)))
+    throw new CalendarLimited();
+  return discovery.batch(
+    [
+      {
+        key: JSON.stringify([setmoreShop.url, window.from, window.until]),
+        read: () => loadHaircutSlots(window),
+      },
+    ],
+    reserve,
+  )[0];
+}
+async function loadHaircutSlots(window: SalonWindow): Promise<SalonSlot[]> {
   const engine = tableBrowser({ ...process.env, IGBOT_TABLE_BROWSER: 'browserbase' });
   if (
     !engine ||
+    calendarCooldown.paused(setmoreProvider) ||
     process.env.HUGO_WEB_ENABLED !== '1' ||
     !(Date.parse(window.from) < Date.parse(window.until) && Date.parse(window.until) > Date.now())
   )
@@ -184,7 +219,7 @@ export async function publicHaircutSlots(window: SalonWindow): Promise<SalonSlot
     });
     return await Promise.race([job, timeout]);
   } catch (error) {
-    if (error instanceof BrowserCapacityError) throw error;
+    if (error instanceof BrowserCapacityError || error instanceof CalendarLimited) throw error;
     throw Error('Public calendar unavailable.');
   } finally {
     clearTimeout(timer!);

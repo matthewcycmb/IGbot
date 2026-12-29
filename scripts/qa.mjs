@@ -148,7 +148,10 @@ function suite(name, args, extra = {}, kind = 'node') {
     cwd: kind === 'scale' ? root : stage,
     env: { ...env, ...extra },
     encoding: 'utf8',
-    timeout: kind === 'scale' || kind === 'web' ? 900000 : 240000,
+    // The serial browser suite starts several fresh Chromium processes.
+    // Give the whole suite the UI allowance without relaxing any individual
+    // navigation, action, receipt or booking deadline.
+    timeout: kind === 'scale' || kind === 'web' || name === 'Browser adapters' ? 900000 : 240000,
     maxBuffer: 4 * 1024 * 1024,
   });
   const text = stripVTControlCharacters(
@@ -216,6 +219,10 @@ function run() {
     ),
   );
   suite('Unit tests', nodeTests(unit.filter((s) => !browser.includes(s))));
+  if (summary.version !== fingerprint()) {
+    fail('Browser adapters', 'Source changed during the run. The next check will use the new version.');
+    return;
+  }
   suite('Browser adapters', nodeTests(browser, 1));
   // The archive persists across snapshots. Reuse it only when both the
   // planner fingerprint and the generated report hashes still match.

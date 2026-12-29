@@ -5,6 +5,7 @@ import { localZone } from '../zone';
 import { bookingPageURL } from './booking-page';
 import type { LocalBookingPlace } from './local-booking-places';
 import { documentHtml } from './public-document';
+import { calendarCooldown, calendarProvider, watchCalendar, setmoreProvider } from './public-calendar-guard';
 import { findSquareSlots, squareSalonReady } from './salon-square';
 import { salonVenues } from './salon-venues';
 import { getSlots } from './salon-setmore';
@@ -235,6 +236,9 @@ export async function readPublicSchedule(
   place: LocalBookingPlace,
   w: SalonWindow,
 ): Promise<LocalOpening[]> {
+  return watchCalendar(page, () => readSchedule(page, place, w));
+}
+async function readSchedule(page: Page, place: LocalBookingPlace, w: SalonWindow): Promise<LocalOpening[]> {
   const interval = period(w);
   if (!interval || !setmore.test(place.bookingUrl)) return [];
   const origin = new URL(place.bookingUrl).origin;
@@ -243,7 +247,9 @@ export async function readPublicSchedule(
   const context = page.context();
   await context.routeWebSocket('**/*', (socket) => socket.close());
   await context.route('**/*', (route) =>
-    allowed(route.request(), entry, selected) ? route.continue() : route.abort(),
+    !calendarCooldown.paused(setmoreProvider) && allowed(route.request(), entry, selected)
+      ? route.continue()
+      : route.abort(),
   );
   const load = async () => {
     const response = await page.goto(entry, { waitUntil: 'domcontentloaded', timeout: 6000 });
@@ -357,6 +363,8 @@ export async function localAvailability(
   const { localBookingPlaces } = await import('./local-booking-places');
   const verified = localBookingPlaces.find((v) => v.id === place.id);
   if (!verified || !isDeepStrictEqual(verified, place)) return [];
+  const provider = calendarProvider(verified.bookingUrl);
+  if (calendarCooldown.paused(provider)) return [];
   const deadline = AbortSignal.timeout(18000);
   const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
   try {
@@ -392,7 +400,11 @@ export async function localAvailability(
     if (!setmore.test(verified.bookingUrl)) {
       const url = bookingPageURL(verified.bookingUrl);
       if (!url || url.origin !== URL.parse(verified.website)?.origin) return [];
-      return structuredOpenings(verified, w, await documentHtml(url, undefined, stop));
+      return structuredOpenings(
+        verified,
+        w,
+        await documentHtml(url, undefined, stop, (retry) => calendarCooldown.limit(provider, retry)),
+      );
     }
     const engine = tableBrowser({ ...process.env, IGBOT_TABLE_BROWSER: 'browserbase' });
     if (!engine || stop.aborted) return [];

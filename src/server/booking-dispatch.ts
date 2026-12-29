@@ -71,7 +71,9 @@ export function checkoutOptions(merchant: ConciergeVenue): SalonVenue[] {
 // Choose at most two lookups. Fan out within a tier, never launch a paid
 // browser alongside an eligible API request. Charge only reads actually run.
 export function bookingTiers(venues: SalonVenue[]) {
-  const api = venues.filter((v) => v.square).slice(0, 2);
+  // Two API configurations must not crowd out the only guest checkout.
+  // Fall through on a failed read only, never after a booking attempt.
+  const api = venues.filter((v) => v.square).slice(0, venues.some((v) => !v.square) ? 1 : 2);
   const browser = venues.filter((v) => !v.square).slice(0, 2 - api.length);
   return [api, browser].filter((tier) => tier.length);
 }

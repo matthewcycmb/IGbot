@@ -20,6 +20,8 @@ import { localZone } from '../src/zone.ts';
 import { haircutRequest } from '../src/server/salon-language.ts';
 const nearby = process.argv.includes('--nearby');
 const cloud = process.argv.includes('--cloud');
+const conversations = process.argv.includes('--conversations');
+assert(!(cloud && conversations), 'Serial QA runs with local, isolated Chromium only');
 const api = 'https://api.browserbase.com/v1/sessions';
 const launch = cloud ? process.env.BROWSERBASE_API_KEY : 'offline-probe-not-a-key';
 const project = cloud ? process.env.BROWSERBASE_PROJECT_ID : randomUUID();
@@ -123,6 +125,8 @@ mock.method(https, 'request', (...args) => {
         assert.equal(body.get('full_name'), s.contact.name);
         assert.equal(body.get('mobile'), s.contact.phone);
         assert.equal(body.get('date'), day);
+        if (s.party) assert.equal(body.get('party_size'), String(s.party));
+        assert.equal(s.approved ?? true, true);
         assert.equal(body.get(s.field), s.value);
         assert(options.headers['Idempotency-Key']);
         assert.equal(s.writes++, 0);
@@ -135,9 +139,10 @@ mock.method(https, 'request', (...args) => {
           assert.equal(url.pathname, s.landing);
           if (url.search) {
             assert.equal(url.searchParams.get('date'), day);
+            if (s.party) assert.equal(url.searchParams.get('party_size'), String(s.party));
             s.dates++;
           }
-          result = s.html;
+          result = s.dates > 1 && s.approved && s.changed ? s.changed : s.html;
         }
       }
       respond(
@@ -210,7 +215,9 @@ mock.method(globalThis, 'fetch', async (raw, init = {}) => {
   assert.equal(method, 'POST');
   assert.equal(s.writes, 1);
   assert.equal(body.visibility, 'private');
-  assert.equal(body.summary, 'Haircut at ' + s.venue.name);
+  const service = s.venue.service;
+  assert.equal(body.summary, service[0].toUpperCase() + service.slice(1) + ' at ' + s.venue.name);
+  assert(!['uncertain', 'wrong receipt', 'pending'].includes(s.outcome));
   assert.equal(body.start.dateTime, s.start);
   assert(!events.has(body.id));
   assert.equal(Date.parse(body.end.dateTime) - Date.parse(s.start), s.venue.durationMinutes * 60000);
@@ -323,101 +330,126 @@ function build(p, i) {
 }
 let completed = 0;
 try {
-  for (const [i, p] of businesses.entries()) {
-    const s = (scenario = build(p, i));
-    const t = Date.now();
-    const step = { name: 'routing' };
-    try {
-      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([s.venue]);
-      const text = 'hugo book me a haircut tomorrow afternoon' + (nearby ? '' : ' at ' + s.venue.name);
-      const route = bookingRoute(text);
-      if (nearby) assert(haircutRequest(text) && !route?.plan);
-      else assert.equal(route?.method, 'browser');
-      const thread = { id: 'meta:' + s.actor, is_group: false };
-      const m = { id: 'request', senderId: 'test' + i, text, at: new Date().toISOString() };
-      const setup = { name: true, phone: true, revision: 'sandbox', area: p.area, calendar: true };
-      const request = salonStep(thread, m, text, [], s.actor, zone, undefined, undefined, setup, route?.plan);
-      step.name = 'search';
-      assert('search' in request);
-      if (cloud) await wait(Math.max(0, launchAfter - Date.now()));
-      const answer = await request.search();
-      step.name = 'quote';
-      assert(answer.draft?.offer);
-      assert.equal(answer.draft.offer.slot.start, s.start);
-      assert(answer.text.includes(s.venue.name));
-      assert.match(answer.text, /works for u/i);
-      assert.equal(s.writes, 0);
-      assert.equal(events.size, completed);
-      const prompt = {
-        senderId: 'owner',
-        id: 'offer',
-        at: new Date().toISOString(),
-        text: answer.text,
-        privateForm: true,
-      };
-      const response = nearby ? 'yea' : ['yea', 'yes', 'sounds good', 'go ahead', 'yep'][i % 5];
-      const yes = { ...m, id: 'yes', text: response, at: new Date().toISOString() };
-      step.name = 'approval';
-      const approval = salonStep(
-        thread,
-        yes,
-        response,
-        [m, prompt],
-        s.actor,
-        zone,
-        answer.draft,
-        undefined,
-        setup,
-      );
-      assert.equal(approval.draft?.delivery?.prompt.id, prompt.id);
-      assert(approval.draft.saved.name && approval.draft.saved.phone);
-      approval.draft.contact = s.contact;
-      step.name = 'booking';
-      if (cloud) await wait(Math.max(0, launchAfter - Date.now()));
-      const result = await finishSalonBooking(
-        approval.draft,
-        randomUUID(),
-        s.actor,
-        thread,
-        async () => true,
-      );
-      assert.equal(s.writes, 1);
-      assert.equal(s.dates, 2);
-      assert.equal(s.sessions, 2);
-      assert.equal(s.releases, 2);
-      step.name = 'receipt';
-      assert(result.includes(s.code));
-      assert(result.includes(s.venue.name));
-      step.name = 'calendar';
-      assert.match(result, /added.*calendar/iu);
-      assert.equal(events.size, completed + 1);
-      completed++;
-      console.log('HaircutPilot', p.id, 'ok', s.sessions, s.writes, 'verified calendar', Date.now() - t);
-    } catch (e) {
-      console.log('HaircutPilot', p.id, 'failed', step.name, e.name, s.sessions, s.writes, s.dates);
-      if (!cloud && process.env.NODE_ENV === 'test')
-        console.log(
-          e.stack
-            ?.split('\n')
-            .filter((l) => l.includes('check-local-haircuts'))
-            .slice(0, 2),
+  if (conversations) {
+    const { runInBrowser } = await import('./action-browser.mjs');
+    await runInBrowser({
+      day,
+      zone,
+      origin,
+      events,
+      use: (s) => {
+        scenario = s;
+      },
+    });
+  } else
+    for (const [i, p] of businesses.entries()) {
+      const s = (scenario = build(p, i));
+      const t = Date.now();
+      const step = { name: 'routing' };
+      try {
+        process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([s.venue]);
+        const text = 'hugo book me a haircut tomorrow afternoon' + (nearby ? '' : ' at ' + s.venue.name);
+        const route = bookingRoute(text);
+        if (nearby) assert(haircutRequest(text) && !route?.plan);
+        else assert.equal(route?.method, 'browser');
+        const thread = { id: 'meta:' + s.actor, is_group: false };
+        const m = { id: 'request', senderId: 'test' + i, text, at: new Date().toISOString() };
+        const setup = { name: true, phone: true, revision: 'sandbox', area: p.area, calendar: true };
+        const request = salonStep(
+          thread,
+          m,
+          text,
+          [],
+          s.actor,
+          zone,
+          undefined,
+          undefined,
+          setup,
+          route?.plan,
         );
-      if (cloud) break;
+        step.name = 'search';
+        assert('search' in request);
+        if (cloud) await wait(Math.max(0, launchAfter - Date.now()));
+        const answer = await request.search();
+        step.name = 'quote';
+        assert(answer.draft?.offer);
+        assert.equal(answer.draft.offer.slot.start, s.start);
+        assert(answer.text.includes(s.venue.name));
+        assert.match(answer.text, /works for u/i);
+        assert.equal(s.writes, 0);
+        assert.equal(events.size, completed);
+        const prompt = {
+          senderId: 'owner',
+          id: 'offer',
+          at: new Date().toISOString(),
+          text: answer.text,
+          privateForm: true,
+        };
+        const response = nearby ? 'yea' : ['yea', 'yes', 'sounds good', 'go ahead', 'yep'][i % 5];
+        const yes = { ...m, id: 'yes', text: response, at: new Date().toISOString() };
+        step.name = 'approval';
+        const approval = salonStep(
+          thread,
+          yes,
+          response,
+          [m, prompt],
+          s.actor,
+          zone,
+          answer.draft,
+          undefined,
+          setup,
+        );
+        assert.equal(approval.draft?.delivery?.prompt.id, prompt.id);
+        assert(approval.draft.saved.name && approval.draft.saved.phone);
+        approval.draft.contact = s.contact;
+        step.name = 'booking';
+        if (cloud) await wait(Math.max(0, launchAfter - Date.now()));
+        const result = await finishSalonBooking(
+          approval.draft,
+          randomUUID(),
+          s.actor,
+          thread,
+          async () => true,
+        );
+        assert.equal(s.writes, 1);
+        assert.equal(s.dates, 2);
+        assert.equal(s.sessions, 2);
+        assert.equal(s.releases, 2);
+        step.name = 'receipt';
+        assert(result.includes(s.code));
+        assert(result.includes(s.venue.name));
+        step.name = 'calendar';
+        assert.match(result, /added.*calendar/iu);
+        assert.equal(events.size, completed + 1);
+        completed++;
+        console.log('HaircutPilot', p.id, 'ok', s.sessions, s.writes, 'verified calendar', Date.now() - t);
+      } catch (e) {
+        console.log('HaircutPilot', p.id, 'failed', step.name, e.name, s.sessions, s.writes, s.dates);
+        if (!cloud && process.env.NODE_ENV === 'test')
+          console.log(
+            e.stack
+              ?.split('\n')
+              .filter((l) => l.includes('check-local-haircuts'))
+              .slice(0, 2),
+          );
+        if (cloud) break;
+      }
     }
-  }
 } finally {
   mock.restoreAll();
   delete globalThis.igbotControl;
   process.env = currentEnv;
   await local?.close();
 }
-console.log(
-  'HaircutPilot total',
-  completed,
-  'of',
-  businesses.length,
-  'calendars',
-  events.size,
-  cloud ? 'Browserbase' : 'local Chrome',
-);
-assert.equal(completed, businesses.length);
+if (!conversations) {
+  console.log(
+    'HaircutPilot total',
+    completed,
+    'of',
+    businesses.length,
+    'calendars',
+    events.size,
+    cloud ? 'Browserbase' : 'local Chrome',
+  );
+  assert.equal(completed, businesses.length);
+}

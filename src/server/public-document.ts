@@ -30,6 +30,7 @@ export async function documentHtml(
   url: URL,
   post?: { body: string; id: string; approval: Approval },
   publicPage?: AbortSignal,
+  onPublicLimit?: (retryAfter?: string) => Promise<void>,
 ) {
   if (
     url.protocol !== 'https:' ||
@@ -65,6 +66,11 @@ export async function documentHtml(
         lookup: (_host, _options, done) => done(null, addresses[0], 4),
       },
       (res) => {
+        if (publicPage && onPublicLimit && res.statusCode === 429) {
+          res.destroy();
+          void onPublicLimit(res.headers['retry-after']).then(() => reject(Error()), reject);
+          return;
+        }
         if (res.statusCode !== 200 || !/^text\/html\b/i.test(res.headers['content-type'] ?? '')) {
           res.destroy();
           return reject(Error());

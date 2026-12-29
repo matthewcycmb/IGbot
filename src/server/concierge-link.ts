@@ -21,10 +21,25 @@ export function matchMerchantLink(text: string): BrowserPlan | undefined {
   if (!url || multipleBookings(text)) return;
   const raw = text.match(/(?:^|\s)(https:\/\/\S+)/)?.[1].replace(/[.,!?]+$/, '');
   if (raw !== url.href) return;
-  const matches = merchants().filter((v) => v.url === raw);
+  const body = text.replace(raw, ' ').trim().replace(/\s+/g, ' ').toLowerCase();
+  const entries = merchants().filter((v) => v.url === raw);
+  const first = entries[0];
+  if (!first) return;
+  // A reviewed multi-service menu can be shared by one branch. Never
+  // infer the service from the URL or resolve duplicate staff or locations.
+  if (
+    entries.length > 1 &&
+    !entries.every(
+      (v) => v.navigate && v.name === first.name && v.area === first.area && v.timeZone === first.timeZone,
+    )
+  )
+    return;
+  const subject = body.replace(appointment, '').replace(/[.,!?]/g, ' ');
+  const matches = entries.filter((v) =>
+    dining(v.service) ? request.test(body) : (subject + ' ').startsWith(v.service.toLowerCase() + ' '),
+  );
   if (matches.length !== 1) return;
   const venue = matches[0];
-  const body = text.replace(raw, ' ').trim().replace(/\s+/g, ' ').toLowerCase();
   const table = dining(venue.service);
   const prefix = (table ? request : appointment).exec(body)?.[0];
   if (!prefix) return;
