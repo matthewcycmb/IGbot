@@ -38,6 +38,7 @@ import type { PlanningKind } from './group-cues';
 import { vancouverCheck } from './vancouver-venues';
 import { chatVoice, speakerGuidance } from './chat-voice';
 import { chatCalculation } from './chat-calculations';
+import { capabilityAnswer, webEnabled } from './hugo-capabilities';
 
 // The model proposes one next move. It never gets the provider, scheduler,
 // credentials, or an action that can write to the chat or change a plan.
@@ -142,7 +143,11 @@ function instructions({ direct, cue, metaDirect }: BotInput) {
           ? directContext
           : groupContext),
     ...voice,
-    'You only suggest. Never claim or promise actions, bookings, purchases, payments, pins, messages, monitoring, schedule changes or confirmations. Do not request credentials, payment details or personal information.',
+    'You write the conversational reply. Hugo has separate tools for reminders and checklists. If a task is unclear, ask what they need. Do not deny all ability to act.',
+    webEnabled()
+      ? 'Hugo can check public pages on supported sites. Other actions depend on the site and chat.'
+      : 'Browser access is offline.',
+    'Never claim or promise actions, bookings, purchases, payments, pins, messages, monitoring, schedule changes or confirmations. Do not request credentials, payment details or personal information.',
     ...(!metaDirect ? ['Hearts authorize reminders only.'] : []),
     'If asked about a transaction outcome, say you cannot verify it here and suggest checking with the provider.',
     ...(!cue && !metaDirect
@@ -627,7 +632,9 @@ async function citedOptions(
 const metaReminderHelp =
   'No heart needed here. Try “remind me in 10 minutes to stretch”. For reminders 24 hours or more away, ask for a calendar alert.';
 
-function quickAnswer(text: string, metaDirect = false) {
+function quickAnswer(text: string, direct: boolean, metaDirect = false) {
+  const capabilities = capabilityAnswer(text, direct);
+  if (capabilities) return capabilities;
   const calculated = chatCalculation(text);
   if (calculated) return calculated;
   if (/^when do (?:the |your )?reminders go out(?: by default)?[?!. ]*$/i.test(text.trim()))
@@ -637,7 +644,7 @@ function quickAnswer(text: string, metaDirect = false) {
 }
 
 export function chatPolicyAnswer(text: string, direct: boolean, metaDirect = false): string | undefined {
-  return quickAnswer(text, metaDirect) ?? reminderOrPayment(text, direct, metaDirect);
+  return quickAnswer(text, direct, metaDirect) ?? reminderOrPayment(text, direct, metaDirect);
 }
 
 // These questions have specific answers. A model has no receipt or
@@ -740,7 +747,7 @@ export function createBotAI(
       if (policy) return { kind: 'answer', text: policy };
       if (input.addressed && !input.cue) {
         const current = addressedText(last.message.text, input.handle) ?? last.message.text;
-        const answer = quickAnswer(current, input.metaDirect);
+        const answer = quickAnswer(current, !!input.direct, input.metaDirect);
         if (answer) return { kind: 'answer', text: answer };
         const prior = last.message.replyTo
           ? input.history.find((m) => m.id === last.message.replyTo)

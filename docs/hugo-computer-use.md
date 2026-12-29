@@ -4,6 +4,25 @@ See the [browser comparison, performance checks and confirmation tests](hugo-bro
 
 Hugo can open a site and follow public links for a group. Ask by name, tag the account or reply to Hugo. In a DM, just ask. No one needs to connect their personal browser.
 
+### Questions about what Hugo can do
+
+“U can do stuff on my behalf right?” asks for an explanation. It gives Hugo no task to execute. The [capability response](../src/server/hugo-capabilities.ts) checks whether web access is configured. In a DM it can mention a Big Way waitlist when a supported branch and browser are configured. The question alone opens no website, creates no task and calls no model. Concrete requests still go through their own handlers. A configured branch can be closed, full or unavailable.
+
+The cloud service reads supported public pages with a limited HTML navigator. Its separate Snappy workflow uses isolated Chromium for an enabled waitlist. Ordinary private restaurant requests get booking links. Shared Google connectors and venue email requests are restricted to approved groups and private operator review. See [Google actions](tool-connectors.md) and [venue requests](venue-requests.md).
+
+### Options for broader web actions
+
+| Need | Integration to evaluate | Fit for Hugo |
+|---|---|---|
+| Personal calendar, email or task access | [Composio connected accounts](https://docs.composio.dev/docs/authentication) | Associate a private sign-in link with one verified requester. Resolve the connected account for each task so public DMs never inherit the operator's tools. |
+| Interactive web forms | [Browserbase](https://docs.browserbase.com/platform/identity/authentication) and [Stagehand](https://docs.stagehand.dev/v4/basics/observe) | Reuse the existing browser integration pattern. Discover controls, validate each proposed action and hand sign-in back to the user when needed. |
+| Hosted agents for less predictable websites | [Browser Use Cloud](https://docs.browser-use.com/cloud/agent/quickstart) | Compare the run API and follow-up sessions on read-only tasks. Its model budget excludes browser time and proxy traffic. |
+| Applications that need a full desktop | [E2B Desktop](https://docs.e2b.dev/use-cases/computer-use) | An isolated Linux desktop can run graphical apps. A separate agent must choose each action and verify the outcome. |
+
+**Suggested first pilot.** Pick one authorized appointment site. Open a fresh session for one requester and inspect availability. Ask for only the missing fields in a single DM. Recheck the slot, chat cancellation state, site and terms before submission. Save the attempt before dispatch and require a matching receipt before announcing success. If the outcome is uncertain, check status before another attempt. A request for help never authorizes extra purchases or optional subscriptions.
+
+Run browser work in a separate queue with per-user budgets and expiration. Keep the dedicated Snappy driver independent. The current [driver selection](../src/server/table-browser.ts) disables serverless Snappy when `IGBOT_TABLE_BROWSER` is also set. Check [Browserbase quotas and pricing](https://docs.browserbase.com/account/billing/plans) separately from model limits. These options describe future work.
+
 | Message | What happens |
 | --- | --- |
 | Hugo, open nuba.ca and find the Kitsilano menu | Hugo looks for the location’s [menu](https://www.nuba.ca/menu?location=kitsilano), opens it and sends the link. |

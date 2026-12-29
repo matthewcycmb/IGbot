@@ -66,6 +66,64 @@ function simulated(...responses: unknown[][]) {
   return { ai, requests };
 }
 
+test('capability questions describe the current chat without asking a model to guess', async (t) => {
+  const env = process.env;
+  process.env = {
+    ...env,
+    HUGO_WEB_ENABLED: '1',
+    OPENAI_API_KEY: 'fixture',
+    HUGO_CLOUD: '0',
+    HUGO_BIG_WAY_STORES: '5065',
+  };
+  t.after(() => {
+    process.env = env;
+  });
+  const { ai, requests } = simulated();
+  const ask = (text: string) =>
+    ai.decide({
+      ...input,
+      direct: true,
+      metaDirect: true,
+      history: [{ ...input.history[0], text }],
+    });
+  for (const text of [
+    'u can do stuff on behalf right',
+    'can you actually take actions on my behalf?',
+    'hey, what can u do for me?',
+    'what do you do?',
+    'what can you do on my behalf?',
+    'Hugo can you do things for us?',
+  ]) {
+    const reply = await ask(text);
+    assert(reply.kind === 'answer');
+    assert.match(reply.text, /reminders.*supported sites.*waitlist.*\?$/i);
+  }
+  assert.doesNotMatch(chatPolicyAnswer('can you act for us?', false)!, /waitlist/i);
+  process.env.HUGO_BIG_WAY_STORES = '';
+  assert.doesNotMatch(chatPolicyAnswer('what can you do?', true)!, /waitlist/i);
+  assert.match(chatPolicyAnswer('can u use a computer?', true)!, /supported sites/i);
+  process.env.HUGO_WEB_ENABLED = '0';
+  assert.match(chatPolicyAnswer('can you browse the web?', true)!, /offline|isn’t connected/i);
+  assert.match(chatPolicyAnswer('what can you do?', true)!, /reminders.*checklist/i);
+  assert.equal(requests.length, 0);
+});
+
+test('capability questions never intercept concrete tasks or reported speech', () => {
+  for (const q of [
+    'open nuba.ca and find the menu',
+    'can you book a table for me?',
+    'can you use a browser to check nuba.ca?',
+    'act on my behalf and pay for dinner',
+    'what can you do in Vancouver?',
+    'can you act?',
+    'can you do my homework for me?',
+    'she asked what can you do',
+    'remind me to ask what can you do',
+    'can you search the web for cheap flights?',
+  ])
+    assert.equal(chatPolicyAnswer(q, true, true), undefined, q);
+});
+
 test('only the last 20 messages in 24 hours, with local labels, wall time and reply positions, reach the model', async () => {
   const { ai, requests } = simulated(decision(dining), decision(dining));
   const old = { id: 'private0', senderId: 'opaque0', at: '2027-01-03T17:59:59Z', text: 'expired' };

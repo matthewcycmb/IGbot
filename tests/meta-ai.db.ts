@@ -156,6 +156,30 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
       mac('meta-credential', process.env.META_IG_ACCESS_TOKEN!),
     ]);
   });
+  test('a private question about acting on my behalf describes enabled tools without executing one', async (t) => {
+    const env = process.env;
+    process.env = { ...env, OPENAI_API_KEY: 'fixture', HUGO_WEB_ENABLED: '1', HUGO_BIG_WAY_STORES: '5065' };
+    t.after(() => {
+      process.env = env;
+    });
+    let calls = 0;
+    await send(1, 'capabilities', 'u can do stuff on behalf right');
+    assert(
+      await processNext(api, {
+        ...model,
+        async decide() {
+          calls++;
+          return { kind: 'answer', text: 'I can’t take actions on your behalf.' };
+        },
+      }),
+    );
+    assert.equal(calls, 0);
+    const answers = await replies();
+    assert.equal(answers.length, 1);
+    assert.match(answers[0], /reminders.*supported sites.*waitlist.*\?$/i);
+    for (const table of ['bot_actions', 'bot_web_budget', 'chat_tasks'])
+      assert.equal((await db().query('SELECT 1 FROM ' + table)).rowCount, 0);
+  });
   test('a possible stop holds an unrelated group request until the route hold expires', async () => {
     await groupSetup();
     await unresolvedStop();

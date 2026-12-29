@@ -1,4 +1,5 @@
 import { suspicious } from './hugo-safety';
+import { browserHelp } from './hugo-capabilities';
 import { privateDetails } from './action-intent';
 import { publicCitation, unsafeReply } from './hugo-links';
 
@@ -29,8 +30,6 @@ const sites: Record<string, string> = {
   'canada place': 'www.canadaplace.ca',
 };
 export type ComputerTask = { host: string; goal: string; desktop: boolean; needsApproval?: true };
-export const computerHelp =
-  'Try “Hugo, open nuba.ca and find the Kitsilano menu.” I can follow public links on supported sites. Bookings need a connected venue and private approval.';
 const root = /^(?:[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?\.)+[a-z]{2,24}$/;
 export function publicHost(host: string) {
   return (
@@ -105,7 +104,7 @@ export function computerRequest(text: string): ComputerTask | string | undefined
       q,
     )
   )
-    return computerHelp;
+    return browserHelp();
   if (
     !explicit &&
     !/^(?:open|visit|go to|browse|check out|look on|look at|navigate to|head to|find|check|look up) /i.test(q)
@@ -118,7 +117,7 @@ export function computerRequest(text: string): ComputerTask | string | undefined
   const last = /^(?:find|check|look up|show|get) (?:us |me )?(.+?) (?:on|at|from|using) (.+)$/i.exec(q);
   const source = first?.[1] ?? last?.[2];
   const goal = (first?.[2] ?? last?.[1] ?? '').replace(/^(?:the |their )/i, '').trim();
-  if (!source) return explicit ? computerHelp : undefined;
+  if (!source) return explicit ? browserHelp() : undefined;
   const host = website(source);
   const domain = source
     .toLowerCase()
@@ -127,7 +126,7 @@ export function computerRequest(text: string): ComputerTask | string | undefined
     .replace(/\/$/, '');
   if (!host && !publicHost(domain))
     return explicit || /\.[a-z]{2,}\b/i.test(source)
-      ? 'I need the public site name without a path, like nuba.ca. ' + computerHelp
+      ? 'I need the public site name without a path, like nuba.ca.'
       : undefined;
   if (privateDetails(text) || suspicious(text) || !safeGoal(goal))
     return 'I can check a public page. For a booking, send the place, date, time and party size in one message.';
