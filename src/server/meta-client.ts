@@ -17,10 +17,12 @@ export const metaRoutes = {
 } as const;
 export type MetaRoute = (typeof metaRoutes)[keyof typeof metaRoutes];
 export const metaFields = ['messages', 'message_reactions'] as const;
-export const metaWelcome =
-  'hey, i’m hugo 🐶 i can help book appointments, make plans and send reminders.\n\n' +
-  'save your booking details once and link Google Calendar, or just tell me what you need.';
-const setupPrefix = metaWelcome + '\n\nOpen this link or copy it into your browser.\n';
+export const metaWelcome = `hey, i’m hugo 🐶 i can help book appointments, make plans and send reminders.
+
+verify your email for automatic receipts. save your booking details once and link Google Calendar, or just tell me what you need.`;
+export const receiptInvite =
+  'Want this receipt by email too? Open this link within 10 minutes and verify once. I’ll email this one and future receipts automatically.';
+const linkHint = '\n\nOpen this link or copy it into your browser.\n';
 type Transport = (route: MetaRoute, dispatch: () => Promise<Response>) => Promise<Response>;
 
 export class MetaError extends Error {
@@ -155,10 +157,10 @@ function publicOrigin() {
 
 // This token comes from sealed delivery metadata, never the wording of a DM.
 // Only put it in the URL fragment, so HTTP request paths and logs omit it.
-function setupMessages(token: string) {
+function setupMessages(token: string, prompt: typeof metaWelcome | typeof receiptInvite) {
   if (!/^[\w-]{43}$/.test(token)) throw new MetaError('invalid');
   const url = publicOrigin() + '/connect#' + token;
-  const text = setupPrefix + url;
+  const text = prompt + (prompt === receiptInvite ? '\n' : linkHint) + url;
   if (!fitsMetaText(text)) throw new MetaError('configuration');
   return {
     plain: { text },
@@ -167,15 +169,25 @@ function setupMessages(token: string) {
         type: 'template',
         payload: {
           template_type: 'button',
-          text: metaWelcome,
+          text: prompt,
           buttons: [
-            { type: 'web_url', title: 'Set up Hugo', url },
+            { type: 'web_url', title: prompt === receiptInvite ? 'Email receipts' : 'Set up Hugo', url },
             { type: 'postback', title: 'Maybe later', payload: 'HUGO_SETUP_LATER' },
           ],
         },
       },
     },
   };
+}
+
+// History may return the private plain-link fallback after a missed webhook.
+// Keep only the original prompt for echo detection, even for an older template.
+function historyText(text: string, self: boolean) {
+  if (/\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(text)) return '';
+  const link = /\/connect#[\w-]{43}/.test(text);
+  if (!self) return link ? '' : text;
+  if (link && text.startsWith(receiptInvite)) return receiptInvite;
+  return link || text.startsWith(metaWelcome + linkHint) ? metaWelcome : text;
 }
 
 export class MetaClient {
@@ -411,14 +423,7 @@ export class MetaClient {
         return {
           id: m.id,
           at: new Date(at).toISOString(),
-          // The fallback URL is a capability. Keep the same safe wording as
-          // the sealed delivery digest if an old send returns via recovery.
-          text:
-            self && /\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(m.message ?? '')
-              ? ''
-              : self && (m.message?.startsWith(setupPrefix) || /\/connect#[\w-]{43}/.test(m.message ?? ''))
-                ? metaWelcome
-                : (m.message ?? ''),
+          text: historyText(m.message ?? '', self),
           self,
           ...(m.reply_to && { replyTo: m.reply_to.mid }),
         };
@@ -491,8 +496,9 @@ export class MetaClient {
     if (!fitsMetaText(text) || (replyTo !== undefined && !mid.safeParse(replyTo).success))
       throw new MetaError('invalid');
     if (setupToken !== undefined || plainSetupLink) {
-      if (!setupToken || text !== metaWelcome || replyTo !== undefined) throw new MetaError('invalid');
-      const { plain, buttons } = setupMessages(setupToken);
+      if (!setupToken || (text !== metaWelcome && text !== receiptInvite) || replyTo !== undefined)
+        throw new MetaError('invalid');
+      const { plain, buttons } = setupMessages(setupToken, text);
       // Instagram Web does not render button templates. A typed request for
       // a setup link goes straight to the same private URL in plain text.
       try {

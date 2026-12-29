@@ -296,6 +296,18 @@
   margin-top: 6px;
   flex-wrap: wrap;
 }
+.receipt .primary {
+  margin-top: 10px;
+}
+.receipt fieldset p {
+  margin: 16px 0 10px;
+  font-size: 14px;
+}
+.panel .more {
+  margin-top: 6px;
+  width: 100%;
+  color: var(--sub);
+}
 .content .danger,
 .content [role='alert'] {
   color: var(--alert);

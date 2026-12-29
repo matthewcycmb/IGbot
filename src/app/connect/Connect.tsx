@@ -12,14 +12,18 @@ type Profile = Details & {
   calendarAvailable: boolean;
   calendarConnected: boolean;
   receiptEmailAvailable: boolean;
+  receiptPending?: true;
   receipts: 'off' | 'pending' | 'enabled';
 };
-type Session = Profile | { state: 'pending'; code: string; tag: string } | { state: 'expired' | 'forgotten' };
+type Session =
+  | Profile
+  | { state: 'pending'; code: string; tag: string; receiptPending?: true }
+  | { state: 'expired' | 'forgotten' };
 type Screen = Session | { state: 'browser' | 'opening' | 'saved' | 'skipped' };
 type Request =
   | { action: 'begin'; token: string }
   | { action: 'status'; tag?: string }
-  | { action: 'sendReceiptCode'; tag: string; email: string }
+  | { action: 'saveReceiptEmail' | 'sendReceiptCode'; tag: string; email: string }
   | { action: 'verifyReceiptCode'; tag: string; email: string; code: string }
   | { action: 'disableReceipts'; tag: string }
   | { action: 'connectCalendar' | 'disconnectCalendar' | 'forget' | 'finish'; tag: string }
@@ -137,6 +141,10 @@ function Preferences({
   const [address, setAddress] = useState(profile.email ?? '');
   const [changed, setChanged] = useState(false);
   const [forget, setForget] = useState(false);
+  const [receiptStart, setReceiptStart] = useState(
+    profile.receiptPending === true && profile.receiptEmailAvailable && profile.receipts !== 'enabled',
+  );
+  const receiptFlow = receiptStart && profile.receiptEmailAvailable;
   const { tag, calendarConnected: connected } = profile;
   const sameEmail = address.trim() === profile.email;
   const verifying = sameEmail && profile.receipts === 'pending' && profile.receiptEmailAvailable;
@@ -165,7 +173,8 @@ function Preferences({
   }
   function submit(next: 'finish' | 'connectCalendar' | 'sendReceiptCode') {
     if (!form.current?.reportValidity()) return;
-    const details = changes(form.current);
+    // Never post blank values for fields omitted from the email-only screen.
+    const details = receiptFlow ? undefined : changes(form.current);
     const save: Request[] = details ? [{ action: 'save', tag, ...details }] : [];
     if (next === 'sendReceiptCode') {
       const email = emailField.current?.value.trim();
@@ -175,6 +184,7 @@ function Preferences({
         emailField.current?.setCustomValidity('');
         return;
       }
+      if (receiptFlow && email !== profile.email) save.push({ action: 'saveReceiptEmail', tag, email });
       setAddress(email);
       void run([...save, { action: next, tag, email }]);
       return;
@@ -198,6 +208,121 @@ function Preferences({
     input.value = '';
     void run([{ action: 'verifyReceiptCode', tag, email, code }]);
   }
+  const emailInput = (
+    <label>
+      Email{' '}
+      <input
+        ref={emailField}
+        name="email"
+        onChange={(e) => setAddress(e.currentTarget.value)}
+        type="email"
+        required={receiptFlow}
+        maxLength={254}
+        autoComplete="email"
+        autoCapitalize="none"
+        spellCheck={false}
+        placeholder="For confirmations"
+        defaultValue={profile.email}
+      />
+    </label>
+  );
+  const codeInput = (
+    <label className={s.pin}>
+      Email code
+      <input
+        ref={codeField}
+        type="text"
+        inputMode="numeric"
+        maxLength={6}
+        autoComplete="one-time-code"
+        placeholder="6 digits"
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            verify();
+          }
+        }}
+      />
+    </label>
+  );
+  if (receiptFlow && profile.receipts === 'enabled')
+    return (
+      <>
+        <h1 tabIndex={-1}>Email receipts are on</h1>
+        <p role="status">
+          <strong>{profile.email}</strong> is verified. I’ll automatically email receipts for supported
+          bookings.
+        </p>
+        <button
+          type="button"
+          className={s.primary}
+          disabled={busy}
+          onClick={() => void run([{ action: 'finish', tag }], 'saved')}
+        >
+          Done <Check />
+        </button>
+        <button type="button" className={s.more} disabled={busy} onClick={() => setReceiptStart(false)}>
+          Manage settings
+        </button>
+      </>
+    );
+  if (receiptFlow)
+    return (
+      <form
+        key="receipt"
+        ref={form}
+        autoComplete="on"
+        aria-busy={busy}
+        method="post"
+        className={s.receipt}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (verifying) verify();
+          else submit('sendReceiptCode');
+        }}
+      >
+        <Progress step={2} />
+        <h1 tabIndex={-1}>
+          {profile.receiptPending ? 'Get your receipt by email' : 'Email future receipts'}
+        </h1>
+        <p role="status">
+          {profile.receiptPending
+            ? 'Verify your email once. I’ll send this receipt and future booking receipts automatically.'
+            : 'This offer expired. Your receipt is still in your Instagram chat. Verify your email for future receipts.'}
+        </p>
+        <fieldset disabled={busy}>
+          {emailInput}
+          {verifying && (
+            <>
+              <p role="status">Check your inbox for a 6-digit code. It expires in 10 minutes.</p>
+              {codeInput}
+            </>
+          )}
+          <button type="submit" className={s.primary}>
+            {!verifying
+              ? 'Save email & send a code'
+              : profile.receiptPending
+                ? 'Verify & send my receipt'
+                : 'Verify for future receipts'}
+            <ArrowRight />
+          </button>
+          <div className={s.secondary}>
+            <button type="button" onClick={() => void run([{ action: 'finish', tag }], 'skipped')}>
+              Maybe later
+            </button>
+            {verifying ? (
+              <button type="button" className={s.text} onClick={() => submit('sendReceiptCode')}>
+                Send again
+              </button>
+            ) : sameEmail ? (
+              <button type="button" onClick={() => setReceiptStart(false)}>
+                Other settings
+              </button>
+            ) : null}
+          </div>
+        </fieldset>
+      </form>
+    );
   return (
     <form
       ref={form}
@@ -224,21 +349,7 @@ function Preferences({
             defaultValue={profile.name}
           />
         </label>
-        <label>
-          Email{' '}
-          <input
-            ref={emailField}
-            name="email"
-            onChange={(e) => setAddress(e.currentTarget.value)}
-            type="email"
-            maxLength={254}
-            autoComplete="email"
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder="For confirmations"
-            defaultValue={profile.email}
-          />
-        </label>
+        {emailInput}
         <label>
           Phone number{' '}
           <input
@@ -299,26 +410,11 @@ function Preferences({
             {verifying && (
               <>
                 <p role="status">
-                  Check {profile.email} for a code. Enter it here within 10 minutes to get future
-                  confirmations by email.
+                  Check {profile.email} for a code. Enter it here within 10 minutes to get{' '}
+                  {profile.receiptPending ? 'this receipt and future confirmations' : 'future confirmations'}{' '}
+                  by email.
                 </p>
-                <label className={s.pin}>
-                  Email code
-                  <input
-                    ref={codeField}
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    autoComplete="one-time-code"
-                    placeholder="6 digits"
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        verify();
-                      }
-                    }}
-                  />
-                </label>
+                {codeInput}
                 <button type="button" className={s.text} onClick={verify}>
                   Verify &amp; turn on receipts
                 </button>
@@ -332,7 +428,11 @@ function Preferences({
               (profile.receipts !== 'enabled' || !sameEmail) && (
                 <>
                   {profile.receipts !== 'enabled' && (
-                    <p>Want a copy of future booking confirmations? Verify the email above first.</p>
+                    <p>
+                      {profile.receiptPending
+                        ? 'Verify your email to get this receipt and future receipts automatically.'
+                        : 'Want a copy of future booking confirmations? Verify the email above first.'}
+                    </p>
                   )}
                   <button type="button" className={s.text} onClick={() => submit('sendReceiptCode')}>
                     Save &amp; send a code <ChevronRight />
@@ -536,8 +636,8 @@ export function Connect() {
         <>
           <h1 tabIndex={-1}>Set up Hugo</h1>
           <p>
-            Save your booking details here, or open this private link in Safari or Chrome to add Google
-            Calendar too.
+            Set up email receipts and booking details here, or open this private link in Safari or Chrome to
+            add Google Calendar too.
           </p>
           <button type="button" disabled={busy} className={s.primary} onClick={() => open(true)}>
             Continue here without Calendar
@@ -551,7 +651,7 @@ export function Connect() {
       {screen.state === 'pending' && (
         <>
           <Progress step={1} />
-          <h1 tabIndex={-1}>Link your chat</h1>
+          <h1 tabIndex={-1}>{screen.receiptPending ? 'Link your chat for receipts' : 'Link your chat'}</h1>
           <p>
             Paste and send this message to <strong>@hugothedog.co</strong> in your private Instagram chat.
             Then come back here.

@@ -77,10 +77,12 @@ export const hugoGuides: Record<string, Guide> = {
         <>
           Saving a booking email alone leaves receipts off. If you request a code, Resend receives your
           address and sends the code. Enter it on the setup page within ten minutes to turn on receipts for
-          future supported bookings and waitlist entries. Resend then handles delivery of the summary and
-          image to your verified address. To stop these emails, DM Hugo <strong>setup link</strong>, verify
-          your browser and choose <strong>Turn off email receipts</strong>. Changing your saved address also
-          turns them off. Businesses may send their own confirmations.
+          future supported bookings and waitlist entries. If Hugo offered to email the receipt in your chat,
+          verifying within 30 minutes of confirmation includes that receipt too. Resend handles delivery of
+          the summary and image to your verified address. To stop these emails, DM Hugo{' '}
+          <strong>manage my settings</strong>, verify your browser and choose{' '}
+          <strong>Turn off email receipts</strong>. Changing your saved address also turns them off.
+          Businesses may send their own confirmations.
         </>,
       ],
       [

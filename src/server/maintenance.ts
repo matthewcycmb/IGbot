@@ -12,7 +12,7 @@ export async function maintain() {
       UPDATE bot_booking_receipts SET
         photo=CASE WHEN photo IN ('pending','sending') THEN 'unavailable' ELSE photo END,
         mail=CASE WHEN mail IN ('pending','sending') THEN 'unavailable' ELSE mail END
-        WHERE created_at<=now()-interval '6 minutes' AND (photo IN ('pending','sending') OR mail IN ('pending','sending'));
+        WHERE coalesce(mail_released_at, created_at)<=now()-interval '6 minutes' AND (photo IN ('pending','sending') OR mail IN ('pending','sending'));
       DELETE FROM bot_meta_grants WHERE expires_at<=now();
       DELETE FROM bot_provider_calls WHERE started_at<now()-interval '26 hours';
     DELETE FROM bot_latency WHERE recorded_at<now()-interval '7 days';

@@ -340,3 +340,12 @@ CREATE TABLE IF NOT EXISTS bot_receipt_mail_limits (
   bucket text PRIMARY KEY, starts timestamptz NOT NULL, last_sent timestamptz NOT NULL, used integer NOT NULL
 );
 -- END HUGO RECEIPTS
+
+-- BEGIN HUGO RECEIPT INVITATIONS
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS receipt_setup_offered boolean NOT NULL DEFAULT false;
+ALTER TABLE bot_setup_sessions ADD COLUMN IF NOT EXISTS receipt_id text
+  REFERENCES bot_booking_receipts(id) ON DELETE SET NULL;
+ALTER TABLE bot_booking_receipts ADD COLUMN IF NOT EXISTS mail_released_at timestamptz;
+ALTER TABLE bot_booking_receipts ADD COLUMN IF NOT EXISTS invite_pending boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS booking_invite_pending ON bot_booking_receipts(created_at) WHERE invite_pending;
+-- END HUGO RECEIPT INVITATIONS

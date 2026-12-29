@@ -9,9 +9,11 @@ Someone who says hello in a new private chat sees **Set up Hugo** and **Maybe la
 
 ### Email receipts
 
-Saving an email for a booking leaves receipt delivery off. When **Email receipts** is available, choose **Save & send a code**. Enter the six digits from your email on the setup page within ten minutes and tap **Verify & turn on receipts**. Keep this email code out of Instagram. Only the browser pairing message goes in your private DM.
+Hugo sends the confirmation image in the private chat as soon as a supported booking or waitlist entry is confirmed. If email receipts are off, Hugo offers a private link after the first confirmation. Open it within ten minutes, pair your browser, and choose **Save email & send a code**. Enter the six digits from your email on the setup page within ten minutes. Keep this email code out of Instagram. Only the browser pairing message goes in your private DM.
 
-Hugo can then email a summary image for future supported bookings and waitlist entries after verification. DM Hugo **setup link**, pair your browser and select **Turn off email receipts** to opt out. Changing the saved email also turns off receipts. Verify the new address to resume. Existing bookings stay unchanged.
+Choose **Verify & send my receipt** to receive that receipt and future ones automatically. The original receipt is available for 30 minutes after confirmation. If you already have setup open, finish there. Ignoring the invitation keeps receipts in Instagram. Hugo won't keep prompting you on later bookings.
+
+A saved contact address alone leaves email receipts off. To change your preferences, ask Hugo to manage your settings, pair your browser and select **Turn off email receipts**. Changing the saved email turns off receipts until you verify the new address.
 
 ## Website sign-ins
 

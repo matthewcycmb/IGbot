@@ -266,6 +266,93 @@ test.describe('Private setup', () => {
     expect(calls.map((c) => c.action)).toEqual(['status', 'save', 'finish']);
   });
 
+  test('a receipt invitation pairs the chat and verifies only the email, leaving other settings alone', async ({
+    page,
+  }) => {
+    const email = 'lee@example.org';
+    const existing = {
+      ...ready,
+      name: 'Lee',
+      phone: '6045550123',
+      area: 'Coquitlam',
+      calendarConnected: true,
+      calendar: true,
+      receiptEmailAvailable: true,
+    };
+    let current = { ...existing, receiptPending: true };
+    const calls = await mock(page, ({ action, code }) => {
+      if (action === 'begin') return { ...pending, receiptPending: true };
+      if (action === 'saveReceiptEmail') current = { ...current, email };
+      if (action === 'sendReceiptCode') current = { ...current, receipts: 'pending' };
+      if (action === 'verifyReceiptCode') {
+        if (code !== '012345') return { error: 'That code didn’t work.' };
+        return { ...existing, email, receipts: 'enabled' };
+      }
+      if (action === 'finish') return finished;
+      return current;
+    });
+    await page.goto(start);
+    await expect(page.getByRole('heading', { name: 'Link your chat for receipts' })).toBeVisible();
+    await expect(page.locator('code')).toHaveText('link 012345');
+    await expect(page.locator('input')).toHaveCount(0);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect(page.getByRole('heading', { name: 'Get your receipt by email' })).toBeVisible();
+    await expect(page.getByText(/this receipt and future booking receipts automatically/)).toBeVisible();
+    await expect(page.locator('input')).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Save email & send a code' })).toBeInViewport();
+    await expect(page.locator('body')).not.toContainText(existing.phone);
+    const address = page.getByLabel('Email', { exact: true });
+    await address.fill(email);
+    await address.press('Enter');
+    const pin = page.getByLabel('Email code');
+    await expect(pin).toHaveAttribute('autocomplete', 'one-time-code');
+    expect(calls.slice(-2)).toEqual([
+      { action: 'saveReceiptEmail', tag, email },
+      { action: 'sendReceiptCode', tag, email },
+    ]);
+    await pin.fill('999999');
+    await pin.press('Enter');
+    await expect(page.getByRole('main').getByRole('alert')).toContainText('didn’t work');
+    await expect(pin).toHaveValue('');
+    await pin.fill('012345');
+    await page.getByRole('button', { name: 'Verify & send my receipt' }).click();
+    await expect(page.getByRole('heading', { name: 'Email receipts are on' })).toBeVisible();
+    await expect(page.getByRole('main')).not.toContainText(/sent|delivered/i);
+    await expect(page.getByRole('main')).toContainText(email);
+    await page.getByRole('button', { name: 'Done' }).click();
+    await expect(page.getByRole('main')).not.toContainText(email);
+    await expect(page.getByRole('link', { name: 'Back to Instagram' })).toBeVisible();
+    expect(calls.map((r) => r.action)).not.toContain('save');
+    expect(calls.at(-1)).toEqual({ action: 'finish', tag });
+    await fits(page);
+  });
+
+  test('an expiring receipt offer stops promising the current copy and can be skipped', async ({ page }) => {
+    const email = 'lee@example.org';
+    const calls = await mock(page, ({ action }) => {
+      if (action === 'finish') return finished;
+      return {
+        ...ready,
+        email,
+        receiptEmailAvailable: true,
+        ...(action === 'status' ? { receiptPending: true } : { receipts: 'pending' }),
+      };
+    });
+    await page.goto('/connect');
+    await expect(page.getByLabel('Email', { exact: true })).toHaveValue(email);
+    await page.getByRole('button', { name: 'Save email & send a code' }).click();
+    await expect(page.getByText(/offer expired/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Verify for future receipts' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Verify & send my receipt' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Maybe later' }).click();
+    await expect(page.getByRole('heading', { name: 'Setup closed' })).toBeVisible();
+    expect(calls).toEqual([
+      { action: 'status' },
+      { action: 'sendReceiptCode', email, tag },
+      { action: 'finish', tag },
+    ]);
+  });
+
   test('a confirmed calendar is opt-in and server state overrides callback text', async ({ page }) => {
     const calls = await mock(page, ({ action }) =>
       action === 'finish' ? finished : { ...ready, calendarConnected: true },
@@ -352,6 +439,44 @@ test.describe('Embedded Instagram browser', () => {
     expect(calls).toEqual([{ action: 'begin', token }]);
     await fits(page);
   });
+  test('receipt setup fits the Instagram browser and never silently subscribes anyone', async ({ page }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'finish' ? finished : { ...ready, receiptEmailAvailable: true, receiptPending: true },
+    );
+    await page.goto(start);
+    await page.getByRole('button', { name: 'Continue here without Calendar' }).click();
+    await expect(page.getByRole('button', { name: 'Save email & send a code' })).toBeInViewport();
+    await fits(page);
+    await page.getByRole('button', { name: 'Maybe later' }).click();
+    await expect(page.getByRole('heading', { name: 'Setup closed' })).toBeVisible();
+    expect(calls).toEqual([
+      { action: 'begin', token },
+      { action: 'finish', tag },
+    ]);
+  });
+});
+
+test('receipt offer on desktop keeps profile and calendar settings accessible', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const calls = await mock(page, () => ({
+    ...ready,
+    name: 'Lee',
+    email: 'lee@example.org',
+    calendarConnected: true,
+    calendar: true,
+    receiptEmailAvailable: true,
+    receiptPending: true,
+  }));
+  await page.goto('/connect');
+  await expect(page.getByRole('button', { name: 'Save email & send a code' })).toBeInViewport();
+  await expect(page.locator('input')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Other settings' }).click();
+  await expect(page.getByLabel('Name')).toHaveValue('Lee');
+  await expect(page.getByLabel('Email', { exact: true })).toHaveValue('lee@example.org');
+  await expect(page.getByRole('checkbox')).toBeChecked();
+  expect(calls).toEqual([{ action: 'status' }]);
+  await fits(page);
 });
 
 test('desktop dark mode still works when Calendar is unavailable', async ({ page }) => {

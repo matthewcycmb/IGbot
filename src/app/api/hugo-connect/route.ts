@@ -7,6 +7,7 @@ import {
   disconnectLink,
   type Attempt,
 } from '../../../server/personal-calendar';
+import { hasReceiptOffer, releaseReceipt, deliverConfirmation } from '../../../server/booking-receipts';
 import { transaction } from '../../../server/db';
 import {
   browserCode,
@@ -33,6 +34,7 @@ const receiptFields = { tag: secret, email: z.email().max(254) };
 const commands = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('begin'), token: secret }),
   z.strictObject({ action: z.literal('status'), tag: secret.optional() }),
+  z.strictObject({ action: z.literal('saveReceiptEmail'), ...receiptFields }),
   z.strictObject({ action: z.literal('sendReceiptCode'), ...receiptFields }),
   z.strictObject({
     action: z.literal('verifyReceiptCode'),
@@ -89,18 +91,30 @@ const tag = (key: string) => mac('setup-tab', key);
 async function begin(raw: string) {
   const id = token(),
     key = mac('setup-session', id);
-  const ok = await transaction(
-    async (c) =>
-      (
-        await c.query(
-          `UPDATE bot_setup_sessions s SET invite_key=NULL,browser_key=$1
+  const ok = await transaction(async (c) => {
+    const linked = (
+      await c.query(
+        `UPDATE bot_setup_sessions s SET invite_key=NULL,browser_key=$1
  FROM threads t WHERE s.invite_key=$2 AND s.expires_at>clock_timestamp() AND s.chat_id=t.id AND
  NOT t.stopped AND NOT t.muted AND t.bot_approved AND NOT t.is_group AND t.id LIKE 'meta:%'`,
-          [key, mac('setup-link', raw)],
-        )
-      ).rowCount,
+        [key, mac('setup-link', raw)],
+      )
+    ).rowCount;
+    return linked ? await pairing(c, key, id) : send(expired);
+  });
+  return ok;
+}
+async function pairing(c: PoolClient, key: string, id?: string) {
+  return send(
+    {
+      state: 'pending',
+      code: browserCode(key),
+      tag: tag(key),
+      receiptPending: (await hasReceiptOffer(c, key)) || undefined,
+    },
+    200,
+    id,
   );
-  return ok ? send({ state: 'pending', code: browserCode(key), tag: tag(key) }, 200, id) : send(expired);
 }
 type Session = { actor_key: string; verified: boolean; link_attempt: Buffer | null };
 async function session(c: PoolClient, key: string): Promise<Session | undefined> {
@@ -130,6 +144,7 @@ async function ready(c: PoolClient, key: string, p?: Preferences) {
     calendar: !!p?.calendar,
     calendarConnected: !!p?.connection,
     calendarAvailable: calendarAvailable(),
+    receiptPending: (available && receipts !== 'enabled' && (await hasReceiptOffer(c, key))) || undefined,
     receiptEmailAvailable: available,
     receipts,
   });
@@ -289,21 +304,33 @@ export async function POST(req: Request) {
     }
     if (body.action === 'forget' || body.action === 'disconnectCalendar')
       return await remove(key, body.action === 'forget');
-    return await transaction(async (c) => {
+    let receiptId: string | undefined;
+    const result = await transaction(async (c) => {
       const s = await session(c, key);
       if (!s) return send(expired);
       if (body.action === 'finish') {
         await c.query('DELETE FROM bot_setup_sessions WHERE browser_key=$1', [key]);
         return send(expired, 200, '');
       }
-      if (!s.verified)
-        return body.action === 'status'
-          ? send({ state: 'pending', code: browserCode(key), tag: tag(key) })
-          : send(invalid, 403);
+      if (!s.verified) return body.action === 'status' ? await pairing(c, key) : send(invalid, 403);
       const actor = s.actor_key;
       const profile = await readPreferences(c, actor);
       if (body.action === 'status') return ready(c, key, profile);
+      if (body.action === 'saveReceiptEmail') {
+        if (!receiptEmailAvailable() || !validFormValue('email', body.email)) return send(invalid, 400);
+        if (profile?.email === body.email) return ready(c, key, profile);
+        return ready(
+          c,
+          key,
+          await savePreferences(c, actor, { ...profile, email: body.email, emailReceiptOptIn: undefined }),
+        );
+      }
       if (body.action === 'disableReceipts') {
+        await c.query('UPDATE bot_setup_sessions SET receipt_id=NULL WHERE browser_key=$1', [key]);
+        await c.query(
+          'UPDATE threads SET receipt_setup_offered=true WHERE id=(SELECT chat_id FROM bot_setup_sessions WHERE browser_key=$1)',
+          [key],
+        );
         if (!profile) return ready(c, key);
         return ready(c, key, await savePreferences(c, actor, { ...profile, emailReceiptOptIn: undefined }));
       }
@@ -315,14 +342,12 @@ export async function POST(req: Request) {
           !(await consumeReceiptCode(c, key, profile, body.code))
         )
           return send({ error: 'That code didn’t work. Check your email or request a new code.' }, 400);
-        return ready(
-          c,
-          key,
-          await savePreferences(c, actor, {
-            ...profile,
-            emailReceiptOptIn: { address: body.email, verifiedAt: new Date().toISOString() },
-          }),
-        );
+        const updated = await savePreferences(c, actor, {
+          ...profile,
+          emailReceiptOptIn: { address: body.email, verifiedAt: new Date().toISOString() },
+        });
+        receiptId = await releaseReceipt(c, key, actor);
+        return ready(c, key, updated);
       }
       if (body.action !== 'save') return send(unavailable, 503);
       // A tab opened before email was supported may still be in use. Only
@@ -356,6 +381,10 @@ export async function POST(req: Request) {
         }),
       );
     });
+    // Commit verification and the one-shot email claim before network I/O.
+    // The existing recovery worker can complete a pending job after a restart.
+    if (receiptId) await deliverConfirmation(receiptId);
+    return result;
   } catch {
     return send(unavailable, 503);
   }

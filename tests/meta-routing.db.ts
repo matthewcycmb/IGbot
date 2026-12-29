@@ -315,6 +315,10 @@ describe('official private inbox and Unipile groups', () => {
     assert.equal(await deliverNext(api), false);
     assert.equal(graphSends.length, before);
     assert.equal(seen.length, modelCalls);
+    const intro = await chat('intro', 'hugo how do i get started?');
+    assert.match(intro.text, /verify your email for automatic receipts/i);
+    assert.match(intro.text, /https:\/\/bot\.example\/connect#[\w-]{43}/);
+    assert.equal(seen.length, modelCalls);
     const plain = await chat('another', 'setup link');
     assert.match(plain.text, /https:\/\/bot\.example\/connect#[\w-]{43}/);
     assert.ok(!plain.text.includes(link));

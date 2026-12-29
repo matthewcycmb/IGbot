@@ -60,12 +60,22 @@ export function browserCode(browserKey: string) {
   const bytes = Buffer.from(mac('setup-code', browserKey), 'base64url');
   return String(bytes.readUIntBE(0, 6) % 1000000).padStart(6, '0');
 }
+// Recognize a request for the feature without requiring a magic phrase.
+const wantsReceipts =
+  /^(?:(?:hey )?hugo[, ]+)?(?:(?:can|could|would) (?:you|u) )?(?:email (?:me )?(?:my )?(?:booking )?receipts|send (?:me )?(?:my )?(?:booking )?receipts (?:by|via|to my) email|(?:enable|turn on|set up) (?:automatic )?email receipts)(?: automatically)?(?: please)?$/i;
+
+const getStarted = /^(?:how (?:do|can) i get started|let[’']?s get started)(?: with (?:you|hugo))?$/i;
 export function isSetupRequest(text: string) {
-  return /^(?:set\s*up(?: hugo)?|(?:hugo )?setup link|connect (?:my )?(?:apps|calendar|google calendar)|(?:manage|update|edit|change) (?:my )?(?:profile|settings|booking details|contact details))$/i.test(
-    text
-      .trim()
-      .replace(/[.!?]+$/, '')
-      .trim(),
+  const command = text
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .trim();
+  return (
+    wantsReceipts.test(command) ||
+    getStarted.test(command) ||
+    /^(?:set\s*up(?: hugo)?|(?:hugo )?setup link|connect (?:my )?(?:apps|calendar|google calendar)|(?:manage|update|edit|change) (?:my )?(?:profile|settings|booking details|contact details))$/i.test(
+      command,
+    )
   );
 }
 export async function setupTurn(
@@ -112,27 +122,47 @@ export async function setupTurn(
     };
   }
   if (/^maybe later$/i.test(command)) {
-    if (
-      (
-        await c.query(
-          'DELETE FROM bot_setup_sessions WHERE actor_key=$1 AND NOT verified AND expires_at>now()',
-          [actor],
-        )
-      ).rowCount
-    )
-      return { text: 'All good. You can say “set up Hugo” anytime.' };
+    const {
+      rows: [dismissed],
+    } = await c.query(
+      `DELETE FROM bot_setup_sessions WHERE actor_key=$1 AND chat_id=$2 AND NOT verified
+       AND expires_at>now() RETURNING receipt_id`,
+      [actor, t.id],
+    );
+    if (dismissed?.receipt_id) {
+      await c.query('UPDATE threads SET receipt_setup_offered=true WHERE id=$1', [t.id]);
+      await c.query('UPDATE bot_booking_receipts SET invite_pending=false WHERE id=$1 AND chat_id=$2', [
+        dismissed.receipt_id,
+        t.id,
+      ]);
+    }
+    if (dismissed) return { text: 'All good. You can say “set up Hugo” anytime.' };
     return;
   }
   if (!explicit && t.setup_offered) return;
   if (!(await admit())) return;
+  const setupToken = await createSetupInvite(c, t.id, actor);
+  return {
+    text: metaWelcome,
+    setupToken,
+    plainSetupLink: /link$/i.test(command) || wantsReceipts.test(command) || getStarted.test(command),
+    omitQuote: true,
+  };
+}
+
+// A link is a single-use invitation. It cannot read a profile until the
+// original sender pairs this browser in their private conversation.
+export async function createSetupInvite(c: PoolClient, chat: string, actor: string, receiptId?: string) {
   const setupToken = token();
-  await c.query('UPDATE threads SET setup_offered=true WHERE id=$1', [t.id]);
+  await c.query('UPDATE threads SET setup_offered=true WHERE id=$1', [chat]);
   await c.query(
-    `INSERT INTO bot_setup_sessions(actor_key, chat_id, invite_key, expires_at)
-    VALUES($1,$2,$3,now()+interval '10 minutes') ON CONFLICT(actor_key) DO UPDATE SET
-    chat_id=excluded.chat_id,invite_key=excluded.invite_key,expires_at=excluded.expires_at,
-    browser_key=NULL,verified=false,attempts=0,link_attempt=NULL`,
-    [actor, t.id, mac('setup-link', setupToken)],
+    `INSERT INTO bot_setup_sessions AS old(actor_key,chat_id,invite_key,expires_at,receipt_id)
+     VALUES ($1,$2,$3,clock_timestamp()+interval '10 minutes',$4)
+     ON CONFLICT(actor_key) DO UPDATE SET
+      chat_id=excluded.chat_id,invite_key=excluded.invite_key,expires_at=excluded.expires_at,
+      receipt_id=coalesce(excluded.receipt_id, CASE WHEN old.chat_id=excluded.chat_id THEN old.receipt_id END),
+      browser_key=NULL,verified=false,attempts=0,link_attempt=NULL`,
+    [actor, chat, mac('setup-link', setupToken), receiptId ?? null],
   );
-  return { text: metaWelcome, setupToken, plainSetupLink: /link$/i.test(command), omitQuote: true };
+  return setupToken;
 }

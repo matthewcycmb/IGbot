@@ -7,6 +7,7 @@ import {
   metaFields,
   metaRoutes,
   metaWelcome,
+  receiptInvite,
   type MetaRoute,
 } from '../src/server/meta-client';
 
@@ -270,6 +271,7 @@ const badTemplate = () => Response.json({ error: { code: 100, error_subcode: 201
 test('only a trusted setup delivery can show the two Instagram buttons', async (t) => {
   process.env.APP_ORIGIN = setupOrigin + '/';
   process.env.META_LOGIN = 'unified';
+  assert.match(metaWelcome, /verify your email for automatic receipts/i);
   const { client, calls, routes } = fixture(t, receipt, receipt, receipt);
   assert.deepEqual(await client.send(peer, metaWelcome, undefined, active, setupToken), {
     id: receipt.message_id,
@@ -300,6 +302,50 @@ test('only a trusted setup delivery can show the two Instagram buttons', async (
   assert(plain.message.text.endsWith('\n' + setupLink));
   assert.deepEqual(routes, Array(3).fill(metaRoutes.send));
 });
+test('a verified booking can offer email receipts with a private setup button or a metered plain link', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const row = { ...outgoing };
+  const copied = { ...incoming, message: setupLink };
+  const { client, calls, routes } = fixture(
+    t,
+    badTemplate(),
+    receipt,
+    idRow,
+    { id: chatId, messages: { data: [row, copied] } },
+    new Error('uncertain'),
+  );
+  assert.deepEqual(await client.send(peer, receiptInvite, undefined, active, setupToken), {
+    id: receipt.message_id,
+  });
+  assert.deepEqual(routes, [metaRoutes.send, metaRoutes.send]);
+  const card = await calls[0].json();
+  assert.deepEqual(card, {
+    recipient: { id: peer },
+    message: {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text: receiptInvite,
+          buttons: [
+            { type: 'web_url', title: 'Email receipts', url: setupLink },
+            { type: 'postback', title: 'Maybe later', payload: 'HUGO_SETUP_LATER' },
+          ],
+        },
+      },
+    },
+  });
+  const fallback = await calls[1].json();
+  assert.equal(fallback.recipient.id, peer);
+  row.message = fallback.message.text;
+  assert(row.message.startsWith(receiptInvite));
+  assert(row.message.endsWith('\n' + setupLink));
+  const history = await client.history(peer);
+  assert.equal(history.at(-1)?.text, receiptInvite);
+  assert(!JSON.stringify(history).includes(setupToken));
+  await assert.rejects(client.send(peer, receiptInvite, undefined, active, setupToken), error('unavailable'));
+  assert.equal(routes.filter((r) => r === metaRoutes.send).length, 3);
+});
 test('rejects malformed setup links, untrusted text and quoted templates before Graph admission', async (t) => {
   const { client, routes } = fixture(t);
   for (const site of [
@@ -321,6 +367,12 @@ test('rejects malformed setup links, untrusted text and quoted templates before 
   }
   await assert.rejects(client.send(peer, 'model text', undefined, active, setupToken), error('invalid'));
   await assert.rejects(client.send(peer, metaWelcome, 'mid', active, setupToken), error('invalid'));
+  await assert.rejects(client.send(peer, receiptInvite, 'mid', active, setupToken), error('invalid'));
+  await assert.rejects(
+    client.send(peer, receiptInvite + '!', undefined, active, setupToken),
+    error('invalid'),
+  );
+  await assert.rejects(client.send(peer, receiptInvite, undefined, active, 'short'), error('invalid'));
   await assert.rejects(client.send(peer, metaWelcome, undefined, active, undefined, true), error('invalid'));
   assert.equal(routes.length, 0);
 });
