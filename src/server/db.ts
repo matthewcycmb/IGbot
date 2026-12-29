@@ -76,6 +76,7 @@ export type Thread = {
   is_group: boolean;
   selected: boolean;
   bot_approved?: boolean;
+  setup_offered?: boolean;
   direct_peer?: string | null;
   meta_recipient?: Buffer | null;
   muted: boolean;
@@ -189,7 +190,10 @@ export async function configureDirectMessages(c: PoolClient) {
   }
 }
 export async function clearData(c: PoolClient) {
-  if (scope() === 'bot') await c.query('DELETE FROM bot_enforcement; DELETE FROM bot_meta_grants');
+  if (scope() === 'bot')
+    await c.query(
+      'DELETE FROM bot_enforcement; DELETE FROM bot_meta_grants; DELETE FROM bot_customer_profiles',
+    );
   await c.query(
     'DELETE FROM auth_attempt; DELETE FROM events; DELETE FROM threads; DELETE FROM sync_cursor; DELETE FROM organizer; INSERT INTO organizer(singleton) VALUES(true)',
   );
@@ -204,7 +208,10 @@ export async function retainStops(c: PoolClient) {
   for (const { chat_id } of stops.rows) await mute(c, chat_id, true);
 }
 export async function mute(c: PoolClient, id: string, stopped = false) {
-  if (scope() === 'bot') await c.query('DELETE FROM chat_tasks WHERE chat_id=$1', [id]);
+  if (scope() === 'bot') {
+    await c.query('DELETE FROM bot_setup_sessions WHERE chat_id=$1', [id]);
+    await c.query('DELETE FROM chat_tasks WHERE chat_id=$1', [id]);
+  }
   if (scope() === 'bot')
     await c.query("DELETE FROM bot_actions WHERE chat_id=$1 AND state IN ('draft','ready','quoted')", [id]);
   await c.query(

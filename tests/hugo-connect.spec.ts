@@ -1,0 +1,213 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const token = 'T'.repeat(43);
+const start = '/connect#' + token;
+const tag = 'x'.repeat(43);
+const pending = { state: 'pending', code: '012345', tag };
+const ready = {
+  state: 'ready',
+  tag,
+  name: '',
+  phone: '',
+  area: '',
+  calendar: false,
+  calendarAvailable: true,
+  calendarConnected: false,
+};
+const finished = { state: 'expired' };
+type Body = { action: string; [name: string]: unknown };
+
+async function mock(page: Page, reply: (body: Body) => object) {
+  const calls: Body[] = [];
+  await page.route('https://**', (route) => route.abort());
+  await page.route('**/api/hugo-connect', async (route) => {
+    const req = route.request();
+    expect(req.method()).toBe('POST');
+    expect(req.headers()['content-type']).toBe('application/json');
+    expect(req.headers().origin).toBe(new URL(req.url()).origin);
+    expect(req.url()).not.toContain(token);
+    const body = req.postDataJSON();
+    calls.push(body);
+    const json = reply(body);
+    await route.fulfill({ json, status: 'error' in json ? 400 : 200 });
+  });
+  return calls;
+}
+
+async function fits(page: Page) {
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+}
+
+test.describe('Private setup', () => {
+  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true });
+
+  test('phone pairs the chat, resumes on return, then saves and ends the private session', async ({
+    page,
+  }) => {
+    let verified = false;
+    const calls = await mock(page, ({ action }) =>
+      !verified ? pending : action === 'finish' ? finished : ready,
+    );
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (value: string) => {
+            document.body.dataset.copied = value;
+          },
+        },
+      });
+    });
+    await page.goto(start);
+    await expect(page.locator('code')).toHaveText('link 012345');
+    await expect(page).toHaveURL(/\/connect$/);
+    await fits(page);
+    await expect(page.getByRole('link', { name: 'Open Instagram' })).toHaveAttribute(
+      'href',
+      'https://ig.me/m/hugothedog.co',
+    );
+    await page.getByRole('button', { name: 'Copy' }).click();
+    await expect(page.locator('body')).toHaveAttribute('data-copied', 'link 012345');
+    verified = true;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.getByLabel('Name').fill('  Lee  ');
+    await page.getByLabel('Phone number').fill('6045550199');
+    await page.getByLabel('City or neighbourhood').fill('Coquitlam');
+    await fits(page);
+    await page.getByRole('button', { name: 'Save and finish' }).click();
+    await expect(page.getByRole('heading', { name: 'You’re all set!' })).toBeVisible();
+    expect(calls[0]).toEqual({ action: 'begin', token });
+    expect(calls.slice(-3)).toEqual([
+      { action: 'status', tag },
+      { action: 'save', tag, name: 'Lee', phone: '6045550199', area: 'Coquitlam', calendar: false },
+      { action: 'finish', tag },
+    ]);
+    await expect(page.locator('input')).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Back to Instagram' })).toBeVisible();
+    await expect(page.locator('body')).not.toContainText('6045550199');
+  });
+
+  test('stale or forwarded link cannot display a previously saved profile', async ({ page }) => {
+    const calls = await mock(page, ({ action }) => (action === 'status' ? pending : finished));
+    await page.goto('/connect#bad');
+    await expect(page.getByRole('heading', { name: 'Get a fresh link' })).toBeVisible();
+    expect(calls).toHaveLength(0);
+    await page.goto('/connect?mock=expired#' + token);
+    await expect(page.getByRole('heading', { name: 'Get a fresh link' })).toBeVisible();
+    await expect(page).toHaveURL(/\/connect$/);
+    await expect(page.locator('input')).toHaveCount(0);
+    expect(calls).toEqual([{ action: 'begin', token }]);
+  });
+
+  test('a failed save keeps edits, and pressing Enter never starts Google sign-in', async ({ page }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'save' ? { error: 'Check your number.' } : ready,
+    );
+    await page.goto('/connect');
+    await page.getByLabel('Phone number').fill('555');
+    await page.getByLabel('Phone number').press('Enter');
+    await expect(page.getByRole('main').getByRole('alert')).toHaveText('Check your number.');
+    await expect(page.getByLabel('Phone number')).toHaveValue('555');
+    expect(calls.map((c) => c.action)).toEqual(['status', 'save']);
+  });
+
+  test('a confirmed calendar is opt-in and server state overrides callback text', async ({ page }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'finish' ? finished : { ...ready, calendarConnected: true },
+    );
+    await page.goto('/connect?calendar=connected');
+    await expect(page).toHaveURL(/\/connect$/);
+    const consent = page.getByRole('checkbox', { name: 'Add confirmed haircuts automatically' });
+    await expect(consent).not.toBeChecked();
+    await consent.check();
+    await page.getByRole('button', { name: 'Save and finish' }).click();
+    await expect(page.getByRole('heading', { name: 'You’re all set!' })).toBeVisible();
+    expect(calls[1]).toMatchObject({ action: 'save', tag, calendar: true });
+  });
+
+  test('calendar sign-in follows an explicit action and uses a verified provider link', async ({ page }) => {
+    const url = 'https://connect.composio.dev/link/ln_test';
+    const calls = await mock(page, ({ action }) => (action === 'connectCalendar' ? { url } : ready));
+    await page.route(url, (route) => route.fulfill({ contentType: 'text/html', body: 'Calendar consent' }));
+    await page.goto('/connect');
+    await page.getByRole('button', { name: 'Connect Google Calendar' }).click();
+    await expect(page).toHaveURL(url);
+    expect(calls).toEqual([{ action: 'status' }, { action: 'connectCalendar', tag }]);
+  });
+
+  test('a stale tab clears the form if its session has changed', async ({ page }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'status' ? { ...ready, name: 'Lee' } : finished,
+    );
+    await page.goto('/connect');
+    await page.getByLabel('Name').fill('Lee Wilson');
+    await page.getByRole('button', { name: 'Save and finish' }).click();
+    await expect(page.getByRole('heading', { name: 'Get a fresh link' })).toBeVisible();
+    await expect(page.locator('input')).toHaveCount(0);
+    expect(calls.at(-1)).toMatchObject({ action: 'save', tag });
+  });
+
+  test('a forged callback never enables calendar access and unknown redirects never open', async ({
+    page,
+  }) => {
+    await mock(page, ({ action }) =>
+      action === 'connectCalendar' ? { url: 'https://connect.composio.dev.bad.example/link/ln_fake' } : ready,
+    );
+    await page.goto('/connect?calendar=connected');
+    await page.getByRole('button', { name: 'Connect Google Calendar' }).click();
+    await expect(page.getByRole('main').getByRole('alert')).toContainText('couldn’t verify');
+    await expect(page.getByRole('checkbox')).toHaveCount(0);
+    await expect(page).toHaveURL(/\/connect$/);
+  });
+
+  test('calendar disconnect and forgetting saved details are separate, intentional actions', async ({
+    page,
+  }) => {
+    const calls = await mock(page, ({ action }) =>
+      action === 'forget'
+        ? { state: 'forgotten' }
+        : { ...ready, name: 'Lee', calendarConnected: action === 'status' },
+    );
+    await page.goto('/connect');
+    await page.getByRole('button', { name: 'Disconnect calendar' }).click();
+    await expect(page.getByRole('button', { name: 'Connect Google Calendar' })).toBeVisible();
+    await page.getByRole('button', { name: 'Forget my details' }).click();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    expect(calls.map((c) => c.action)).toEqual(['status', 'disconnectCalendar']);
+    await page.getByRole('button', { name: 'Forget my details' }).click();
+    await page.getByRole('button', { name: 'Remove my setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Setup removed' })).toBeVisible();
+    expect(calls.at(-1)).toEqual({ action: 'forget', tag });
+  });
+});
+
+test.describe('Embedded Instagram browser', () => {
+  test.use({ userAgent: 'Mozilla/5.0 (iPhone) Instagram 380.0', viewport: { width: 320, height: 640 } });
+  test('offers a full-browser handoff before consuming the token, and allows skipping Calendar', async ({
+    page,
+  }) => {
+    const calls = await mock(page, () => ready);
+    await page.goto(start);
+    await expect(page.getByRole('button', { name: 'Copy setup link' })).toBeVisible();
+    expect(calls).toHaveLength(0);
+    await fits(page);
+    await page.getByRole('button', { name: 'Continue here without Calendar' }).click();
+    await expect(page.getByRole('heading', { name: 'Make Hugo yours' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Connect Google Calendar' })).toHaveCount(0);
+    expect(calls).toEqual([{ action: 'begin', token }]);
+    await fits(page);
+  });
+});
+
+test('desktop dark mode still works when Calendar is unavailable', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const calls = await mock(page, ({ action }) =>
+    action === 'finish' ? finished : { ...ready, calendarAvailable: false },
+  );
+  await page.goto('/connect');
+  await expect(page.getByText(/Calendar setup is unavailable/)).toBeVisible();
+  await fits(page);
+  await page.getByRole('button', { name: 'Close setup' }).click();
+  await expect(page.getByRole('heading', { name: 'Setup closed' })).toBeVisible();
+  expect(calls).toEqual([{ action: 'status' }, { action: 'finish', tag }]);
+});

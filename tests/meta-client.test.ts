@@ -6,6 +6,7 @@ import {
   fitsMetaText,
   metaFields,
   metaRoutes,
+  metaWelcome,
   type MetaRoute,
 } from '../src/server/meta-client';
 
@@ -260,6 +261,131 @@ test('send uses the exact IGSID, optional top-level reply and a matching respons
   for (let i = 0; i < 2; i++)
     await assert.rejects(client.send(peer, 'hi', undefined, active), error('unavailable'));
   assert.deepEqual(routes, Array(4).fill(metaRoutes.send));
+});
+const setupToken = 'a'.repeat(42) + 'w';
+const setupOrigin = 'https://hugo.example';
+const setupLink = setupOrigin + '/connect#' + setupToken;
+const badTemplate = () => Response.json({ error: { code: 100, error_subcode: 2018397 } }, { status: 400 });
+
+test('only a trusted setup delivery can show the two Instagram buttons', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin + '/';
+  process.env.META_LOGIN = 'unified';
+  const { client, calls, routes } = fixture(t, receipt, receipt, receipt);
+  assert.deepEqual(await client.send(peer, metaWelcome, undefined, active, setupToken), {
+    id: receipt.message_id,
+  });
+  assert.equal(calls[0].url, 'https://graph.facebook.com/v27.0/' + account + '/messages');
+  assert.deepEqual(await calls[0].json(), {
+    recipient: { id: peer },
+    message: {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text: metaWelcome,
+          buttons: [
+            { type: 'web_url', title: 'Set up Hugo', url: setupLink },
+            { type: 'postback', title: 'Maybe later', payload: 'HUGO_SETUP_LATER' },
+          ],
+        },
+      },
+    },
+  });
+  await client.send(peer, metaWelcome, undefined, active);
+  assert.deepEqual(await calls[1].json(), { recipient: { id: peer }, message: { text: metaWelcome } });
+  await client.send(peer, metaWelcome, undefined, active, setupToken, true);
+  const plain = await calls[2].json();
+  assert.equal(plain.recipient.id, peer);
+  assert.deepEqual(Object.keys(plain.message), ['text']);
+  assert(plain.message.text.endsWith('\n' + setupLink));
+  assert.deepEqual(routes, Array(3).fill(metaRoutes.send));
+});
+test('rejects malformed setup links, untrusted text and quoted templates before Graph admission', async (t) => {
+  const { client, routes } = fixture(t);
+  for (const site of [
+    'http://hugo.example',
+    setupOrigin + '?',
+    setupOrigin + '/other',
+    'https://user@hugo.example',
+    'invalid',
+  ]) {
+    process.env.APP_ORIGIN = site;
+    await assert.rejects(
+      client.send(peer, metaWelcome, undefined, active, setupToken),
+      error('configuration'),
+    );
+  }
+  process.env.APP_ORIGIN = setupOrigin;
+  for (const unsafe of ['', 'short', setupToken + 'a', 'x'.repeat(42) + '?', setupToken + '\n']) {
+    await assert.rejects(client.send(peer, metaWelcome, undefined, active, unsafe), error('invalid'));
+  }
+  await assert.rejects(client.send(peer, 'model text', undefined, active, setupToken), error('invalid'));
+  await assert.rejects(client.send(peer, metaWelcome, 'mid', active, setupToken), error('invalid'));
+  await assert.rejects(client.send(peer, metaWelcome, undefined, active, undefined, true), error('invalid'));
+  assert.equal(routes.length, 0);
+});
+test('recovering the plain setup link does not copy its token into chat memory', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const row = { ...outgoing };
+  const { client, calls } = fixture(t, receipt, idRow, { id: chatId, messages: { data: [row] } });
+  await client.send(peer, metaWelcome, undefined, active, setupToken, true);
+  row.message = (await calls[0].json()).message.text;
+  assert(row.message.includes(setupToken));
+  const items = await client.history(peer);
+  assert.equal(items[0].text, metaWelcome);
+  assert(!JSON.stringify(items).includes(setupToken));
+});
+test('an explicit rejected button payload gets one metered plain fallback and the 24h check runs again', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const { client, calls, routes } = fixture(t, badTemplate(), receipt, badTemplate(), badTemplate());
+  assert.deepEqual(await client.send(peer, metaWelcome, undefined, active, setupToken), {
+    id: receipt.message_id,
+  });
+  assert.equal((await calls[0].json()).message.attachment.type, 'template');
+  const other = await calls[1].json();
+  assert.equal(other.recipient.id, peer);
+  assert(other.message.text.includes(metaWelcome));
+  assert(other.message.text.endsWith('\n' + setupLink));
+  await assert.rejects(client.send(peer, metaWelcome, undefined, active, setupToken), error('invalid'));
+  assert.deepEqual(routes, Array(4).fill(metaRoutes.send));
+
+  const start = new Date();
+  let dispatches = 0;
+  let now = +start;
+  t.mock.method(Date, 'now', () => now);
+  const expiring = new MetaClient(async (_route, dispatch) => {
+    if (++dispatches === 1) return badTemplate();
+    now += 86400000;
+    return dispatch();
+  });
+  await assert.rejects(expiring.send(peer, metaWelcome, undefined, start, setupToken), error('window'));
+  assert.equal(dispatches, 2);
+  assert.equal(calls.length, 4);
+});
+test('no template retry on an ambiguous receipt, a policy, auth, rate or generic error', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const rejected = (code: number, subcode?: number, status = 400) =>
+    Response.json({ error: { code, error_subcode: subcode } }, { status });
+  const examples = [
+    new Error('network'),
+    new Response('not json'),
+    { ...receipt, recipient_id: '222' },
+    rejected(100),
+    rejected(100, 2534037),
+    rejected(100, 2534029),
+    rejected(368),
+    rejected(190),
+    rejected(613),
+    rejected(100, 2018397, 503),
+    rejected(100, 2018397, 429),
+    Response.json({ error: { code: 100, error_subcode: 2018397, is_transient: true } }, { status: 400 }),
+    Response.json({ ...receipt, error: { code: 100, error_subcode: 2018397 } }, { status: 400 }),
+  ];
+  const { client, calls } = fixture(t, ...examples);
+  for (const _ of examples)
+    await assert.rejects(client.send(peer, metaWelcome, undefined, active, setupToken), MetaError);
+  assert.equal(calls.length, examples.length);
+  for (const request of calls) assert.equal((await request.json()).message.attachment.type, 'template');
 });
 test('rejects out-of-window, self, malformed and oversized sends before dispatch including delays', async (t) => {
   const { client, calls, routes } = fixture(t);

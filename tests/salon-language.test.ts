@@ -6,7 +6,7 @@ import { haircutRequest, parseSalonTurn } from '../src/server/salon-language';
 const now = '2026-12-29T02:00:00Z';
 const zone = 'America/Vancouver';
 const window = { from: '2026-12-29T19:00:00.000Z', until: '2026-12-30T00:00:00.000Z' };
-function reply(text: string, expect?: 'area' | 'preference' | 'contact') {
+function reply(text: string, expect?: 'area' | 'preference' | 'contact' | 'confirm') {
   return parseSalonTurn(text, now, zone, expect ? { expect, window } : {});
 }
 
@@ -31,6 +31,7 @@ test('the haircut route requires a direct request for one booking', () => {
     'book a haircut via salon.example.org',
     'book a haircut then book a haircut for him too',
     'book a haircut for two',
+    'book a haircut and a massage tomorrow afternoon',
     'book a table after my haircut',
     'book a taxi to my barber',
     'book a haircut for my dog',
@@ -42,7 +43,46 @@ test('the haircut route requires a direct request for one booking', () => {
     assert(!haircutRequest(s), s);
 });
 
+test('only a direct yes to a quoted offer can release saved booking details', () => {
+  for (const text of ['yea', 'YES!', 'yup', 'Hugo, book it', 'works for me', 'yeah sounds good']) {
+    assert.deepEqual(reply(text, 'confirm'), { confirm: true }, text);
+    for (const expect of ['area', 'preference', 'contact'] as const)
+      assert(!reply(text, expect).confirm, text);
+  }
+  for (const text of [
+    'yes?',
+    'yea but later',
+    'yes if it’s $25',
+    'yes, wait',
+    'she said yes',
+    'yea, use a different number',
+    'yes and book another',
+    'yes, 4pm instead',
+    'not yet',
+    'change it to yes',
+    '👍',
+  ])
+    assert(!reply(text, 'confirm').confirm, text);
+  assert.deepEqual(reply("yea, don't add it to my calendar", 'confirm'), {
+    confirm: true,
+    addCalendar: false,
+  });
+  assert.deepEqual(reply('yes and add it to my calendar', 'confirm'), { confirm: true, addCalendar: true });
+  for (const text of ['nah thanks', 'no thanks', 'maybe later', 'nope', 'cancel'])
+    assert.deepEqual(reply(text, 'confirm'), { cancel: true }, text);
+});
+
 test('booking dialog distinguishes a shop, a neighbourhood, and a contact', () => {
+  assert.deepEqual(reply('book me a haircut tomorrow afternoon at 100 Stars'), {
+    window,
+    barber: '100 Stars',
+  });
+  assert.deepEqual(reply('book me a haircut at 100 Stars in Coquitlam tomorrow afternoon'), {
+    window,
+    barber: '100 Stars',
+    area: 'Coquitlam',
+  });
+  assert.deepEqual(reply('100 stars', 'preference'), { barber: '100 Stars' });
   assert.deepEqual(reply('hugo book me a haircut tomorrow afternoon'), { window });
   assert.deepEqual(reply('somewhere nearby', 'preference'), { nearby: true });
   assert.deepEqual(reply('near me please', 'preference'), { nearby: true });

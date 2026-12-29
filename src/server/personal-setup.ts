@@ -1,0 +1,120 @@
+import type { PoolClient } from 'pg';
+import { directMessages, mac, open, origin, seal, token } from './config';
+import { isMetaChat, metaMode } from './meta-config';
+import { metaWelcome } from './meta-client';
+import type { Thread } from './db';
+import type { BotReply } from './group-bot';
+
+export type Preferences = {
+  name?: string;
+  phone?: string;
+  area?: string;
+  calendar?: boolean;
+  revision: string;
+  connection?: { ownerKey: string; id: string };
+};
+export function setupEnabled() {
+  return (
+    process.env.HUGO_PERSONAL_SETUP === '1' &&
+    directMessages() &&
+    metaMode() === 'active' &&
+    /^https:\/\/[a-z0-9.-]+$/i.test(origin())
+  );
+}
+export async function readPreferences(
+  c: Pick<PoolClient, 'query'>,
+  actor: string,
+): Promise<Preferences | undefined> {
+  if (process.env.HUGO_PERSONAL_SETUP !== '1') return;
+  const { rows } = await c.query('SELECT preferences FROM bot_customer_profiles WHERE actor_key=$1', [actor]);
+  if (rows[0]) return open<Preferences>('personal:' + actor, rows[0].preferences);
+}
+export async function savePreferences(c: PoolClient, actor: string, value: Omit<Preferences, 'revision'>) {
+  const profile = { ...value, revision: token() };
+  await c.query(
+    `INSERT INTO bot_customer_profiles(actor_key,preferences) VALUES($1,$2)
+    ON CONFLICT(actor_key) DO UPDATE SET preferences=excluded.preferences,updated_at=now()`,
+    [actor, seal('personal:' + actor, profile)],
+  );
+  return profile;
+}
+export function browserCode(browserKey: string) {
+  const bytes = Buffer.from(mac('setup-code', browserKey), 'base64url');
+  return String(bytes.readUIntBE(0, 6) % 1000000).padStart(6, '0');
+}
+export function isSetupRequest(text: string) {
+  return /^(?:set\s*up(?: hugo)?|(?:hugo )?setup link|connect (?:my )?(?:apps|calendar|google calendar)|manage (?:my )?(?:profile|settings))$/i.test(
+    text
+      .trim()
+      .replace(/[.!?]+$/, '')
+      .trim(),
+  );
+}
+export async function setupTurn(
+  c: PoolClient,
+  t: Thread,
+  actor: string,
+  text: string,
+  admit: () => Promise<boolean>,
+): Promise<Omit<BotReply, 'quoteId'> | undefined> {
+  const command = text
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .trim();
+  const code = /^link\s+(\d{6})$/i.exec(command);
+  const explicit = isSetupRequest(command);
+  const greeting = /^(?:(?:hey+|hi+|hello|yo+|sup|start|hi there|hey there)[, !]*)?(?:hugo|👋)?$/i.test(
+    command,
+  );
+  if (!explicit && !code && !greeting && !/^maybe later$/i.test(command)) return;
+  if (!setupEnabled() || !isMetaChat(t.id) || t.is_group || !t.bot_approved || t.muted || t.stopped) {
+    return;
+  }
+  if (code) {
+    if (!(await admit())) return;
+    // Only the sender of the original private conversation can redeem the challenge.
+    const key = (
+      await c.query(
+        `SELECT browser_key FROM bot_setup_sessions WHERE actor_key=$1 AND chat_id=$2 AND
+        browser_key IS NOT NULL AND NOT verified AND attempts<5 AND expires_at>clock_timestamp() FOR UPDATE`,
+        [actor, t.id],
+      )
+    ).rows[0]?.browser_key;
+    if (key && browserCode(key) === code[1]) {
+      await c.query(
+        "UPDATE bot_setup_sessions SET verified=true,expires_at=now()+interval '15 minutes' WHERE actor_key=$1",
+        [actor],
+      );
+      return { omitQuote: true, text: 'You’re verified 🐶 Go back to the setup page to finish.' };
+    }
+    if (key) await c.query('UPDATE bot_setup_sessions SET attempts=attempts+1 WHERE actor_key=$1', [actor]);
+    return {
+      omitQuote: true,
+      text: 'That code didn’t work. Check your setup page or say “setup link” for a new one.',
+    };
+  }
+  if (/^maybe later$/i.test(command)) {
+    if (
+      (
+        await c.query(
+          'DELETE FROM bot_setup_sessions WHERE actor_key=$1 AND NOT verified AND expires_at>now()',
+          [actor],
+        )
+      ).rowCount
+    )
+      return { text: 'All good. You can say “set up Hugo” anytime.' };
+    return;
+  }
+  if (!explicit && t.setup_offered) return;
+  if (!(await admit())) return;
+  const setupToken = token();
+  await c.query('UPDATE threads SET setup_offered=true WHERE id=$1', [t.id]);
+  await c.query(
+    `INSERT INTO bot_setup_sessions(actor_key, chat_id, invite_key, expires_at)
+    VALUES($1,$2,$3,now()+interval '10 minutes') ON CONFLICT(actor_key) DO UPDATE SET
+    chat_id=excluded.chat_id,invite_key=excluded.invite_key,expires_at=excluded.expires_at,
+    browser_key=NULL,verified=false,attempts=0,link_attempt=NULL`,
+    [actor, t.id, mac('setup-link', setupToken)],
+  );
+  return { text: metaWelcome, setupToken, plainSetupLink: /link$/i.test(command), omitQuote: true };
+}

@@ -69,6 +69,8 @@ export function followsGreeting(history: Message[], handle: string, now: string)
 }
 
 export type BotReply = {
+  setupToken?: string;
+  plainSetupLink?: boolean;
   text: string;
   quoteId: string;
   sourceAt?: string;

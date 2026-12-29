@@ -16,6 +16,13 @@ export const setmoreShop = {
   durationMinutes: 30,
 } as const;
 
+// Recreate only the exact link checked against the shop, staff and
+// service below. Never put a customer or any other profile value in it.
+export function setmoreSlotURL(slot: Pick<SalonSlot, 'id' | 'start'>) {
+  if (!/^\d{13}$/.test(slot.id) || Number(slot.id) !== Date.parse(slot.start)) return;
+  return origin + '/book?step=user-details' + params + '&slot=' + slot.id + '&staffSelected=true&customer=';
+}
+
 // This public calendar uses POST for a read-only GraphQL query. Pin the
 // exact operation, tenant and service. Never visit the customer detail links.
 const getSlots =
@@ -119,8 +126,7 @@ async function read(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
     if (
       !stamp ||
       !/^\d{13}$/.test(stamp) ||
-      offer.url !==
-        origin + '/book?step=user-details' + params + '&slot=' + stamp + '&staffSelected=true&customer='
+      offer.url !== setmoreSlotURL({ id: stamp, start: new Date(Number(stamp)).toISOString() })
     )
       throw Error();
     const start = new Date(Number(stamp));

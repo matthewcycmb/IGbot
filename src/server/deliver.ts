@@ -295,7 +295,7 @@ export async function deliverNext(
       // Use the exact final wording in the outbound digest, echo detection
       // and conversation memory, including replies that come from rules.
       if (welcome && handle) text = groupWelcome();
-      else if (row.bot_approved) {
+      else if (row.bot_approved && !reply?.setupToken) {
         const update = !reply || d.plan_id.startsWith('action:');
         text = chatVoice(text, update ? 'update' : 'chat');
       }
@@ -345,6 +345,7 @@ export async function deliverNext(
           d.kind === 'reply' &&
           reply &&
           !reply.form &&
+          !reply.setupToken &&
           !reply.pin &&
           !reply.reminderDueAt &&
           !d.defer_until
@@ -558,10 +559,12 @@ export async function deliverNext(
         if (outgoing && recipient && client) {
           // Handle a pre-dispatch rejection here, where deferral is still safe.
           // Once HTTP has started, never retry even if the receipt is lost.
-          const result = client.send(recipient.id, text, undefined, recipient.last).then(
-            (sent) => ({ sent }),
-            (error: unknown) => ({ error }),
-          );
+          const result = client
+            .send(recipient.id, text, undefined, recipient.last, reply?.setupToken, reply?.plainSetupLink)
+            .then(
+              (sent) => ({ sent }),
+              (error: unknown) => ({ error }),
+            );
           const first = await Promise.race([outgoing.promise, result]);
           if (first && 'error' in first) {
             if (first.error instanceof MetaAdmissionHold && first.error.refillMs) {
@@ -610,7 +613,14 @@ export async function deliverNext(
         }
         receipt =
           recipient && client
-            ? await client.send(recipient.id, text, undefined, recipient.last)
+            ? await client.send(
+                recipient.id,
+                text,
+                undefined,
+                recipient.last,
+                reply?.setupToken,
+                reply?.plainSetupLink,
+              )
             : await api.send(o.account_id, d.chat_id, text, reply?.omitQuote ? undefined : reply?.quoteId);
         measureSend();
       } catch (error) {

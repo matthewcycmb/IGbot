@@ -10,7 +10,7 @@ import { salonVenues } from './salon-venues';
 import { parseSalonTurn } from './salon-language';
 import { salonBrowserReady, findSalonSlots, bookSalonSlot } from './salon-browser';
 import { squareSalonReady, findSquareSlots, bookSquareSlot } from './salon-square';
-import { setmoreShop, publicHaircutSlots } from './salon-setmore';
+import { setmoreShop, setmoreSlotURL, publicHaircutSlots } from './salon-setmore';
 import { salonBusy, addSalonEvent } from './salon-calendar';
 import type { SalonContact, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
@@ -38,10 +38,13 @@ const providers: SalonTools = {
 // Only the configured merchant path may create an offer or collect contact data.
 const publicShop: SalonVenue = { ...setmoreShop, id: 'setmore-public', currency: 'CAD' };
 type Offer = { venue: SalonVenue; slot: SalonSlot };
+// Saved contact values stay in the private profile until the verified
+// delivery step. A draft only knows which fields the user already supplied.
+type Saved = { revision: string; name: boolean; phone: boolean };
 export type SalonDraft = {
   kind: 'haircut';
   timeZone: string;
-  expect?: 'preference' | 'area' | 'contact';
+  expect?: 'preference' | 'area' | 'contact' | 'confirm';
   window?: SalonWindow;
   previousWindow?: SalonWindow;
   area?: string;
@@ -50,6 +53,7 @@ export type SalonDraft = {
   checkCalendar?: boolean;
   skipCalendarPrompt?: boolean;
   addCalendar?: boolean;
+  saved?: Saved;
   offer?: Offer;
   contact?: Partial<SalonContact>;
   question?: string;
@@ -85,13 +89,19 @@ function slotLabel({ venue, slot }: Offer) {
   );
 }
 function contactPrompt(d: SalonDraft) {
-  const need = d.contact?.name ? 'phone number' : d.contact?.phone ? 'name' : 'name and number';
+  const name = d.saved?.name && !d.contact?.name;
+  const phone = d.saved?.phone && !d.contact?.phone;
+  const needName = !name && !d.contact?.name;
+  const needPhone = !phone && !d.contact?.phone;
+  const need = needName && needPhone ? 'name and number' : needPhone ? 'phone number' : 'name';
+  const saved = name && phone ? 'name and number' : name ? 'name' : phone ? 'number' : '';
   const profile = d.offer!.venue.square ? ' The shop needs a customer profile for the booking.' : '';
-  return ask(
-    d,
-    'Found a spot at ' + slotLabel(d.offer!) + '.' + profile + ' What’s your ' + need + ' so I can book it?',
-    'contact',
-  );
+  const quote = 'Found a spot at ' + slotLabel(d.offer!) + '.' + profile;
+  const details = saved ? ' I’ll use your saved ' + saved + '.' : '';
+  if (needName || needPhone)
+    return ask(d, quote + details + ' What’s your ' + need + ' so I can book it?', 'contact');
+  const calendar = d.addCalendar ? ' I’ll add it to your calendar too.' : '';
+  return ask(d, quote + details + calendar + ' Works for u?', 'confirm');
 }
 
 function handoff(d: SalonDraft, venue?: SalonVenue): SalonAnswer {
@@ -136,8 +146,13 @@ export function salonStep(
   timeZone: string,
   previous?: SalonDraft,
   injected?: SalonTools,
+  setup?: Saved & { area?: string; calendar?: boolean },
 ): SalonAnswer | Search {
   const d: SalonDraft = previous ?? { kind: 'haircut', timeZone };
+  if (!previous && setup) {
+    d.saved = { revision: setup.revision, name: setup.name, phone: setup.phone };
+    d.addCalendar = setup.calendar;
+  }
   const turn = parseSalonTurn(text, source.at, d.timeZone, {
     expect: d.expect,
     window: d.window ?? d.previousWindow,
@@ -154,6 +169,7 @@ export function salonStep(
     delete d.skipCalendarPrompt;
   }
   if (turn.addCalendar !== undefined) d.addCalendar = turn.addCalendar;
+  else if (turn.checkCalendar === false) d.addCalendar = false;
   const changed =
     turn.timeIssue ||
     turn.window ||
@@ -169,10 +185,11 @@ export function salonStep(
   if (turn.nearby) {
     delete d.barber;
     d.nearby = true;
-    d.area ??= locationContext([...recent, source], source.at)?.area;
   }
   if (turn.area) d.area = turn.area;
   if (turn.barber) d.barber = turn.barber;
+  if (!d.area && !d.barber && (d.nearby || setup?.area))
+    d.area = locationContext([...recent, source], source.at)?.area ?? setup?.area;
   if (turn.timeIssue) {
     d.previousWindow = d.window;
     delete d.window;
@@ -185,6 +202,16 @@ export function salonStep(
       : ask(d, 'Gotcha, any specific barber or somewhere nearby?', 'preference');
 
   if (d.offer) {
+    if (
+      d.saved &&
+      /\b(?:different|change|new|instead|don’t use|don't use)\b.*\b(?:number|phone|details|name)\b/i.test(
+        text,
+      )
+    ) {
+      d.saved.name = d.saved.phone = false;
+      delete d.contact;
+      return contactPrompt(d);
+    }
     if (turn.name) (d.contact ??= {}).name = turn.name;
     if (turn.phone) {
       if (!/^\+1\d{10}$/.test(turn.phone)) {
@@ -199,9 +226,19 @@ export function salonStep(
       }
       (d.contact ??= {}).phone = turn.phone;
     }
-    if (!d.contact?.name || !d.contact.phone || (!turn.phone && !turn.name)) return contactPrompt(d);
+    // A saved value is never itself consent. Only a short affirmative
+    // answering this specific quote can release it. Guests still confirm
+    // by sending all requested details after the quoted offer.
+    const saved = d.saved?.name || d.saved?.phone;
+    if (saved ? !turn.confirm : !d.contact?.name || !d.contact.phone || (!turn.phone && !turn.name))
+      return contactPrompt(d);
     const last = recent.at(-1);
-    if (!last || last.text !== d.question || !last.privateForm || d.expect !== 'contact')
+    if (
+      !last ||
+      last.text !== d.question ||
+      !last.privateForm ||
+      d.expect !== (saved ? 'confirm' : 'contact')
+    )
       return { text: 'I couldn’t verify the offer, so I didn’t book it.' };
     d.delivery = { prompt: { id: last.id, text: last.text } };
     delete d.question;
@@ -217,9 +254,8 @@ export function salonStep(
     !matchesArea.length &&
     process.env.HUGO_WEB_ENABLED === '1' &&
     process.env.HUGO_SALON_SETMORE === '1' &&
-    d.area &&
-    matches(publicShop.area, d.area) &&
-    !d.barber &&
+    (!d.area || matches(publicShop.area, d.area)) &&
+    (!d.barber || matches(d.barber, '100 Stars')) &&
     tools.publicSlots
   ) {
     matchesArea.push(publicShop);
@@ -305,14 +341,17 @@ async function findOffer(
     delete d.window;
     return ask(d, 'I couldn’t find an opening then. What other day or time works?');
   }
-  if (offers[0].venue === publicShop)
+  if (offers[0].venue === publicShop) {
+    const link = setmoreSlotURL(offers[0].slot);
+    if (!link) return handoff(d, publicShop);
     return {
       text:
         'I found a spot at ' +
         slotLabel(offers[0]) +
-        '. Pick that time here to finish booking. Nothing’s reserved yet.\n' +
-        publicShop.url,
+        ' with Alex. Finish booking here. Nothing’s reserved yet.\n' +
+        link,
     };
+  }
   d.offer = offers[0];
   return contactPrompt(d);
 }
@@ -388,7 +427,8 @@ export async function finishSalonBooking(
     if (receipt.status !== 'confirmed') return stopped;
     if (!authorized || !/^[A-Za-z0-9_-]{1,64}$/.test(receipt.reference)) return unknown;
     const calendar = d.addCalendar
-      ? (await tools.add(actor, venue, slot, id).catch(() => false))
+      ? (await stillCurrent().catch(() => false)) &&
+        (await tools.add(actor, venue, slot, id).catch(() => false))
         ? ' Added to your calendar.'
         : ' I couldn’t verify the calendar entry.'
       : '';

@@ -11,6 +11,8 @@ import { checkedMetaFormQuestion, clearMetaFormAttempt } from '../src/server/for
 import type { BotReply } from '../src/server/group-bot';
 import type { SalonTools } from '../src/server/salon-flow';
 import { metaBinding, metaChatId } from '../src/server/meta-config';
+import { savePreferences } from '../src/server/personal-setup';
+import { addSalonEvent, salonCalendarOwner } from '../src/server/salon-calendar';
 import { history, processNext, type Client } from '../src/server/process';
 import type { FormTransport } from '../src/server/waitlist';
 
@@ -103,7 +105,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     transcript.push(message('out-' + replies.length, body.message.text, true));
     return Response.json({ recipient_id: peer, message_id: 'out-' + replies.length });
   });
-  const browser: FormTransport = {
+  let browser: FormTransport = {
     async inspectSnappy() {
       return { fingerprint: 'fixture' };
     },
@@ -236,6 +238,8 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   const contact = 'Casey Vale, 6045550123';
   let sequence = 0;
   async function reset() {
+    delete process.env.HUGO_PERSONAL_SETUP;
+    delete process.env.APP_ORIGIN;
     peer = String(BigInt(peer) + 1n);
     replies.length = transcript.length = reads.length = 0;
     haveHistory = true;
@@ -289,6 +293,183 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
     assert.doesNotMatch(JSON.stringify(history(thread)), /Casey|5550123/);
   }
+  const profile = {
+    name: 'Casey Vale',
+    phone: '+16045550123',
+    area: 'Coquitlam',
+    calendar: true,
+    connection: { id: 'ca_1', ownerKey: 'k'.repeat(43) },
+  };
+  function setup(value: Parameters<typeof savePreferences>[2] = profile) {
+    process.env.HUGO_PERSONAL_SETUP = '1';
+    process.env.APP_ORIGIN = 'https://bot.example';
+    return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
+  }
+  await t.test(
+    'saved details require a fresh quote and a direct yes, with one verified calendar write',
+    async () => {
+      const { writes, calendars, actors, queries } = await reset();
+      await setup();
+      const quote = await turn(start);
+      assert.match(
+        quote,
+        /North Cuts in Coquitlam.*3pm for \$35 CAD.*saved name and number.*calendar.*Works for u\?/,
+      );
+      assert.deepEqual(queries, ['one']);
+      assert.deepEqual([writes, calendars], [[], []]);
+      const id = metaChatId(account, peer);
+      const draft = (
+        await db().query("SELECT id,payload FROM bot_actions WHERE chat_id=$1 AND state='draft'", [id])
+      ).rows[0];
+      assert.doesNotMatch(
+        JSON.stringify(open('form:' + id + ':' + draft.id, draft.payload)),
+        /Casey|5550123/,
+      );
+      assert.match(await turn('yea'), /Booked!.*3pm.*Confirmation #CUT-42.*Added to your calendar/);
+      assert.deepEqual(writes, [shop.name]);
+      assert.deepEqual(calendars, [shop.name]);
+      assert.deepEqual(actors, [mac('reservation-actor', peer)]);
+      await noDraft();
+    },
+  );
+  await t.test('a partial profile asks only for the missing field, then waits for consent', async () => {
+    const { writes, calendars } = await reset();
+    await setup({ name: profile.name, area: profile.area, calendar: false });
+    assert.match(await turn(start), /saved name.*your phone number/);
+    assert.match(await turn('6045550123'), /Works for u\?/);
+    assert.deepEqual(writes, []);
+    assert.match(await turn('yes'), /^Booked!/);
+    assert.deepEqual(writes, [shop.name]);
+    assert.deepEqual(calendars, []);
+    await noDraft();
+  });
+  await t.test(
+    'calendar event uses only the saved private connection after a verified haircut',
+    async (testCase) => {
+      const graph = globalThis.fetch;
+      const owner = salonCalendarOwner(profile.connection.ownerKey);
+      const config = 'ac_gcal';
+      const reads: string[] = [];
+      const events: string[] = [];
+      let id = profile.connection.id;
+      process.env.HUGO_SALON_COMPOSIO_API_KEY = 'calendar-fixture';
+      process.env.HUGO_SALON_GOOGLECALENDAR_AUTH_CONFIG_ID = config;
+      testCase.after(() => {
+        delete process.env.HUGO_SALON_COMPOSIO_API_KEY;
+        delete process.env.HUGO_SALON_GOOGLECALENDAR_AUTH_CONFIG_ID;
+      });
+      testCase.mock.method(globalThis, 'fetch', async (url: string | URL, init: RequestInit) => {
+        const target = new URL(url);
+        if (target.origin !== 'https://backend.composio.dev') return graph(url, init);
+        if (init.method === 'GET') {
+          reads.push(target.searchParams.get('user_ids') ?? '');
+          return Response.json({
+            items: [
+              {
+                id,
+                user_id: owner,
+                status: 'ACTIVE',
+                is_disabled: false,
+                auth_config: { id: config, auth_scheme: 'OAUTH2', is_disabled: false },
+                toolkit: { slug: 'googlecalendar' },
+                experimental: { account_type: 'PRIVATE' },
+              },
+            ],
+          });
+        }
+        const call = JSON.parse(String(init.body));
+        events.push(call.connected_account_id);
+        assert.equal(call.user_id, owner);
+        assert.equal(call.method, 'POST');
+        assert.equal(call.endpoint, 'https://www.googleapis.com/calendar/v3/calendars/primary/events');
+        assert.equal(call.body.summary, 'Haircut at North Cuts');
+        assert.equal(call.body.visibility, 'private');
+        return Response.json({
+          status: 201,
+          data: { ...call.body, kind: 'calendar#event', status: 'confirmed' },
+        });
+      });
+      for (const matches of [true, false]) {
+        const { tools, writes } = await reset();
+        await setup();
+        tools.add = addSalonEvent;
+        if (!matches) id = 'ca_different';
+        assert.match(await turn(start), /Works for u\?/);
+        assert.equal(reads.length, matches ? 0 : 1);
+        const result = await turn('yea');
+        assert.deepEqual(writes, [shop.name]);
+        assert.match(
+          result,
+          matches ? /Booked!.*Added to your calendar/ : /Booked!.*couldn’t verify the calendar entry/,
+        );
+        assert.deepEqual(events, [profile.connection.id]);
+        await noDraft();
+      }
+      assert.deepEqual(reads, [owner, owner]);
+    },
+  );
+  await t.test(
+    'explicit area and calendar preferences override saved values, only for this request',
+    async () => {
+      const { writes, calendars } = await reset();
+      await setup({ ...profile, area: 'Vancouver' });
+      assert.match(await turn(start + ' in Coquitlam'), /North Cuts.*calendar.*Works for u\?/);
+      assert.match(await turn("yea, don't add it to my calendar"), /Booked!/);
+      assert.deepEqual(writes, [shop.name]);
+      assert.deepEqual(calendars, []);
+      await noDraft();
+    },
+  );
+  await t.test('no, pauses, ambiguous answers and a changed time never accept a previous offer', async () => {
+    const { tools, writes, calendars } = await reset();
+    await setup();
+    assert.match(await turn(start), /Works for u\?/);
+    assert.match(await turn('yes?'), /Works for u\?/);
+    assert.match(await turn('wait'), /nothing booked/i);
+    assert.match(await turn('go ahead'), /Works for u\?/);
+    tools.find = async (_, w) => [{ id: 'late', start: w.from, priceCents: 4200 }];
+    assert.match(await turn('yea, 4pm instead'), /4pm for \$42.*Works for u\?/);
+    assert.match(await turn('no thanks'), /stopped|cancelled/);
+    assert.deepEqual([writes, calendars], [[], []]);
+    await noDraft();
+  });
+  await t.test('changed profile stops a queued yes before contact disclosure', async () => {
+    for (const afterYes of [false, true]) {
+      const { tools, writes, calendars } = await reset();
+      await setup();
+      let calls = 0;
+      tools.book = async () => {
+        calls++;
+        return { status: 'failed' };
+      };
+      assert.match(await turn(start), /Works for u\?/);
+      const update = () => setup({ ...profile, name: 'Taylor Shore', calendar: false });
+      if (!afterYes) await update();
+      await receive('cut-' + ++sequence, 'yea');
+      if (afterYes) await update();
+      await deliver();
+      assert.match(replies.at(-1)!, /setup changed|closed|stopped/i);
+      assert.equal(calls, 0);
+      assert.deepEqual([writes, calendars], [[], []]);
+      await noDraft();
+    }
+  });
+  await t.test('the live quote, signed context and expiry all gate saved-profile booking', async () => {
+    for (const testCase of ['edited', 'stale', 'missing'] as const) {
+      const { writes, calendars } = await reset();
+      await setup();
+      assert.match(await turn(start), /Works for u\?/);
+      if (testCase === 'edited') transcript.at(-1)!.message = 'Another question?';
+      if (testCase === 'missing') haveHistory = false;
+      if (testCase === 'stale')
+        await db().query("UPDATE bot_actions SET created_at=now()-interval '11 minutes' WHERE chat_id=$1", [
+          metaChatId(account, peer),
+        ]);
+      assert.doesNotMatch(await turn('yes'), /Booked!|Added to your calendar/);
+      assert.deepEqual([writes, calendars], [[], []]);
+      await noDraft();
+    }
+  });
   await t.test(
     'haircut DM carries the date through nearby, quotes a real price, and submits once',
     async () => {
@@ -438,11 +619,23 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   await t.test('a public calendar can report availability, never take contact details or book', async () => {
     const { tools, writes } = await reset();
     process.env.HUGO_SALON_SETMORE = '1';
+    tools.publicSlots = async (w) => [{ id: String(Date.parse(w.from)), start: w.from, priceCents: 2500 }];
+    await setup();
+    assert.match(
+      await turn(start + ' at 100 Stars'),
+      /100 stars .*Coquitlam.*\$25 CAD.*reserved yet.*\nhttps:\/\/.*setmore\.com/,
+    );
+    await noDraft();
     delete process.env.HUGO_SALON_VENUES;
-    tools.publicSlots = async (w) => [{ id: 'preview', start: w.from, priceCents: 2500 }];
     const result = await turn(start + ' in Coquitlam');
     assert.match(result, /Coquitlam.*\$25 CAD.*reserved yet.*\nhttps:\/\/.*setmore\.com/);
     assert.doesNotMatch(result, /name and number|Booked!/);
+    assert.match(result, /with Alex.*reserved yet/i);
+    const target = new URL(result.split('\n').at(-1)!);
+    assert.equal(target.searchParams.get('step'), 'user-details');
+    assert.match(target.searchParams.get('slot') ?? '', /^\d{13}$/);
+    assert.equal(target.searchParams.get('customer'), '');
+    assert.doesNotMatch(target.href, /Casey|5550123/);
     await noDraft();
     tools.publicSlots = async () => {
       throw Error('HTTP 429');
@@ -466,4 +659,112 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     assert.deepEqual(writes, []);
     await noDraft();
   });
+
+  async function ordinaryBooking(table = false) {
+    await reset();
+    await setup();
+    const spec = {
+      label: table ? 'Sample Cafe' : 'Sample Studio',
+      url: 'https://www.samplecafe.ca/booking',
+      button: table ? 'Reserve' : 'Book appointment',
+      savedDetailsFor: table ? 'restaurant' : 'fitness',
+    };
+    process.env.HUGO_REQUEST_FORMS = JSON.stringify([spec]);
+    const page = {
+      html:
+        '<form method="post" action="/booking">' +
+        (table ? '<input type="number" name="party_size" min="2" max="6" required>' : '') +
+        '<input name="date" type="date" required><input name="time" type="time" required>' +
+        '<input name="name" required><input name="phone" type="tel" required>' +
+        '<button>' +
+        spec.button +
+        '</button></form>',
+      posts: [] as URLSearchParams[],
+      reads: 0,
+      verified: true,
+    };
+    browser = async (url, post) => {
+      assert.equal(url.href, spec.url);
+      if (!post) {
+        page.reads++;
+        return page.html;
+      }
+      post.approval.dispatched = true;
+      page.posts.push(new URLSearchParams(post.body));
+      return '<output>Confirmed ' + (page.verified ? post.id : 'different') + '</output>';
+    };
+    return { spec, page };
+  }
+  await t.test('opted-in reservations and appointments wait for a direct yes after the review', async () => {
+    for (const table of [true, false]) {
+      const { page } = await ordinaryBooking(table);
+      const first = await turn(
+        table ? 'reserve a table at Sample Cafe for two' : 'book an appointment at Sample Studio',
+      );
+      assert.match(first, /date and time.*check with you/i);
+      assert.doesNotMatch(first, /name|phone|number|as soon as/i);
+      const review = await turn('tomorrow at 5pm');
+      assert.match(
+        review,
+        /I can request.*Sample .*5pm.*saved name and number.*www\.samplecafe\.ca.*Works for u\?/,
+      );
+      if (table) assert.match(review, /Sample Cafe for 2/);
+      assert.match(await turn('yes?'), /Works for u\?/);
+      assert.match(await turn('change time'), /time/i);
+      assert.match(await turn('6pm'), /6pm.*Works for u\?/);
+      assert.equal(page.posts.length, 0);
+      assert.match(await turn('yea'), /is confirmed at Sample .*6pm/);
+      assert.equal(page.posts.length, 1);
+      assert.equal(page.posts[0].get('name'), profile.name);
+      assert.equal(page.posts[0].get('phone'), profile.phone);
+      assert.equal(page.posts[0].get('time'), '18:00');
+      await noDraft();
+    }
+  });
+  await t.test(
+    'ordinary form declines, changes, setup revocation and missing receipts never report success',
+    async () => {
+      for (const reason of ['declined', 'profile', 'config', 'changed', 'unconfirmed'] as const) {
+        const { page, spec } = await ordinaryBooking();
+        assert.match(
+          await turn('book an appointment at Sample Studio tomorrow at 3pm'),
+          /3pm.*Works for u\?/,
+        );
+        if (reason === 'profile') await setup({ ...profile, phone: undefined });
+        if (reason === 'config')
+          process.env.HUGO_REQUEST_FORMS = JSON.stringify([{ ...spec, savedDetailsFor: undefined }]);
+        if (reason === 'changed') page.html += '<p>Deposit required</p>';
+        if (reason === 'unconfirmed') page.verified = false;
+        const result = await turn(reason === 'declined' ? 'nah thanks' : 'yes');
+        assert.doesNotMatch(result, /is confirmed|Booked!/);
+        if (reason === 'unconfirmed') assert.match(result, /receipt.*before trying again/);
+        assert.equal(page.posts.length, reason === 'unconfirmed' ? 1 : 0);
+        await noDraft();
+      }
+    },
+  );
+  await t.test(
+    'sensitive and unsupported services can inspect a public form without creating a checkout',
+    async () => {
+      for (const request of ['Book me a dentist in town tomorrow', 'book me a massage tonight']) {
+        const { spec, page } = await ordinaryBooking();
+        const answer = await turn(request);
+        assert.match(answer, /public booking link/i);
+        assert.doesNotMatch(answer, /dentist|number|phone|email/i);
+        await noDraft();
+        const thread = (
+          await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [metaChatId(account, peer)])
+        ).rows[0];
+        assert.doesNotMatch(JSON.stringify(history(thread)), /dentist|massage/i);
+        assert.match(await turn(spec.url), /finish on the original page.*haven’t submitted/i);
+        await noDraft();
+        assert.equal(page.reads, 1);
+        assert.equal(page.posts.length, 0);
+      }
+      const { page } = await ordinaryBooking();
+      assert.match(await turn('book me a haircut and a massage tomorrow'), /one service/);
+      assert.equal(page.reads, 0);
+      await noDraft();
+    },
+  );
 });

@@ -233,6 +233,150 @@ describe('official private inbox and Unipile groups', () => {
     });
   });
 
+  test('personal setup is optional, one-time and restricted to a signed private sender', async (t) => {
+    process.env.HUGO_PERSONAL_SETUP = '1';
+    t.after(() => {
+      delete process.env.HUGO_PERSONAL_SETUP;
+    });
+    await activate();
+    const chat = async (id: string, text: string, who = peer) => {
+      await webhook([entry(id, text, who)]);
+      await drain();
+      await deliver();
+      return graphSends.at(-1)!.message;
+    };
+    const welcome = (await chat('hi', 'hey hugo')) as unknown as {
+      attachment: { payload: { text: string; buttons: { url?: string; title: string }[] } };
+    };
+    assert.deepEqual(
+      welcome.attachment.payload.buttons.map((b) => b.title),
+      ['Set up Hugo', 'Maybe later'],
+    );
+    const link = welcome.attachment.payload.buttons[0].url!;
+    assert.match(link, /^https:\/\/bot\.example\/connect#[\w-]{43}$/);
+    assert.equal(seen.length, 0);
+    assert.equal('attachment' in (await chat('hi2', 'hello')), false);
+    const before = graphSends.length;
+    const modelCalls = seen.length;
+    await webhook([entry('hidden', 'hey link 123456')]);
+    await drain();
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, before);
+    assert.equal(seen.length, modelCalls);
+    const plain = await chat('another', 'setup link');
+    assert.match(plain.text, /https:\/\/bot\.example\/connect#[\w-]{43}/);
+    assert.ok(!plain.text.includes(link));
+    const { POST: setup, GET: callback } = await import('../src/app/api/hugo-connect/route');
+    let cookie = '';
+    const post = async (body: object, origin = 'https://bot.example') => {
+      const r = await setup(
+        new Request('https://bot.example/api/hugo-connect', {
+          method: 'POST',
+          headers: { cookie, origin, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      );
+      assert.match(r.headers.get('cache-control') ?? '', /no-store/);
+      if (r.ok && r.headers.has('set-cookie')) cookie = r.headers.get('set-cookie')!.split(';')[0];
+      return { status: r.status, ...(await r.json()) };
+    };
+    assert.equal((await post({ action: 'begin', token: link.split('#')[1] })).state, 'expired');
+    const begin = { action: 'begin', token: plain.text.split('#').at(-1) };
+    assert.equal((await post(begin, 'https://foreign.example')).status, 403);
+    const { code, tag, state } = await post(begin);
+    assert.equal(state, 'pending');
+    assert.match(code, /^\d{6}$/);
+    assert.ok(cookie);
+    const session = cookie;
+    assert.equal((await post(begin)).state, 'expired');
+    cookie = session;
+    const save = {
+      action: 'save',
+      name: 'Rae',
+      area: 'Coquitlam',
+      phone: '604-555-0123',
+      calendar: false,
+      tag,
+    };
+    assert.equal((await post(save)).status, 403);
+    await chat('cross', 'link ' + code, '10000000000001234');
+    assert.equal((await post({ action: 'status', tag })).state, 'pending');
+    await chat('code', 'link ' + code);
+    assert.equal((await post({ action: 'status', tag })).state, 'ready');
+    assert.equal((await post({ ...save, tag: 'a'.repeat(43) })).state, 'expired');
+    assert.equal((await post({ ...save, phone: '123' })).status, 400);
+    assert.equal((await post({ ...save, calendar: true })).status, 400);
+    assert.equal((await post(save)).phone, '+16045550123');
+    assert.equal((await post({ action: 'status', tag })).name, 'Rae');
+    const secrets = process.env;
+    process.env = {
+      ...secrets,
+      HUGO_CALENDAR_LINK_KEY: 'link-test',
+      HUGO_SALON_COMPOSIO_API_KEY: 'calendar-test',
+      HUGO_SALON_GOOGLECALENDAR_AUTH_CONFIG_ID: 'ac_gcal',
+    };
+    t.after(() => {
+      process.env = secrets;
+      delete process.env.HUGO_PERSONAL_SETUP;
+    });
+    let cb = '',
+      user = '',
+      revoked = 0,
+      gets = 0;
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      assert.equal(new URL(input).origin, 'https://backend.composio.dev');
+      if (init.method === 'POST') {
+        const data = JSON.parse(String(init.body));
+        user = data.user_id;
+        cb = data.callback_url + '&status=success&connected_account_id=ca_1';
+        assert.ok(!cb.includes(peer));
+        return Response.json({
+          redirect_url: 'https://connect.composio.dev/link/abc',
+          connected_account_id: 'ca_1',
+          expires_at: new Date(Date.now() + 60000).toISOString(),
+        });
+      }
+      if (init.method === 'DELETE') {
+        revoked++;
+        return Response.json({ success: true });
+      }
+      gets++;
+      return Response.json({
+        id: 'ca_1',
+        user_id: user,
+        toolkit: { slug: 'googlecalendar' },
+        auth_config: { id: 'ac_gcal', auth_scheme: 'OAUTH2', is_disabled: false },
+        status: 'ACTIVE',
+        is_disabled: false,
+        experimental: { account_type: 'PRIVATE' },
+      });
+    });
+    const linkCalendar = () => post({ action: 'connectCalendar', tag });
+    assert.equal((await linkCalendar()).url, 'https://connect.composio.dev/link/abc');
+    assert.equal((await linkCalendar()).status, 429);
+    const back = async (url: string, cookie: string) =>
+      (await callback(new Request(url, { headers: { cookie } }))).headers.get('Location');
+    assert.equal(await back(cb, ''), '/connect?calendar=failed');
+    assert.equal(await back(cb + '&state=bad', cookie), '/connect?calendar=failed');
+    assert.equal(gets, 0);
+    assert.equal(await back(cb, cookie), '/connect?calendar=connected');
+    assert.equal(await back(cb, cookie), '/connect?calendar=failed');
+    assert.equal(gets, 1);
+    const linked = await post({ action: 'status', tag });
+    assert.ok(linked.calendarConnected && !linked.calendar && linked.name === 'Rae');
+    assert.ok(!JSON.stringify(linked).includes('ca_1'));
+    assert.ok((await post({ ...save, calendar: true })).calendar);
+    const disconnected = await post({ action: 'disconnectCalendar', tag });
+    assert.ok(!disconnected.calendarConnected && !disconnected.calendar);
+    assert.equal(revoked, 1);
+    await linkCalendar();
+    assert.equal(await back(cb, cookie), '/connect?calendar=connected');
+    assert.equal((await post({ action: 'forget', tag })).state, 'forgotten');
+    assert.equal(revoked, 2);
+    cookie = session;
+    assert.equal((await post({ action: 'status' })).state, 'expired');
+    assert.ok(!JSON.stringify(seen).includes(code));
+  });
   for (const kind of ['disconnected', 'interrupted'] as const)
     test(
       kind + ' Unipile preserves only bound signed Meta DMs, including queued replies and credential renewal',

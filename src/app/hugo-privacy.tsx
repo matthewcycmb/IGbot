@@ -53,8 +53,12 @@ export const hugoGuides: Record<string, Guide> = {
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
       ],
       [
+        'Optional private setup',
+        'In a private DM, you can ask to set up Hugo. The one-use link expires after ten minutes. Verify your browser by sending its pairing code only to Hugo. You can save a name, phone number and city to use on supported bookings. We encrypt these details and your calendar connection reference and keep them until you change or remove them. Google Calendar access uses Composio. You can ask Hugo to check for conflicts or choose to add confirmed haircuts automatically. Review the permissions on Google’s consent screen before connecting.',
+      ],
+      [
         'Haircut appointments',
-        'Hugo can check public appointment listings using Browserbase and Stagehand. Hugo keeps your name and phone number out of the remote browser. When you reply with booking details for a specific offer, Hugo sends them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
+        'Hugo can check public appointment listings using Browserbase and Stagehand. Hugo keeps your name and phone number out of the remote browser. When you supply the requested details or confirm a specific offer that uses your saved details, Hugo sends them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
       ],
       [
         'Where information goes',
@@ -97,6 +101,10 @@ export const hugoGuides: Record<string, Guide> = {
       'You can stop Hugo in a chat and ask the operator to delete information associated with your account.',
     sections: [
       ['Stop Hugo in a chat', stop],
+      [
+        'Remove saved details',
+        'DM “set up Hugo” and verify your browser. Choose “Forget my details” and “Remove my setup” to erase your saved preferences and disconnect your calendar. Existing appointments and calendar events stay in place. You can also revoke access in your Google account. Stopping a chat closes setup sessions and leaves your saved profile in place. If you’ve stopped Hugo, contact the operator below to request deletion.',
+      ],
       [
         'Request deletion privately',
         <>

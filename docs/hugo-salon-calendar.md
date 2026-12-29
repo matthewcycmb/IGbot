@@ -13,8 +13,13 @@ Calendar access is optional. A private request to check availability uses the re
 | `HUGO_SALON_GOOGLECALENDAR_AUTH_CONFIG_ID` | Setup and worker      | The same Google Calendar OAuth2 configuration ID starting with `ac_` |
 | `HUGO_SALON_COMPOSIO_API_KEY`              | Worker only           | Connected accounts read and proxy execute write                      |
 | `HUGO_SALON_COMPOSIO_SETUP_KEY`            | Supervised setup only | Auth configs read and connected accounts read and write              |
+| `HUGO_CALENDAR_LINK_KEY`                   | Private setup server  | Connected accounts read and write only                               |
 
-## Link a verified requester
+## Self-service setup
+
+Enable [private setup](hugo-onboarding.md) for a verified Meta sender. The page opens Google authorization through Composio in the same browser. The callback must match the one-time attempt, private session, provider account and owner. Automatic calendar entries are a separate opt-in. Disconnect in setup and review third-party access in your Google account. The worker never searches the supervised account namespace when self-service is enabled. Existing supervised users need to reconnect.
+
+## Supervised setup with self-service off
 
 This pilot supports pre-linked accounts. For supervised setup, verify the person's private Instagram conversation and obtain its server-generated `actor_key` from the corresponding authenticated reservation record. It is the 43-character result of `mac('reservation-actor', senderId)`. Never accept a handle, a key supplied in a chat or a guessed sender ID.
 
@@ -26,13 +31,13 @@ node --import tsx scripts/link-salon-calendar.mjs < /private/path/to/actor-key
 
 The helper checks for an existing active account and opens a [Composio Connect Link](https://docs.composio.dev/reference/v3/api-reference/connected-accounts/postConnectedAccountsLink) directly in Chrome. The requester signs into their own Google account and reviews the grant. The helper verifies the owner and connection through Composio, then removes its temporary settings. Close the temporary browser profile, remove any temporary input file and clear the setup key afterward.
 
-Keep authorization links out of chats and logs. Anyone who follows a forwarded link could attach their own Google account to another requester. A self-service flow would need a signed-in identity tied to that sender and [Composio callback identity verification](https://docs.composio.dev/reference/v3/api-reference/connected-accounts). This local helper has no public callback handler.
+Keep authorization links out of chats and logs. Anyone who follows a forwarded link could attach their own Google account to another requester. The local helper does not use the web callback.
 
 To disconnect, revoke the Google grant and remove the corresponding connection in Composio. Finish or abandon pending requests before changing the account. Rotating Hugo's app secret changes the requester key and requires a new binding.
 
 ## Verification
 
-The worker [looks up](https://docs.composio.dev/reference/v3/api-reference/connected-accounts/getConnectedAccounts) one active private account using a purpose-specific hash of the authenticated actor key. Ambiguous, disabled, mismatched and shared results stop the operation. Both the account ID and its owner are passed to each [proxy request](https://docs.composio.dev/reference/v3/api-reference/tools/postToolsExecuteProxy). Each calendar operation has one six-second deadline including the owner check.
+The worker [looks up](https://docs.composio.dev/reference/v3/api-reference/connected-accounts/getConnectedAccounts) one active private account using a purpose-specific hash of a random per-link owner key in self-service or the authenticated actor key for supervised setup. Ambiguous, disabled, mismatched and shared results stop the operation. Both the account ID and its owner are passed to each [proxy request](https://docs.composio.dev/reference/v3/api-reference/tools/postToolsExecuteProxy). Each calendar operation has one six-second deadline including the owner check.
 
 Free/busy returns only time ranges. An error or incomplete result means unknown availability. Check the whole haircut duration and allow back-to-back appointments. For example, a 3pm haircut lasting 45 minutes conflicts with a 3:30pm event. An event beginning at 3:45pm is fine.
 

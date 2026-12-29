@@ -1,3 +1,4 @@
+import { isSetupRequest, setupEnabled, setupTurn } from './personal-setup';
 import { randomUUID } from 'node:crypto';
 import { channelOwner, isMetaChat } from './meta-config';
 import { metaRecipient } from './meta-routing';
@@ -285,6 +286,17 @@ type DeferredTurn = {
 const replyAgeLimit = 300_000;
 type ExpiryStage = 'inbox_expired' | 'inference_expired';
 
+// A copied credential can appear inside a longer message or a pasted URL.
+// Detect it broadly for privacy, but only redeem a strict, typed DM command.
+function containsCredential(text: string) {
+  const value = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  return (
+    /(?:\/|%2f)(?:connect|reminder)(?:#|%23)[\w-]{40,}/i.test(value) ||
+    /\b(?:link|(?:setup|pairing|verification|link)\s*code)[\s:#-]*(?:is\s+)?\d(?:[\s-]?\d){5}/i.test(value) ||
+    /^\s*\d{6}[.!?]*\s*$/.test(value)
+  );
+}
+
 // Record the age, never an identifier or the message. Commit with the
 // consumed event so a retry cannot double-count it. Older installations
 // may lack the optional latency table. Keep that failure isolated.
@@ -329,7 +341,10 @@ async function processMessage(
   if (event.kind === 'new' && isStopCommand(addressed ?? m.text)) return mute(c, t.id, true);
   let recent = history(t);
   if (handle)
-    recent = recent.filter((h) => Date.parse(h.at) > Date.parse(now) - 86400000 && !suspicious(h.text));
+    recent = recent.filter(
+      (h) =>
+        Date.parse(h.at) > Date.parse(now) - 86400000 && !suspicious(h.text) && !containsCredential(h.text),
+    );
   if (handle || (org.all_chats && scope() === 'inbox'))
     recent = recent.filter((h) => Date.parse(h.at) >= t.started_at.getTime());
   if (event.kind !== 'new') {
@@ -371,7 +386,8 @@ async function processMessage(
   );
   if (!mark.rowCount) return;
   if (recent.some((h) => h.id === m.id)) return;
-  if (handle && /\/reminder(?:#|%23)[\w-]{40,}/i.test(m.text)) return;
+  const age = Date.parse(now) - Date.parse(m.at);
+  const behind = recent.some((h) => h.at > m.at) || age > replyAgeLimit;
   const actorKey = handle ? mac('reservation-actor', m.senderId) : undefined;
   // A voice transcription and its answer share one turn, including when the
   // transcript triggers a passive agreement or a delayed suggestion.
@@ -414,6 +430,32 @@ async function processMessage(
   const unsafeInput = () =>
     suspicious(m.text) || (addressed !== undefined && addressed !== m.text && suspicious(addressed));
   let blocked = !!handle && unsafeInput();
+  const setupText = addressed ?? m.text;
+  const credential =
+    !!handle && (containsCredential(m.text) || (addressed !== undefined && containsCredential(addressed)));
+  const setupActor =
+    actorKey &&
+    !m.voice &&
+    !blocked &&
+    !t.is_group &&
+    t.bot_approved &&
+    t.selected &&
+    !t.muted &&
+    !t.stopped &&
+    isMetaChat(t.id) &&
+    setupEnabled()
+      ? actorKey
+      : undefined;
+  const fresh = !behind && age >= -5000 && age < replyAgeLimit;
+  // Keep explicit setup commands out of active booking fields. Never send
+  // credentials to tools or models, even in groups or with setup disabled.
+  if (credential || (setupActor && isSetupRequest(setupText))) {
+    if (setupActor && fresh && (!credential || /^link\s+\d{6}\s*[.!?]*$/i.test(setupText.trim()))) {
+      const setup = await setupTurn(c, t, setupActor, setupText, admit);
+      if (setup) await queueReply(c, t, normalize(m), setup);
+    }
+    return;
+  }
   if (
     handle &&
     actorKey &&
@@ -461,6 +503,16 @@ async function processMessage(
       return;
     }
   }
+  // A pending form owns greetings and declines. An automatic welcome only
+  // belongs at the start of a conversation, never on a reply to an old turn.
+  if (setupActor && fresh && (addressed === '' || /[a-z👋]/iu.test(setupText))) {
+    const thread = recent.length || m.replyTo ? { ...t, setup_offered: true } : t;
+    const setup = await setupTurn(c, thread, setupActor, setupText, admit);
+    if (setup) {
+      await queueReply(c, t, normalize(m), setup);
+      return;
+    }
+  }
   if (m.voice) {
     if (!handle) return;
     if (!m.voice.transcript && !(await admit())) {
@@ -479,12 +531,11 @@ async function processMessage(
     m.text = transcript;
     addressed = addressedText(m.text, handle);
     if (isStopCommand(addressed ?? m.text)) return mute(c, t.id, true);
+    if (containsCredential(m.text) || (addressed !== undefined && containsCredential(addressed))) return;
     blocked = blocked || unsafeInput();
   }
   const next = normalize(m);
   if (handle && t.is_group) await advanceNudge(c, t.id, next);
-  const age = Date.parse(now) - Date.parse(m.at);
-  const behind = recent.some((h) => h.at > next.at) || age > replyAgeLimit;
   recent = [...recent, next].sort((a, b) => a.at.localeCompare(b.at));
   // Late negatives still matter, but delayed agreements never send new DMs.
   const activeHistory = recent.filter((h) => h.at <= next.at).slice(-20);

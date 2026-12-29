@@ -289,3 +289,17 @@ CREATE TABLE IF NOT EXISTS bot_ai_capacity (
   failures integer NOT NULL DEFAULT 0,
   PRIMARY KEY(provider,month)
 );
+
+-- Hugo private setup v1. Do not store the raw link, code, Instagram ID or browser cookie.
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS setup_offered boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS bot_customer_profiles (
+  actor_key text PRIMARY KEY, preferences bytea NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS bot_setup_sessions (
+  actor_key text PRIMARY KEY, chat_id text UNIQUE NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  invite_key text UNIQUE, browser_key text UNIQUE, verified boolean NOT NULL DEFAULT false,
+  attempts smallint NOT NULL DEFAULT 0, link_attempt bytea,
+  expires_at timestamptz NOT NULL, CHECK (NOT verified OR browser_key IS NOT NULL),
+  CHECK ((invite_key IS NULL) <> (browser_key IS NULL))
+);
+CREATE INDEX IF NOT EXISTS bot_setup_expiry ON bot_setup_sessions(expires_at);

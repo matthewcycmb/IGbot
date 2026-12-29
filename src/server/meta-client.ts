@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { retrySeconds } from '../provider';
+import { origin } from './config';
 import { metaWindowMs } from './meta-config';
 
 // Only these static templates may reach the request ledger.
@@ -15,6 +16,11 @@ export const metaRoutes = {
 } as const;
 export type MetaRoute = (typeof metaRoutes)[keyof typeof metaRoutes];
 export const metaFields = ['messages', 'message_reactions'] as const;
+export const metaWelcome =
+  'hey, i’m hugo 🐶 your ai personal assistant.\n' +
+  'i can find places, make plans, book appointments and remind you about stuff.\n\n' +
+  'connect your apps once so i can handle more for you.';
+const setupPrefix = metaWelcome + '\n\nOpen this link or copy it into your browser.\n';
 type Transport = (route: MetaRoute, dispatch: () => Promise<Response>) => Promise<Response>;
 
 export class MetaError extends Error {
@@ -33,6 +39,18 @@ export class MetaError extends Error {
 const graphError = z.object({
   code: z.number().int().optional(),
   error_subcode: z.number().int().optional(),
+});
+// A malformed button payload is a definitive rejection. Code 100 alone also
+// covers safety and recipient restrictions, so it cannot authorize a retry.
+class ButtonRejected extends MetaError {}
+const buttonRejection = z.object({
+  error: z.object({
+    code: z.literal(100),
+    error_subcode: z.literal(2018397),
+    is_transient: z.literal(false).optional(),
+  }),
+  message_id: z.never().optional(),
+  recipient_id: z.never().optional(),
 });
 // Use only machine codes. Graph error messages and network exceptions may
 // include request content, credentials, account IDs or user information.
@@ -122,6 +140,34 @@ export function fitsMetaText(text: string) {
   return text.trim().length > 0 && Buffer.byteLength(text, 'utf8') <= 1000;
 }
 
+// This token comes from sealed delivery metadata, never the wording of a DM.
+// Only put it in the URL fragment, so HTTP request paths and logs omit it.
+function setupMessages(token: string) {
+  if (!/^[\w-]{43}$/.test(token)) throw new MetaError('invalid');
+  const base = origin();
+  const site = URL.parse(base);
+  if (!site || site.protocol !== 'https:' || site.origin !== base) throw new MetaError('configuration');
+  const url = base + '/connect#' + token;
+  const text = setupPrefix + url;
+  if (!fitsMetaText(text)) throw new MetaError('configuration');
+  return {
+    plain: { text },
+    buttons: {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text: metaWelcome,
+          buttons: [
+            { type: 'web_url', title: 'Set up Hugo', url },
+            { type: 'postback', title: 'Maybe later', payload: 'HUGO_SETUP_LATER' },
+          ],
+        },
+      },
+    },
+  };
+}
+
 export class MetaClient {
   readonly accountId: string;
   readonly #token: string;
@@ -173,6 +219,8 @@ export class MetaClient {
       });
       const payload: unknown = await response.json().catch(() => undefined);
       const error = payload && typeof payload === 'object' && 'error' in payload ? payload.error : undefined;
+      if (route === metaRoutes.send && response.status === 400 && buttonRejection.safeParse(payload).success)
+        throw new ButtonRejected('invalid', 400, 100, undefined, 2018397);
       if (!response.ok || error) throw graphFailure(response, error);
       return payload;
     } catch (error) {
@@ -282,7 +330,9 @@ export class MetaClient {
         return {
           id: m.id,
           at: new Date(at).toISOString(),
-          text: m.message ?? '',
+          // The fallback URL is a capability. Keep the same safe wording as
+          // the sealed delivery digest if an old send returns via recovery.
+          text: self && m.message?.startsWith(setupPrefix) ? metaWelcome : (m.message ?? ''),
           self,
           ...(m.reply_to && { replyTo: m.reply_to.mid }),
         };
@@ -308,7 +358,14 @@ export class MetaClient {
     );
   }
 
-  async send(recipientId: string, text: string, replyTo: string | undefined, lastInboundAt: Date) {
+  async send(
+    recipientId: string,
+    text: string,
+    replyTo: string | undefined,
+    lastInboundAt: Date,
+    setupToken?: string,
+    plainSetupLink = false,
+  ) {
     this.checkPeer(recipientId);
     if (!fitsMetaText(text) || (replyTo !== undefined && !mid.safeParse(replyTo).success))
       throw new MetaError('invalid');
@@ -318,16 +375,27 @@ export class MetaClient {
       if (!(age >= 0 && age < metaWindowMs)) throw new MetaError('window');
     };
     withinWindow();
-    const data = await this.request(
-      metaRoutes.send,
-      this.accountId + '/messages',
-      {
-        recipient: { id: recipientId },
-        message: { text },
-        ...(replyTo && { reply_to: { mid: replyTo } }),
-      },
-      withinWindow,
-    );
+    const sendMessage = (message: object) =>
+      this.request(
+        metaRoutes.send,
+        this.accountId + '/messages',
+        { recipient: { id: recipientId }, message, ...(replyTo && { reply_to: { mid: replyTo } }) },
+        withinWindow,
+      );
+    let data: unknown;
+    if (setupToken !== undefined || plainSetupLink) {
+      if (!setupToken || text !== metaWelcome || replyTo !== undefined) throw new MetaError('invalid');
+      const { plain, buttons } = setupMessages(setupToken);
+      // Instagram Web does not render button templates. A typed request for
+      // a setup link goes straight to the same private URL in plain text.
+      try {
+        data = await sendMessage(plainSetupLink ? plain : buttons);
+      } catch (error) {
+        if (plainSetupLink || !(error instanceof ButtonRejected)) throw error;
+        withinWindow();
+        data = await sendMessage(plain);
+      }
+    } else data = await sendMessage({ text });
     const result = receipt.safeParse(data).data;
     if (!result || result.recipient_id !== recipientId) throw new MetaError('unavailable');
     return { id: result.message_id };

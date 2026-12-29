@@ -14,7 +14,9 @@ import {
   waitlistEngine,
   type FormTransport,
 } from './waitlist';
-import { cancelHaircut, haircutRequest } from './salon-language';
+import { acceptsBooking, cancelHaircut, haircutRequest, combinedCut } from './salon-language';
+import { serviceRequest, servicePrompt, isServicePrompt } from './service-request';
+import { readPreferences } from './personal-setup';
 import { finishSalonBooking, salonStep, validSalon, type SalonDraft, type SalonAnswer } from './salon-flow';
 import { pendingFor } from './reconcile';
 import { isMetaChat, metaMode } from './meta-config';
@@ -53,6 +55,7 @@ const settings = z
         .regex(/^[\p{L}\d][\p{L}\p{M}\d &'’.-]+$/u),
       url: z.string().refine(validFormURL),
       button: z.enum(['Join waitlist', 'Sign up', 'Book appointment', 'Reserve']),
+      savedDetailsFor: z.enum(['restaurant', 'fitness', 'personal-care']).optional(),
       timeZone: z
         .string()
         .max(64)
@@ -108,10 +111,12 @@ const valid = (r: Row, t: Thread, d: Draft) =>
             s.label === d.spec.label &&
             s.url === d.spec.url &&
             s.button === d.spec.button &&
-            s.timeZone === d.spec.timeZone,
+            s.timeZone === d.spec.timeZone &&
+            s.savedDetailsFor === d.spec.savedDetailsFor &&
+            (!d.saved || (!t.is_group && isMetaChat(t.id) && !!t.meta_recipient && metaMode() === 'active')),
         ));
-const needsPrivacy = (d: Pick<FormDraft, 'fields'>) =>
-  d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
+const needsPrivacy = (d: Pick<FormDraft, 'fields' | 'saved'>) =>
+  !!d.saved || d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
 const cancel =
   /^\/?(?:cancel(?: (?:my |the )?(?:request|draft|booking|booking request|waitlist|appointment))?|stop|never ?mind|nvm|forget it|no(?:pe)?|nah|don['’]?t(?: send(?: it)?)?)[. !?]*$/i;
 // A courtesy message can arrive in the same webhook batch as the last
@@ -128,6 +133,7 @@ const requestLink = {
 const choosePlace = 'Which place is the waitlist for?';
 const unsupported = 'I couldn’t verify that form. Finish on the site and keep your details there.';
 const expired = 'I closed that request and cleared the details. Send the request again to start over.';
+const profileChanged = 'Your setup changed, so I stopped before booking. Ask me again for a fresh spot.';
 
 function intent(raw: string): FormSpec['button'] | undefined {
   const s = actionInstruction(raw.replace(/https?:\/\/\S+/gi, ' '))
@@ -175,19 +181,50 @@ function matchName(text: string, label: string) {
   return clean(text).includes(clean(label));
 }
 
-// Save either a single question or a one-shot dispatch. An answer to the
-// final question is the trigger. A complete initial request needs no round trip.
+// Only configured, fixed-service, ordinary booking forms may reuse contact
+// details. Signups and forms with service, consent or email fields are excluded.
+async function prepareContact(c: PoolClient, t: Thread, d: FormDraft, actor: string) {
+  if (
+    t.is_group ||
+    !isMetaChat(t.id) ||
+    !t.meta_recipient ||
+    metaMode() !== 'active' ||
+    !d.spec.savedDetailsFor ||
+    !['Reserve', 'Book appointment'].includes(d.spec.button) ||
+    !needsPrivacy(d) ||
+    d.fields.some((f) => f === 'email' || f === 'service')
+  )
+    return;
+  const profile = await readPreferences(c, actor);
+  if (!profile) return;
+  const name = !!profile.name && d.fields.includes('name');
+  const phone = !!profile.phone && d.fields.includes('phone');
+  if (!name && !phone) return;
+  d.saved = { revision: profile.revision, name, phone };
+  // The intake sees only fields still needed. The merchant schema will
+  // independently check the full set immediately before the single POST.
+  d.fields = d.fields.filter((f) => !(f === 'name' && name) && !(f === 'phone' && phone));
+}
+
+// A draft using saved details must show a review even when complete.
 async function store(
   c: PoolClient,
   t: Thread,
   m: Message,
   d: FormDraft,
-  options: { previous?: Row; last?: Message; retry?: boolean; lead?: Message; prefix?: string } = {},
+  options: {
+    previous?: Row;
+    last?: Message;
+    retry?: boolean;
+    lead?: Message;
+    prefix?: string;
+    confirmed?: boolean;
+  } = {},
 ): Promise<Reply> {
   const { previous, last, lead, retry, prefix } = options;
   const id = previous?.id ?? randomUUID();
   const sources = [...(previous?.sources ?? (lead ? [lead.id] : [])), m.id];
-  const submit = !missingField(d);
+  const submit = !missingField(d) && (!d.saved || !!options.confirmed);
   if (submit) {
     if (previous && (!last || !d.question || d.question !== last.text)) throw Error('Missing form question');
     d.delivery = last ? { prompt: { id: last.id, text: last.text } } : {};
@@ -236,7 +273,19 @@ export async function formTurn(
   const last = recent.at(-1);
   const age = Date.now() - Date.parse(m.at);
   const haircut = async (d?: SalonDraft): Promise<Reply | FormSearch | null> => {
-    const step = salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon);
+    const preferences = await readPreferences(c, actor);
+    if (d && d.saved?.revision !== preferences?.revision) {
+      if (row) await remove(c, row.id);
+      return safeReply(profileChanged);
+    }
+    const setup = preferences && {
+      revision: preferences.revision,
+      area: preferences.area,
+      calendar: preferences.calendar,
+      name: !!preferences.name,
+      phone: !!preferences.phone,
+    };
+    const step = salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon, setup);
     const persist = async (client: PoolClient, answer: SalonAnswer): Promise<Reply> => {
       if (!answer.draft) {
         if (row) await remove(client, row.id);
@@ -278,6 +327,10 @@ export async function formTurn(
             (row && (!current?.payload.equals(row.payload) || Date.now() - +row.created_at >= 600000))
           )
             return null;
+          if (setup && (await readPreferences(client, actor))?.revision !== setup.revision) {
+            if (current) await remove(client, current.id);
+            return safeReply(profileChanged);
+          }
           return persist(client, answer);
         };
       },
@@ -316,7 +369,16 @@ export async function formTurn(
       return haircut(d);
     }
     const field = missingField(d);
-    if (!field || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
+    if ((!field && !d.saved) || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
+    if (d.saved) {
+      if (cancelHaircut(text)) return close('Got it, nothing booked.');
+      if ((await readPreferences(c, actor))?.revision !== d.saved.revision) return close(profileChanged);
+      if (
+        /\b(?:different|change|new|instead|don['’]t use)\b.*\b(?:number|phone|details|name)\b/i.test(text)
+      ) {
+        return close('I stopped this request. Update your saved details in setup and ask again.');
+      }
+    }
     const checkIn = !m.voiceKey && ((!text && !!m.text.trim()) || formCheckIn(text));
     // Never use an old review or an answer belonging to a different member.
     const prompt = t.is_group && m.replyTo ? recent.find((h) => h.id === m.replyTo) : last;
@@ -367,6 +429,10 @@ export async function formTurn(
       if (edit === 'phone') delete d.mobileProof;
       return ask();
     }
+    if (!field && d.saved) {
+      if (!acceptsBooking(text)) return ask();
+      return store(c, t, m, d, { previous: row, last: prompt, confirmed: true });
+    }
     const needsNotice = d.snappy && !d.values.phone;
     const disclosed = needsNotice && wasMobileNotice(d, prompt.text);
     const ok = answerFields(d, text, m.at);
@@ -380,6 +446,10 @@ export async function formTurn(
     return ask(!ok);
   }
   if (continuationOnly) return m.replyTo ? null : undefined;
+  if (fresh && !m.voiceKey && combinedCut(text)) {
+    if (!(await admit())) return null;
+    return safeReply('I can only check one service at a time. Can you send just the one you want first?');
+  }
   if (
     fresh &&
     !m.voiceKey &&
@@ -419,8 +489,13 @@ export async function formTurn(
   const selecting = prior === choosePlace && /^[\p{L}\d &'’.-]{2,75}$/u.test(text);
   const url = link ? bookingPageURL(text) : undefined;
   const branchLead = isBranchQuestion(prior) && branchSelection(text) ? lead : undefined;
-  const join = !link || url ? joinRequest(text, branchLead, url) : undefined;
-  const kind = intent(text) ?? (link ? priorKind : selecting ? 'Join waitlist' : undefined);
+  const service = serviceRequest(text);
+  const readOnly = service === 'sensitive' || (link && isServicePrompt(prior));
+  const join = !readOnly && (!link || url) ? joinRequest(text, branchLead, url) : undefined;
+  const kind =
+    service || readOnly
+      ? 'Book appointment'
+      : (intent(text) ?? (link ? priorKind : selecting ? 'Join waitlist' : undefined));
   const followUp = ((link && priorKind === kind) || selecting) && !intent(text);
   const initialAction = lead && wantsAction(addressedText(lead.text, botHandle() ?? 'hugo') ?? lead.text);
   const action = wantsAction(text) || (followUp && initialAction);
@@ -459,9 +534,17 @@ export async function formTurn(
     if (selecting && (await admit())) return safeReply(bigWayAnswer(text));
     return;
   }
-  const matches = destinations().filter(
-    (s) => s.button === kind && (link ? s.url === url?.href : matchName(text, s.label)),
-  );
+  // Medical appointments and links shared in response to a read-only
+  // handoff prompt must never enter the merchant checkout path.
+  const matches = readOnly
+    ? []
+    : destinations().filter(
+        (s) => s.button === kind && (link ? s.url === url?.href : matchName(text, s.label)),
+      );
+  if (service && !link && !matches.length && !t.is_group) {
+    if (!(await admit())) return null;
+    return safeReply(servicePrompt(service === 'sensitive'));
+  }
   if (!matches.length && !link && kind === 'Reserve') return; // Existing venue, flight and hotel tools.
   if (!(await admit())) return null;
   if (link && !url)
@@ -506,6 +589,7 @@ export async function formTurn(
     const initial = followUp ? lead : undefined;
     if (initial) seedFields(d, initial.text, initial.at);
     seedFields(d, text, m.at);
+    await prepareContact(c, t, d, actor);
     return store(c, t, m, d, { lead: initial });
   } catch {
     return safeReply(unsupported + (spec ? '\n' + spec.url : ''));
@@ -556,7 +640,7 @@ export async function checkedMetaFormQuestion(
 ): Promise<boolean> {
   if (marker.submit !== false) return false;
   const d = await metaDraft(c, t, source, marker);
-  return !!d?.question && d.question === text && (isSalon(d) || !!missingField(d));
+  return !!d?.question && d.question === text && (isSalon(d) || !!d.saved || !!missingField(d));
 }
 
 // Only before a submission attempt. A failed history read must not retain
@@ -612,7 +696,7 @@ export async function checkedFormReply(
     );
   });
   if (!unchanged) return clear(false);
-  if (!marker.submit) return !!d.question && (isSalon(d) || !!missingField(d));
+  if (!marker.submit) return !!d.question && (isSalon(d) || !!d.saved || !!missingField(d));
   const answer = chat.find((m) => m.id === source)!;
   const prompt = d.delivery?.prompt;
   const sent = prompt && chat.find((m) => m.self && m.id === prompt.id);
@@ -641,9 +725,21 @@ export async function checkedFormReply(
     valid(row, t, d) &&
     (isSalon(d) || validSlot(d, new Date().toISOString())) &&
     !(await c.query(pendingFor('$1') + ' LIMIT 1', [t.id])).rowCount;
+  const actor = mac('reservation-actor', answer.senderId);
+  const stillCurrent = async () =>
+    (await beforeFill()) && (!d.saved || (await readPreferences(c, actor))?.revision === d.saved.revision);
   if (isSalon(d)) {
-    const actor = mac('reservation-actor', answer.senderId);
-    return clear(await finishSalonBooking(d, row.id, actor, t, beforeFill, transport?.salon));
+    if (d.saved) {
+      const preferences = await readPreferences(c, actor);
+      if (!preferences || d.saved.revision !== preferences.revision) return clear(profileChanged);
+      if (d.saved.name || d.saved.phone) {
+        if (d.expect !== 'confirm') return clear(false);
+        d.contact ??= {};
+        if (d.saved.name) d.contact.name ??= preferences.name;
+        if (d.saved.phone) d.contact.phone ??= preferences.phone;
+      }
+    }
+    return clear(await finishSalonBooking(d, row.id, actor, t, stillCurrent, transport?.salon));
   }
   if (d.snappy) {
     // A number can arrive before the rest of the details. Bind it to
@@ -687,13 +783,21 @@ export async function checkedFormReply(
       'You’re on the waitlist at ' + d.spec.label + ' for ' + d.values.partySize + '. Watch for their text.',
     );
   }
+  if (d.saved) {
+    if (!acceptsBooking(answer.text) || !prompt || !prompt.text.endsWith(chatVoice(formPrompt(d))))
+      return clear(false);
+    const profile = await readPreferences(c, actor);
+    if (!profile || d.saved.revision !== profile.revision) return clear(profileChanged);
+    if (d.saved.name) d.values.name = profile.name;
+    if (d.saved.phone) d.values.phone = profile.phone;
+  }
   const status = await submitForm(
     d.spec,
     d.fingerprint,
     d.values,
     row.id,
     documentTransport(transport),
-    beforeFill,
+    stillCurrent,
   );
   if (status === 'unknown')
     return clear('I didn’t get a clear receipt. Check with ' + d.spec.label + ' before trying again.');

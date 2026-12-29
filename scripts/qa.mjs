@@ -197,6 +197,9 @@ function run() {
     'tsx',
     '--test',
     '--test-reporter=spec',
+    // Avoid launching a full set of Chrome workers alongside other tests.
+    // Keep the same application deadlines and all browser assertions.
+    '--test-concurrency=3',
     ...list.map((file) => join('tests', file)),
   ];
   suite('Conversations', nodeTests(['simulations.test.ts']), { IGBOT_WRITE_RESULTS: '1' });

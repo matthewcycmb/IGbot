@@ -12,7 +12,8 @@ import {
 } from './request-form';
 
 export type FormDraft = Awaited<ReturnType<typeof inspectForm>> & {
-  spec: FormSpec & { timeZone: string };
+  spec: FormSpec & { timeZone: string; savedDetailsFor?: 'restaurant' | 'fitness' | 'personal-care' };
+  saved?: { revision: string; name: boolean; phone: boolean };
   values: FormValues;
   delivery?: { prompt?: { id: string; text: string } };
   question?: string;
@@ -501,6 +502,25 @@ export function wasMobileNotice(d: FormDraft, text: string) {
 
 export function formPrompt(d: FormDraft, retry = false) {
   const missing = missingFields(d);
+  if (d.saved && !missing.length) {
+    const { date, time, partySize } = d.values;
+    if (!date || !time) throw Error('Missing reservation time');
+    const details = d.saved.name && d.saved.phone ? 'name and number' : d.saved.name ? 'name' : 'number';
+    const action = d.spec.button === 'Reserve' ? 'a reservation' : 'an appointment';
+    return (
+      'I can request ' +
+      action +
+      ' at ' +
+      d.spec.label +
+      (partySize ? ' for ' + partySize : '') +
+      displaySlot(date, time, d.spec.timeZone) +
+      '. I’ll send your saved ' +
+      details +
+      ' to ' +
+      new URL(d.spec.url).hostname +
+      '. Works for u?'
+    );
+  }
   if (!missing.length) throw Error('No missing form field');
   const { label, button } = d.spec;
   const where = button === 'Join waitlist' ? label + '’s waitlist' : label;
@@ -519,6 +539,7 @@ export function formPrompt(d: FormDraft, retry = false) {
           ? ' Please label the name and service.'
           : '');
   if (d.snappy || d.question) return prompt;
+  if (d.saved) return prompt + ' I’ll check with you before sending it.';
   return (
     prompt +
     ' I’ll send the request to ' +

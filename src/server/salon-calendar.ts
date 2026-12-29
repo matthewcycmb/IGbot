@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { controlDb } from './db';
+import { readPreferences } from './personal-setup';
 import type { SalonSlot, SalonVenue, SalonWindow } from './salon-types';
 
 const api = 'https://backend.composio.dev/api/v3';
@@ -70,7 +72,10 @@ async function calendar(actorKey: string) {
   const key = process.env.HUGO_SALON_COMPOSIO_API_KEY;
   const auth = process.env.HUGO_SALON_GOOGLECALENDAR_AUTH_CONFIG_ID;
   if (!key || !/^[!-~]{1,512}$/.test(key) || !auth || !/^ac_[\w-]{1,128}$/.test(auth)) return;
-  const user = salonCalendarOwner(actorKey);
+  const selfServe = process.env.HUGO_PERSONAL_SETUP === '1';
+  const binding = selfServe ? (await readPreferences(controlDb(), actorKey))?.connection : undefined;
+  if (selfServe && !binding) return;
+  const user = salonCalendarOwner(binding?.ownerKey ?? actorKey);
   const signal = AbortSignal.timeout(6000);
   const headers = { 'x-api-key': key, 'content-type': 'application/json' };
   async function request(path: string, body?: object) {
@@ -97,7 +102,8 @@ async function calendar(actorKey: string) {
     limit: '2',
   });
   const [account] = connections.parse(await request('/connected_accounts?' + query)).items;
-  if (account.user_id !== user || account.auth_config.id !== auth) return;
+  if ((binding && binding.id !== account.id) || account.user_id !== user || account.auth_config.id !== auth)
+    return;
   return async (endpoint: string, body?: object) => {
     if (
       process.env.HUGO_SALON_COMPOSIO_API_KEY !== key ||

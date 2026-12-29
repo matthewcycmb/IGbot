@@ -159,6 +159,12 @@ test('Meta excludes foreign senders, groups, echoes, self tests, receipts, hando
   assert.equal(parse(...unsupported, incoming).length, 1);
 });
 
+test('Maybe later postbacks stay silent and cannot open a private message window', () => {
+  const later = { ...header, postback: { mid: 'offer', title: 'Maybe later', payload: 'HUGO_SETUP_LATER' } };
+  assert.deepEqual(parse(later, later), []);
+  assert.deepEqual(parse(later, incoming), parse(incoming));
+});
+
 test('Meta ignores invalid event times and keeps the original timestamp on a delayed stop', () => {
   for (const bad of [
     undefined,

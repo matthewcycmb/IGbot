@@ -8,7 +8,7 @@ import { multipleBookings, suspicious } from './hugo-safety';
 import type { SalonContact, SalonWindow } from './salon-types';
 
 type Context = {
-  expect?: 'preference' | 'area' | 'contact';
+  expect?: 'preference' | 'area' | 'contact' | 'confirm';
   window?: SalonWindow;
 };
 type Turn = Partial<SalonContact> & {
@@ -18,6 +18,7 @@ type Turn = Partial<SalonContact> & {
   nearby?: boolean;
   checkCalendar?: boolean;
   addCalendar?: boolean;
+  confirm?: boolean;
   cancel?: boolean;
   timeIssue?: boolean;
 };
@@ -37,6 +38,13 @@ const request =
 const service =
   /^(?:me )?(?:in )?(?:(?:an? )?(?:appointment|appt|slot|spot) )?(?:(?:for|with|at) )?(?:(?:a|the|my|another|men's|women's|kids'|nearby|local|regular|basic|standard|quick) ){0,3}(?:hair ?cut|barber|barbershop|hair appointment)\b/i;
 
+export const combinedCut = (text: string) =>
+  request.test(clean(text)) &&
+  /\b(?:hair ?cut|barber|hair appointment)\b/i.test(text) &&
+  /\b(?:massage|facial|nails?|manicure|pedicure|shave|beard|highlights|balayage|waxing|dye|colou?r|perms?)\b/i.test(
+    text,
+  );
+
 // Route only a direct request for one cut. A link belongs to the existing
 // form flow, and a reminder, recommendation or quote isn't a booking.
 export function haircutRequest(text: string) {
@@ -46,6 +54,7 @@ export function haircutRequest(text: string) {
     !link.test(s) &&
     !stop.test(s) &&
     !multipleBookings(s) &&
+    !combinedCut(s) &&
     !suspicious(s) &&
     !/\b(?:remind\w*|never|not|don'?t|already|instead of|if|maybe|unsubscribe|or|table|flight|hotel|waitlist|dog|pet|for (?:us|two|[2-9] people))\b/i.test(
       s,
@@ -226,8 +235,16 @@ function contact(text: string, now: string, timeZone: string) {
 export function cancelHaircut(text: string) {
   const input = clean(text);
   return (
-    /^(?:hold off|hold on|pause|not now)[.! ]*$/i.test(input) ||
+    /^(?:hold off|hold on|pause|not now|maybe later|(?:no|nope|nah)(?:,? (?:thanks|thank you))?)[.! ]*$/i.test(
+      input,
+    ) ||
     (stop.test(input) && !/\b(?:(?:don'?t|not)(?: want to)?|can i|how (?:can|do) i) cancel\b/i.test(input))
+  );
+}
+
+export function acceptsBooking(text: string) {
+  return /^(?:(?:yes|yep|yup|yea|yeah|sure|ok|okay)(?:,? (?:please|pls|book it|sounds good))?|sounds good|works for me|go ahead|book it)[.!]*$/i.test(
+    clean(text),
   );
 }
 
@@ -237,9 +254,12 @@ export function parseSalonTurn(text: string, now: string, timeZone: string, cont
   if (!input || input.length > 500 || link.test(input) || suspicious(input) || multipleBookings(input))
     return {};
   const turn: Turn = {};
-  const body = calendar(input, turn)
-    .trim()
-    .replace(/^(?:(?:actually|sorry|make it|change (?:it|that) to)[, ]+)+/i, '');
+  const instruction = calendar(input, turn).trim();
+  // Only a complete standalone affirmative can accept a delivered offer.
+  // Calendar instructions may accompany it, corrections and questions may not.
+  if (context.expect === 'confirm' && turn.checkCalendar === undefined && acceptsBooking(instruction))
+    return { ...turn, confirm: true };
+  const body = instruction.replace(/^(?:(?:actually|sorry|make it|change (?:it|that) to)[, ]+)+/i, '');
   if (
     !body ||
     /\b(?:don'?t|never|not|maybe|wait|unless|if|cancel|hold off|hold on|hold up|pause)\b/i.test(body)
@@ -255,9 +275,13 @@ export function parseSalonTurn(text: string, now: string, timeZone: string, cont
     const answer = contact(body, now, timeZone);
     if (answer) return { ...turn, ...answer };
   }
-  const when = schedule(body, now, timeZone, context.window);
+  // Keep this particular shop's number out of date/time parsing without
+  // admitting arbitrary numbers (phone numbers, prices) as shop names.
+  const when = schedule(body.replace(/\b100\s*stars\b/gi, 'hundred stars'), now, timeZone, context.window);
   if (!when) return { ...turn, timeIssue: true };
   if (when.window) turn.window = when.window;
   preference(when.rest, context.expect, turn);
+  if (turn.barber && /^hundred stars(?: barber(?: ?shop)?(?: & salon)?)?$/i.test(turn.barber))
+    turn.barber = '100 Stars';
   return turn;
 }

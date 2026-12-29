@@ -1,0 +1,23 @@
+# Optional Hugo setup
+
+Someone who says hello in a new private chat sees **Set up Hugo** and **Maybe later**. A direct task goes straight to the task. The invitation stays out of groups and ongoing forms. Ignoring the invitation or tapping **Maybe later** leaves chat available and requires no reply. Ask for “set up Hugo” anytime. “Setup link” requests a plain URL for Instagram Web.
+
+Open the link in Safari or Chrome for Google sign-in. The page supports contact setup inside Instagram. Open only a link from Hugo and send its six-digit pairing message only to Hugo. The person can save a name, US or Canadian phone and city independently. Google Calendar is optional. Free/busy checks run on request. Automatic event creation for confirmed haircuts starts off.
+
+## Operator setup
+
+1. Apply the additive schema in `scripts/schema.sql` to the dedicated Hugo database before rolling out the worker. Grant the worker read and write access to `bot_customer_profiles` and `bot_setup_sessions`. Keep these tables inaccessible to public clients.
+2. Use active official Meta private DMs and the canonical HTTPS `APP_ORIGIN`. Set `HUGO_PERSONAL_SETUP=1` on that service. No new Instagram credentials, group routing or Google permissions are needed to chat.
+3. For Calendar, configure the separate [requester project](hugo-salon-calendar.md). Use a distinct linking key. The callback is `/api/hugo-connect` on that origin. The worker rechecks the private account and pinned ID before calendar access. Keep links and OAuth values out of logs.
+4. Configure [haircut partners](hugo-salon.md) separately. A verified, fee-free merchant, live slot and receipt are needed to report a completed booking. A public 100 Stars result opens the matching Setmore slot for the customer to finish. Unsupported pages, payments, verification and sensitive changes stay with the user.
+5. To reuse contact details on an approved [request form](hugo-computer-use.md), add `savedDetailsFor` with value `restaurant`, `fitness` or `personal-care` to its entry in `HUGO_REQUEST_FORMS`. Use this only for a fixed-service, fee-free reservation or appointment without extra terms. Hugo reviews what it can request and checks the submission receipt. Generic forms have no verified service duration, so they do not create calendar events.
+
+## Privacy and recovery
+
+The invitation is a one-use fragment with a ten-minute lifetime. A same-origin exchange sets a secure HTTP-only browser cookie. Only the original signed private DM sender can verify the browser. Five bad attempts close access. A new invitation replaces the old session. Pairing grants 15 minutes to manage encrypted preferences. Profile changes invalidate pending quotes that rely on the old revision. Disabling personal setup prevents use of saved preferences.
+
+The Google callback must arrive in the verified browser and match the live attempt. An unmatched or expired grant cannot be used by a worker. If an authorization was interrupted, review Google account access and remove any unused connection in Composio. A failed calendar write does not trigger another booking. Check Google before adding the event manually.
+
+Use **Forget my details** to remove the profile and disconnect its calendar. Existing bookings and events remain. A chat stop invalidates the setup session. For a stopped chat use the operator deletion process in `/data-deletion`, including removal of the linked Composio account. Retain the opt-out.
+
+Run `npm run qa` for the signed webhook, database, receipt, browser and mobile tests. Use simulated providers for submissions. Check a live private conversation separately with “setup link” and its pairing message. Close setup without saving for a read-only profile check.
