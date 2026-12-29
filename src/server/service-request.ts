@@ -5,6 +5,11 @@ import { actionInstruction } from './computer-request';
 // form submission or put a customer's reason for visiting into the reply.
 type Service = 'appointment' | 'sensitive';
 
+// Checkout accepts a narrower verb than public lookup. A subject, merchant
+// and remaining constraints still have to match before looking for a slot.
+export const linkedBookingVerb =
+  /^(?:(?:hey )?hugo[, ]+)?(?:(?:can|could|would|will) (?:you|u) )?(?:(?:please|pls) )?(?:book|schedule|reserve) (?:(?:me|us) )?(?:an? )?/;
+
 const booking =
   /^(?:(?:please|pls|plz) )?(?:(?:can|could|would|will) (?:u|you) |(?:i (?:want|need)(?: you)? to|i wanna|i(?:'d| would) like to|help me) )?(?:(?:please|pls|plz) )?(?:book|reserve|schedule|arrange|set up|set me up with|make (?:me )?(?:an? )?(?:appointment|appt)|sign (?:me|us) up for|get (?:me|us) (?:in(?:to)?|an?)) /;
 const otherTask =
@@ -12,6 +17,9 @@ const otherTask =
 const haircut = /\b(?:hair ?cut|barber|barbershop|hair appointment)\b/;
 const healthcare =
   /\b(?:dent(?:al|ist)|orthodontist|teeth cleaning|doctor|dr|gp|medical|clinic|physio(?:therapy|therapist)?|therap(?:ist|y)|counsell?ing|mental health|psychiatrist|psychologist|chiropractor|dermatologist|optometrist|eye exam|blood (?:test|work)|lab test|vaccin(?:e|ation)|check[ -]?up|rmt)\b/;
+export function healthcareRequest(value: string) {
+  return healthcare.test(value.toLowerCase().replace(/[._/-]+/g, ' '));
+}
 // These are the only labels passed to public menu matching. Never copy
 // user text, appointment notes, names, URLs or a previous turn into a hint.
 const labels = [
@@ -49,6 +57,9 @@ const labels = [
   'bike repair',
   'bike tune up',
 ] as const;
+export function supportedService(value: string) {
+  return labels.some((label) => label === value.toLowerCase());
+}
 type ServiceIntent = { kind: Service; label?: (typeof labels)[number] };
 const generic =
   /\b(?:spa|nails?|fitness|gym|workout|spin|personal trainer|class|lesson|tutor|dog groomer|vet(?:erinarian)?)\b/;

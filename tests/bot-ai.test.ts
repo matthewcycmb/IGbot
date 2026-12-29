@@ -108,10 +108,49 @@ test('capability questions describe the current chat without asking a model to g
   assert.equal(requests.length, 0);
 });
 
+test('booking capabilities reflect the chat and the configured submission paths', (t) => {
+  const env = process.env;
+  process.env = {
+    NODE_ENV: 'test',
+    HUGO_WEB_ENABLED: '1',
+    HUGO_WEB_AGENT: '1',
+    HUGO_CONCIERGE: '1',
+    HUGO_BIG_WAY_STORES: '5065',
+  };
+  t.after(() => {
+    process.env = env;
+  });
+  const ask = (text: string) => chatPolicyAnswer(text, true, true)!;
+  assert.match(ask('only waitlists?'), /Cal\.com.*Big Way waitlist/i);
+  assert.doesNotMatch(ask('what can you actually book?'), /tables/i);
+  process.env.BROWSERBASE_API_KEY = 'a'.repeat(32);
+  process.env.BROWSERBASE_PROJECT_ID = 'e02f176f-94b6-4ff1-a0ee-e8084839d5ff';
+  for (const question of [
+    'what can u do for me?',
+    'so just waitlists?',
+    'can you only do waitlists?',
+    'what else can you book?',
+    'what can you actually book/submit?',
+    'what can you actually submit for me?',
+  ]) {
+    assert.match(ask(question), /Cal\.com.*tables.*supported sites.*Big Way waitlist/i, question);
+  }
+  assert.doesNotMatch(chatPolicyAnswer('only waitlists?', false)!, /Cal\.com|tables|Big Way/i);
+  assert.doesNotMatch(chatPolicyAnswer('what can you book?', true)!, /Cal\.com|tables/i);
+  process.env.HUGO_LINK_CHECKOUT = '0';
+  assert.doesNotMatch(ask('what can you book?'), /Cal\.com|tables/i);
+  assert.match(ask('what can you book?'), /Big Way waitlist/i);
+  process.env.HUGO_WEB_ENABLED = '0';
+  assert.doesNotMatch(ask('what can you book?'), /Cal\.com|tables|Big Way/i);
+});
+
 test('capability questions never intercept concrete tasks or reported speech', () => {
   for (const q of [
     'open nuba.ca and find the menu',
     'can you book a table for me?',
+    'can you just join the waitlist?',
+    'what can you book for tomorrow at 7pm?',
+    'can you submit this form for me?',
     'can you use a browser to check nuba.ca?',
     'act on my behalf and pay for dinner',
     'what can you do in Vancouver?',

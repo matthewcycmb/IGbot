@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   inspectForm,
+  inspectPublishedForm,
   submitForm,
   validFormURL,
   validFormValue,
@@ -23,6 +24,48 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>
 <label>Phone<input name="phone" type="tel" required="required"></label>
 <button type="submit">Join waitlist</button>
 </form></main></body></html>`;
+
+test('public tools must agree with the requested action, visible form and exact page', async () => {
+  const page = html
+    .replace('Join our waitlist', 'Cafe')
+    .replace('<form ', '<form toolname="join_waitlist" tooldescription="Join the waitlist." toolautosubmit ');
+  const good = await inspectPublishedForm(spec.url, spec.button, page);
+  assert(good);
+  assert.deepEqual(good.spec, { ...spec, published: true });
+  assert.deepEqual(good.fields, ['partySize', 'email', 'phone']);
+  assert.equal(await inspectPublishedForm(spec.url, 'Sign up', page), undefined);
+  for (const change of [
+    page.replace('toolautosubmit', ''),
+    page.replace('toolautosubmit', 'toolautosubmit="false"'),
+    page.replace('join_waitlist', 'sign_up'),
+    page.replace('Join the waitlist.', 'Agree to marketing.'),
+    page.replace('Join waitlist', 'Sign up'),
+    page.replace('action="/waitlist"', 'action="/different"'),
+    page.replace('action="/waitlist"', 'action="https://other.example/waitlist"'),
+    page.replace('<h1>Cafe', '<h1>Send password'),
+    page.replace('<h1>Cafe', '<h1>Cove Dental'),
+    page.replace('<h1>Cafe', '<h1>Big deposit required'),
+    page.replace('</form>', 'By joining you agree to texts</form>'),
+    page.replace('</form>', '<input type="hidden" name="extra"></form>'),
+    page.replace('</form>', '<input name="password" required></form>'),
+    page.replace('tel" required="required"', 'tel"').replace('type="email" required', 'type="email"'),
+    page + '<script></script>',
+    page + '<form></form>',
+    html,
+  ])
+    assert.equal(await inspectPublishedForm(spec.url, spec.button, change), undefined, change);
+  for (const host of ['cal.com', 'example.setmore.com', 'www.opentable.ca', 'gosnappy.io']) {
+    assert.equal(await inspectPublishedForm('https://' + host + '/waitlist', spec.button, page), undefined);
+  }
+  await assert.rejects(inspectForm(spec, async () => page));
+  let dispatched = false;
+  const changed = await submitForm(good.spec, good.fingerprint, guest, id, async (_url, post) => {
+    dispatched ||= !!post;
+    return page.replace('max="8"', 'max="7"');
+  });
+  assert.equal(changed, 'failed');
+  assert.equal(dispatched, false);
+});
 
 test('only required values go to the approved path once and only after a fresh inspection', async () => {
   const calls: string[] = [];
@@ -281,6 +324,7 @@ test('no automatic retry or success claim after a dispatch without a matching re
     '<output>Confirmed different-id</output>',
     'Confirmed ' + id,
     '<output>Confirmed ' + id + '</output><p>Payment failed</p>',
+    '<title>Reservation rejected</title><output>Confirmed ' + id + '</output>',
     '<output hidden>Confirmed ' + id + '</output>',
   ]) {
     let posts = 0;
@@ -294,4 +338,29 @@ test('no automatic retry or success claim after a dispatch without a matching re
     assert.equal(result, 'unknown');
     assert.equal(posts, 1);
   }
+});
+
+test('published services keep the merchant clock and reject sensitive later answers before sending', async () => {
+  const page = `<meta name="hugo-guest-timezone" content="America/Toronto"><h1>Cove Studio</h1>
+    <form method="post" toolname="book_appointment" tooldescription="Book an appointment" toolautosubmit>
+      <input type="date" name="date" required><input type="time" name="time" required>
+      <input type="email" name="email" required><input name="service" required><button>Book appointment</button>
+    </form>`;
+  const link = 'https://www.samplecafe.ca/appointment';
+  const form = await inspectPublishedForm(link, 'Book appointment', page);
+  assert(form);
+  assert.equal(form.spec.publishedZone, 'America/Toronto');
+  for (const change of [
+    page.replace('America/Toronto', 'unknown/time'),
+    page.replace('<h1>', '<meta name="hugo-guest-timezone" content="America/Vancouver"><h1>'),
+  ])
+    assert.equal(await inspectPublishedForm(link, 'Book appointment', change), undefined);
+  const values = { date: '2029-05-21', time: '15:00', email: guest.email, service: 'dental exam' };
+  let posts = 0;
+  const refused = await submitForm(form.spec, form.fingerprint, values, id, async (_url, post) => {
+    if (post) posts++;
+    return page;
+  });
+  assert.equal(refused, 'failed');
+  assert.equal(posts, 0);
 });

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { AgentRequest } from './agent-types';
 import { bookingPageURL } from './booking-page';
 import { merchant, type ConciergeVenue } from './concierge-browser';
-import { serviceIntent } from './service-request';
+import { linkedBookingVerb, serviceIntent } from './service-request';
 import { suspicious } from './hugo-safety';
 
 const prefix = /^\/(?:[\w-]+\/)*$/;
@@ -134,18 +134,20 @@ export function agentSite(url: string, html: string, service: string): AgentSite
 // A natural-language request can skip the pasted link when an authorized
 // merchant is explicitly named. Never guess between branches or services.
 export function namedAgent(text: string) {
-  if (
-    !process.env.HUGO_AGENT_SITES ||
-    !/^\s*(?:hugo[, ]+)?(?:book|schedule|reserve)\s/i.test(text) ||
-    /https?:|www\.|\b(?:if|or|not|maybe|cancel|call|waitlist|instead|pay|deposit|check|show)\b/i.test(text) ||
-    suspicious(text)
-  )
-    return;
   const words = text
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/[.!?]+$/, '');
+  if (
+    !process.env.HUGO_AGENT_SITES ||
+    !linkedBookingVerb.test(words) ||
+    /https?:|www\.|\b(?:if|unless|or|not|never|don['’]?t|maybe|cancel|call|waitlist|instead|pay|deposit|check|show)\b/i.test(
+      text,
+    ) ||
+    suspicious(text)
+  )
+    return;
   const matches = configuredSites().filter((s) => {
     const topic =
       s.service === 'table' ? /\btable\b/.test(words) : (' ' + words + ' ').includes(' ' + s.service + ' ');

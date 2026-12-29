@@ -47,6 +47,50 @@ type Branch = (typeof bigWayBranches)[number];
 export const branchURL = ([, , id, force]: Branch) =>
   'https://gosnappy.io/lineup/?' + (force ? 'force=true&' : '') + 'storeId=' + id;
 
+// The directory and Snappy use different address and merchant labels. Pin
+// the observed exceptions to a store, never infer a match from a city or
+// a partial business name. These records do not enable any branch.
+type SnappyForm = {
+  address: string;
+  merchant?: string;
+  max: 8 | 10;
+};
+export const snappyForms: Partial<Record<Branch[2], SnappyForm>> = {
+  2979: { address: '7-4300 Kingsway Burnaby', merchant: 'Big Way Hot Pot 大味 (Burnaby)', max: 8 },
+  8273: { address: '4940 No. 3 Rd #123 Richmond', merchant: 'Big Way Hot Pot 大味 (Richmond）', max: 10 },
+  9043: { address: '778 Robson St Vancouver', max: 8 },
+  9371: { address: '2145 W 41st Ave Vancouver', max: 8 },
+  2863: { address: '8100 Ackroyd Rd Unit 175 Richmond', merchant: 'Big Way Hot Pot 大味 (Ackroyd)', max: 10 },
+  2983: {
+    address: '1571 Sandhurst Cir #105b Scarborough',
+    merchant: 'Big Way Hot Pot 大味 (Scarborough)',
+    max: 8,
+  },
+  2980: { address: '2155 Allison Rd #222 Vancouver', max: 8 },
+  5540: { address: '20202 66 Ave #130 Langley Twp', merchant: 'Big Way Hot Pot 大味 (Langley)', max: 8 },
+  9987: { address: '450-3778 Grande Promenade Burnaby', merchant: 'Big Way Hot Pot 大味 (Lougheed)', max: 8 },
+  7057: { address: '559 Bloor St W Toronto', merchant: 'Big Way Hot Pot (K-town)', max: 8 },
+  5947: { address: '4172 Lougheed Hwy. #236 Burnaby', max: 8 },
+  9912: { address: '1654 McKenzie Ave Victoria', max: 8 },
+  5157: { address: '4775 Yonge St #114 North York', max: 8 },
+  1250: { address: '5284 Hwy 7 unit 3 Markham', max: 8 },
+  3969: {
+    address:
+      'Anchor H. Unit 1& 2 5000 canoe pass way (Near No.3 Entry, 5000 Canoe Pass Wy Unit 1 & 2 Tsawwassen',
+    merchant: 'Big Way Hot Pot (Tsawwassen)',
+    max: 8,
+  },
+  1490: { address: '796 Main St, Park Royal S West Vancouver', max: 8 },
+  4573: { address: '235 Queen St W Toronto', merchant: 'Big Way Hot Pot (Queen St)', max: 8 },
+  9455: { address: '1436 Johnston Rd White Rock', max: 8 },
+  5871: { address: '5955 Latimer Dr #3 Mississauga', max: 8 },
+};
+
+export function snappyPartyLimit(url: string) {
+  const branch = bigWayBranches.find((b) => branchURL(b) === url);
+  return branch ? (snappyForms[branch[2]]?.max ?? 10) : 0;
+}
+
 export function branchName(name: string, source: string) {
   return name === 'Coquitlam' && /\bcoquitlam cent(?:re|er)\b/i.test(source) ? 'Coquitlam Centre' : name;
 }

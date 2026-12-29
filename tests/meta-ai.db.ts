@@ -199,6 +199,36 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     for (const table of ['bot_actions', 'bot_web_budget', 'chat_tasks'])
       assert.equal((await db().query('SELECT 1 FROM ' + table)).rowCount, 0);
   });
+  test('private booking capabilities answer without opening a checkout or calling a model', async (t) => {
+    const env = process.env;
+    process.env = {
+      ...env,
+      HUGO_WEB_ENABLED: '1',
+      HUGO_WEB_AGENT: '1',
+      HUGO_CONCIERGE: '1',
+      HUGO_BIG_WAY_STORES: '5065',
+    };
+    t.after(() => {
+      process.env = env;
+    });
+    const questions = ['only waitlists?', 'what can you actually book?', 'what can you submit?'];
+    for (const [index, question] of questions.entries()) {
+      assert(await send(index + 1, 'capability-' + index, question));
+      assert(
+        await processNext(api, {
+          ...model,
+          async decide() {
+            return assert.fail('Capability question sent to model');
+          },
+        }),
+      );
+    }
+    const answers = await replies();
+    assert.equal(answers.length, questions.length);
+    for (const answer of answers) assert.match(answer, /Cal\.com.*Big Way waitlist/i);
+    for (const table of ['bot_actions', 'bot_web_budget', 'chat_tasks', 'bot_booking_attempts'])
+      assert.equal((await db().query('SELECT 1 FROM ' + table)).rowCount, 0);
+  });
   test('a possible stop holds an unrelated group request until the route hold expires', async () => {
     await groupSetup();
     await unresolvedStop();

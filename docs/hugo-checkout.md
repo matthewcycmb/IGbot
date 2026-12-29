@@ -1,6 +1,6 @@
 # Booking and shopping links in Hugo
 
-In a private Instagram DM, send a service, time and the business's public booking link together. For example, “Hugo book me a haircut tomorrow afternoon” followed by a space and the link. Hugo can ask for the time or party size if missing. Give a different time to start a new quote. Review the business, time, price when available, and destination before saying yes. Send “stop” before submission to drop the request.
+In a private Instagram DM, send a service, time and the business's public booking link. You can also ask “Hugo, can you book me a massage tomorrow afternoon?” and send the link when Hugo asks. Send the link by itself. Hugo can ask for the time or party size if missing. Review the business, time, price when available, and destination before saying yes. Send “stop” before submission to drop the request.
 
 ## What can finish automatically
 
@@ -8,6 +8,8 @@ In a private Instagram DM, send a service, time and the business's public bookin
 | --- | --- | --- |
 | [Cal.com public event](https://cal.com/docs/agents) | Read the event's own agent instructions and availability. Book a single eligible individual event after collecting name, email and a separate approval. | Recheck the exact offer. Require the create response and a separate lookup by booking UID to show an accepted booking with the same event, times and attendee. Cal.com handles the invite. |
 | Compatible guest site | Discover the provider's service and a native booking form, read the openings in Browserbase, collect name and phone and wait for approval. No Square token or individual registry entry is needed on this path. | Recheck the declaration, terms and exact slot, then submit once. Require a matching receipt and reference. A requested private calendar entry follows verification. |
+| Published guest form | Join a waitlist, sign up, reserve a table or request an appointment on a compatible public page. Hugo shows the destination and asks before sending the details. | Recheck the signed conversation, merchant declaration and original form. Match the confirmation to the unique request ID. |
+| Enabled Big Way branch | Check the live queue for an immediate visit. Ask for missing details and show the text-message notice before accepting the mobile number. | Recheck the store, form, party size and terms. Match Snappy's returned store, number of guests and queue receipt. |
 | [Shopify product](https://shopify.dev/docs/agents/carts-and-checkout/permalinks) | Prepare a store link for one unambiguous, available physical item when the storefront advertises a compatible cart. | The buyer reviews shipping and price and pays on the store. Opening the link can replace their cart. Hugo never opens that cart or claims an order. |
 | Other sites | Use existing reviewed integrations, a direct link or [private handoff](hugo-web-agent.md) where available. | Opening a site, selecting an item or handing over a browser does not establish a completed transaction. |
 
@@ -22,6 +24,21 @@ See the [three runnable example forms](../src/app/guest/%5Bshop%5D/%5Bstep%5D/ro
 The merchant also has to opt in. It can publish `<meta name="hugo-guest-booking" content="v1">` in the head or a compatible, unambiguous native POST form declaring [WebMCP attributes](https://developer.chrome.com/docs/ai/webmcp/declarative-api) including `toolname`, `tooldescription` and `toolautosubmit`. Hugo parses the declaration as data. It does not execute tool descriptions or remote scripts. Outside Vancouver the declaration must specify `hugo-guest-timezone` and `hugo-guest-currency`. This version supports American time zones and CAD or USD.
 
 A server-rendered guest checkout needs a supported slot control, name and telephone fields, clear pay-later terms and no fee or deposit. Hugo keeps real contact data out of the isolated browser, validates the outbound form and posts to the checked endpoint. Unsupported layouts, conflicting details and unverified destinations fall back to the merchant. Check the independently configured provider flows before enabling their own write permissions.
+
+## Published forms
+
+The business can publish a single server-rendered HTML form with its name in one `h1`. The form must post back to the exact public HTTPS page. Hugo recognizes these [WebMCP declarations](https://developer.chrome.com/docs/ai/webmcp/declarative-api) with the boolean `toolautosubmit` attribute and the [supported inputs](../tests/published-forms.db.ts).
+
+| Tool name | Tool description | Visible button |
+| --- | --- | --- |
+| `join_waitlist` | Join the waitlist | Join waitlist |
+| `sign_up` | Sign up | Sign up |
+| `reserve_table` | Reserve a table | Reserve |
+| `book_appointment` | Book an appointment | Book appointment |
+
+The form must require an email address or a phone number. The customer supplies their own details and approves a separate review in the same DM. Hugo sends only required fields. A table needs party size, date and time. An appointment needs date and time. Dates and times on the review are local to the venue. An optional `hugo-guest-timezone` meta tag specifies the IANA time zone for a timed receipt. Without it, check the displayed calendar date carefully, especially across time zones. These forms provide no slot or duration data, so Hugo does not promise availability or create a calendar event.
+
+The merchant should deduplicate by the `Idempotency-Key` header and return `<output>Confirmed REQUEST_ID</output>` using that key as the request ID. Unclear results after dispatch remain unconfirmed and Hugo does not automatically retry. Check with the business before trying again. Set `HUGO_PUBLISHED_FORMS=0` to stop this route, including pending requests. Payment, authentication, additional terms, hidden inputs, unsupported constraints and ambiguous pages require a handoff.
 
 ## Operator controls and tests
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Page, Request } from 'playwright';
+import { snappyForms, snappyPartyLimit } from './big-way';
 import { enabledBranch } from './waitlist';
 import { tableBrowser } from './table-browser';
 import { createComputerChrome } from './computer-chrome';
@@ -19,6 +20,10 @@ const host = 'https://gosnappy.io';
 const join = host + '/v1/la/lineup';
 const terms = host + '/terms-of-service.html';
 const privacy = host + '/privacy-policy.html';
+const anchorURL = 'https://www.google.com/recaptcha/api2/anchor?';
+// UBC publishes this particular banner outside the form. Never follow it.
+const ubcBanner =
+  ' Skip the Wait. Enjoy a Free Drink. Tap to Learn https://drive.google.com/file/d/1iZYe48-RJSbBEMGEVHzM0JEeRORyJsrU/view';
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error('Snappy handoff required');
 }
@@ -39,8 +44,7 @@ function branch(url: string, street: string) {
 async function review(
   page: Page,
   url: string,
-  street: string,
-  store: string,
+  [store, street, number]: ReturnType<typeof branch>,
   filled?: Approval,
 ): Promise<Preview> {
   check(page.url() === url && page.context().pages().length === 1);
@@ -66,7 +70,6 @@ async function review(
                 frame.style.display === 'none' &&
                 frame.getClientRects().length === 0)),
         ) &&
-        controls.length === 16 &&
         controls.every(
           (n) =>
             n.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
@@ -77,6 +80,8 @@ async function review(
         Array.from(form.querySelectorAll<HTMLElement>('input#mobile[type=tel][formcontrolname=telephone]'))
           .length === 1 &&
         Array.from(form.querySelectorAll<HTMLElement>('button[type=submit]')).length === 1,
+      controlCount: controls.length,
+      formText: form.innerText.replace(/\s+/g, ' ').trim(),
       inputs: Array.from(form.querySelectorAll<HTMLElement>('input')).map(
         (el) => (el as HTMLInputElement).value,
       ),
@@ -95,20 +100,29 @@ async function review(
       footer: document.querySelector('footer')?.innerText.trim(),
     };
   });
-  const name = 'Big Way Hot Pot (' + store + ')';
+  const profile = snappyForms[number];
+  const name = profile?.merchant ?? 'Big Way Hot Pot (' + store + ')';
+  const short = profile?.max === 8;
+  const sizes = short ? '1 2 3 4 5 6 7 8' : '1 2 3 4 5 6 7 8 9 10';
   const consent =
     "By clicking Join the Waitlist, you agree to Snappy's Terms of Service and Privacy Policy, and to receive text messages from " +
     name +
     ', including waitlist updates, offers, and promotions. Msg & data rates may apply. Msg frequency varies. You may opt out at any time.';
   const copy =
-    'Join the waitlist A text notification will be sent when your table is ready. PARTY SIZE* 1 2 3 4 5 6 7 8 9 10 More than 10? Enter party size NAME* MOBILE NUMBER* +1 Join the waitlist ' +
-    consent;
+    'Join the waitlist A text notification will be sent when your table is ready. PARTY SIZE* ' +
+    sizes +
+    (short ? '' : ' More than 10? Enter party size') +
+    ' NAME* MOBILE NUMBER* +1 Join the waitlist ' +
+    consent +
+    (number === 2980 ? ubcBanner : '');
   const count = state.text.match(/ Parties Waiting (\d{1,4}) /);
   check(
     state.valid &&
-      state.address?.startsWith(street + ' ') &&
+      state.controlCount === (short ? 13 : 16) &&
+      (profile ? state.address === profile.address : state.address?.startsWith(street + ' ')) &&
       state.footer?.endsWith(name) &&
-      state.buttons.join(' ') === '1 2 3 4 5 6 7 8 9 10' &&
+      state.formText.endsWith(consent) &&
+      state.buttons.join(' ') === sizes &&
       state.selected.length === 1 &&
       state.links.join(' ') === terms + ' ' + privacy &&
       state.text.replace(/ Parties Waiting \d{1,4} /, ' ') === copy,
@@ -191,8 +205,8 @@ function sameRequest(request: Request, id: string, approval: Approval) {
 }
 
 async function session(url: string, street: string, approval?: Approval): Promise<Preview | Outcome> {
-  const [store, , number] = branch(url, street);
-  const id = String(number);
+  const location = branch(url, street);
+  const id = String(location[2]);
   const cloud = process.env.HUGO_CLOUD === '1';
   const engine = cloud ? tableBrowser(process.env, undefined, 'snappy') : undefined;
   check(!cloud || engine?.remote);
@@ -204,7 +218,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
     confirmed = false,
     blocked = false,
     opened = false,
-    verified = false;
+    verified = '';
   try {
     const context = await chrome.browser.newContext({
       permissions: [],
@@ -301,7 +315,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
           finished = true;
           return await route.abort();
         }
-        if (captcha && target.startsWith('https://www.google.com/recaptcha/api2/anchor?')) verified = true;
+        if (captcha && target.startsWith(anchorURL)) verified = target;
         const safe = Object.fromEntries(response.headers);
         for (const key of [
           'set-cookie',
@@ -318,18 +332,15 @@ async function session(url: string, street: string, approval?: Approval): Promis
       }
     });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 9000 });
-    await page
-      .locator('iframe[src^="https://www.google.com/recaptcha/api2/anchor?"]')
-      .waitFor({ state: 'attached' });
-    await page.waitForFunction(
-      () => document.querySelector('iframe[src*="/api2/anchor"]')?.getAttribute('title') === 'reCAPTCHA',
-    );
-    await page
-      .frameLocator('iframe[src^="https://www.google.com/recaptcha/api2/anchor?"]')
-      .locator('body')
-      .waitFor({ state: 'attached' });
-    const preview = await review(page, url, street, store);
-    check(!blocked && verified);
+    // An iframe can already have a body while the initial about:blank
+    // document is still waiting on Google's response.
+    const iframe = await page.locator(`iframe[title="reCAPTCHA"][src^="${anchorURL}"]`).elementHandle();
+    const frame = await iframe.contentFrame();
+    check(frame);
+    await frame.waitForURL((value) => value.href.startsWith(anchorURL), { waitUntil: 'commit' });
+    await frame.locator('body').waitFor({ state: 'attached' });
+    const preview = await review(page, url, location);
+    check(!blocked && verified && frame.url() === verified);
     if (!approval) return preview;
     check(
       preview.fingerprint === approval.fingerprint && (!approval.beforeFill || (await approval.beforeFill())),
@@ -341,9 +352,7 @@ async function session(url: string, street: string, approval?: Approval): Promis
       .click();
     await form.locator('input#name').fill(approval.name);
     await form.locator('input#mobile').fill(approval.phone);
-    check(
-      (await review(page, url, street, store, approval)).fingerprint === approval.fingerprint && !blocked,
-    );
+    check((await review(page, url, location, approval)).fingerprint === approval.fingerprint && !blocked);
     armed = true;
     await form.locator('button[type=submit]').click();
     for (let i = 0; i < 100 && !finished && !blocked; i++)
@@ -383,6 +392,7 @@ export async function submitSnappy(
         Object.keys(values).length === 3 &&
         party &&
         /^(?:[1-9]|10)$/.test(party) &&
+        Number(party) <= snappyPartyLimit(url) &&
         name &&
         validFormValue('name', name) &&
         phone &&

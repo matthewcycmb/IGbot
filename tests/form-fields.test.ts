@@ -427,6 +427,19 @@ test('Snappy can take every missing detail together after showing the notice', (
   assert(wasMobileNotice(d, d.question));
 });
 
+test('a waitlist retry shows the reviewed store limit and keeps the exact mobile disclosure', () => {
+  const d = draft(['partySize', 'name', 'phone']);
+  d.spec.button = 'Join waitlist';
+  d.snappy = { street: '123 Main', engine: 'local' };
+  d.partySize = { min: 1, max: 8 };
+  seedFields(d, 'join the waitlist for 9', now);
+  assert.equal(d.values.partySize, undefined);
+  const prompt = formPrompt(d, true);
+  assert.match(prompt, /1 to 8/);
+  assert(wasMobileNotice(d, prompt));
+  assert(!wasMobileNotice(d, prompt.replace('1 to 8', '1 to 10')));
+});
+
 test('Snappy can take a number first and ask only for the remaining details', () => {
   const d = draft(['partySize', 'name', 'phone']);
   d.spec.button = 'Join waitlist';

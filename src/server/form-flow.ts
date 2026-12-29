@@ -24,7 +24,9 @@ import {
 } from './linked-checkout';
 import { calLink } from './cal-link';
 import { guestRequestURL } from './guest-discovery';
+import { matchPublishedRequest } from './published-request';
 import { tableIntake, validTableIntake, type TableIntake } from './table-intake';
+import { serviceIntake, serviceLink, validServiceIntake, type ServiceIntake } from './service-intake';
 import { guestReader } from './concierge-browser';
 import { calendarProvider, setmoreProvider } from './public-calendar-guard';
 import { bookingHelp, liveRequest } from './web-agent';
@@ -65,7 +67,7 @@ import {
   type FormTransport,
 } from './waitlist';
 import { acceptsBooking, cancelHaircut, haircutRequest, combinedCut, parseSalonTurn } from './salon-language';
-import { serviceIntent, servicePrompt, isServicePrompt } from './service-request';
+import { serviceIntent, servicePrompt, isServicePrompt, supportedService } from './service-request';
 import { readPreferences } from './personal-setup';
 import { finishSalonBooking, salonStep, validSalon, type SalonDraft, type SalonAnswer } from './salon-flow';
 import { pendingFor } from './reconcile';
@@ -80,6 +82,7 @@ import { recordVerifiedBooking, type ReceiptRecorder } from './confirmation-imag
 import {
   bigWayBranches,
   branchURL,
+  snappyPartyLimit,
   bigWayAnswer,
   isBigWay,
   isBranchQuestion,
@@ -88,7 +91,14 @@ import {
 import { actionInstruction } from './computer-request';
 import { admitBrowser, browserLimitReply } from './computer-use';
 import { bookingPageURL, inspectBookingPage } from './booking-page';
-import { inspectForm, submitForm, validFormURL, type FormSpec } from './request-form';
+import {
+  inspectForm,
+  inspectPublishedForm,
+  publishedEndpoint,
+  submitForm,
+  validFormURL,
+  type FormSpec,
+} from './request-form';
 import {
   answerFields,
   wasMobileNotice,
@@ -138,13 +148,62 @@ function destinations(): FormDraft['spec'][] {
   }
 }
 
+function canUsePublishedForm(t: Thread, url: string) {
+  return (
+    linksEnabled() &&
+    process.env.HUGO_PUBLISHED_FORMS !== '0' &&
+    process.env.HUGO_BROWSER_BOOKING !== '0' &&
+    !t.is_group &&
+    isMetaChat(t.id) &&
+    !!t.meta_recipient &&
+    metaMode() === 'active' &&
+    bookingPageURL(url)?.href === url &&
+    publishedEndpoint(url) &&
+    !destinations().some((s) => s.url === url)
+  );
+}
+const needsReview = (d: FormDraft) => !!d.saved || !!d.spec.published;
+
+async function publishedDraft(
+  t: Thread,
+  url: URL,
+  button: FormSpec['button'],
+  read: ReturnType<typeof guestReader>,
+  instruction: string,
+  at: string,
+  timeZone: string,
+): Promise<FormDraft | undefined> {
+  if (
+    !canUsePublishedForm(t, url.href) ||
+    suspicious(instruction) ||
+    privateDetails(instruction) ||
+    multipleBookings(instruction) ||
+    serviceIntent(instruction)?.kind === 'sensitive'
+  )
+    return;
+  const html = await read(url, undefined, AbortSignal.timeout(5000)).catch(() => undefined);
+  if (!html) return;
+  const form = await inspectPublishedForm(url.href, button, html);
+  if (!form) return;
+  const draft: FormDraft = {
+    ...form,
+    spec: { ...form.spec, timeZone: form.spec.publishedZone ?? timeZone },
+    values: {},
+  };
+  if (matchPublishedRequest(draft, instruction, at)) return draft;
+}
+
 type Row = { id: string; payload: Buffer; sources: string[]; created_at: Date };
 type Reply = Omit<BotReply, 'quoteId'>;
-type LinkIntent = PickupDraft | LinkedDraft | TestOrder | TableIntake;
+type LinkIntent = PickupDraft | LinkedDraft | TestOrder | TableIntake | ServiceIntake;
 type Draft = FormDraft | SalonDraft | WebCancelDraft | LinkIntent;
 const isLinked = (d: Draft): d is LinkIntent =>
   'kind' in d &&
-  (d.kind === 'pickup' || d.kind === 'linked' || d.kind === 'test-order' || d.kind === 'table-intake');
+  (d.kind === 'pickup' ||
+    d.kind === 'linked' ||
+    d.kind === 'test-order' ||
+    d.kind === 'table-intake' ||
+    d.kind === 'service-intake');
 const isSalon = (d: Draft): d is SalonDraft => 'kind' in d && d.kind === 'haircut';
 const isCancellation = (d: Draft): d is WebCancelDraft => 'kind' in d && d.kind === 'web-cancel';
 export type FormSearch = {
@@ -170,6 +229,7 @@ const validIntent = (d: LinkIntent, t: Thread) => {
   if (d.kind === 'pickup') return linksEnabled() && validPickup(d);
   if (d.kind === 'test-order') return canTestOrder(t.id);
   if (d.kind === 'table-intake') return linksEnabled() && validTableIntake(d) && practiceAllowed(d.url, t);
+  if (d.kind === 'service-intake') return linksEnabled() && validServiceIntake(d);
   return validLinked(d) && (d.target.kind !== 'guest' || practiceAllowed(d.target.venue.url, t));
 };
 const valid = (r: Row, t: Thread, d: Draft) =>
@@ -183,16 +243,18 @@ const valid = (r: Row, t: Thread, d: Draft) =>
         ? !t.is_group && isMetaChat(t.id) && validSalon(d, t.id)
         : d.snappy
           ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
-          : destinations().some(
-              (s) =>
-                s.label === d.spec.label &&
-                s.url === d.spec.url &&
-                s.button === d.spec.button &&
-                s.timeZone === d.spec.timeZone &&
-                s.savedDetailsFor === d.spec.savedDetailsFor &&
-                (!d.saved ||
-                  (!t.is_group && isMetaChat(t.id) && !!t.meta_recipient && metaMode() === 'active')),
-            ));
+          : d.spec.published
+            ? !d.saved && !d.spec.savedDetailsFor && canUsePublishedForm(t, d.spec.url)
+            : destinations().some(
+                (s) =>
+                  s.label === d.spec.label &&
+                  s.url === d.spec.url &&
+                  s.button === d.spec.button &&
+                  s.timeZone === d.spec.timeZone &&
+                  s.savedDetailsFor === d.spec.savedDetailsFor &&
+                  (!d.saved ||
+                    (!t.is_group && isMetaChat(t.id) && !!t.meta_recipient && metaMode() === 'active')),
+              ));
 const needsPrivacy = (d: Pick<FormDraft, 'fields' | 'saved'>) =>
   !!d.saved || d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
 const cancel =
@@ -284,7 +346,7 @@ async function prepareContact(c: PoolClient, t: Thread, d: FormDraft, actor: str
   d.fields = d.fields.filter((f) => !(f === 'name' && name) && !(f === 'phone' && phone));
 }
 
-// A draft using saved details must show a review even when complete.
+// Saved details and a new destination both require a review before submission.
 async function store(
   c: PoolClient,
   t: Thread,
@@ -302,7 +364,7 @@ async function store(
   const { previous, last, lead, retry, prefix } = options;
   const id = previous?.id ?? randomUUID();
   const sources = [...(previous?.sources ?? (lead ? [lead.id] : [])), m.id];
-  const submit = !missingField(d) && (!d.saved || !!options.confirmed);
+  const submit = !missingField(d) && (!needsReview(d) || !!options.confirmed);
   if (submit) {
     if (previous && (!last || !d.question || d.question !== last.text)) throw Error('Missing form question');
     d.delivery = last ? { prompt: { id: last.id, text: last.text } } : {};
@@ -374,6 +436,7 @@ export async function formTurn(
   async function persistLink(
     client: PoolClient,
     answer: LinkedAnswer | { text: string; draft?: LinkIntent; issue?: 'payment' },
+    leadId?: string,
   ): Promise<Reply | null> {
     const current = await lookup(client, t, m.senderId);
     if (
@@ -416,14 +479,15 @@ export async function formTurn(
     const id = row?.id ?? randomUUID();
     const submit = !!d.delivery;
     if (!submit) d.question = chatVoice(answer.text);
+    const sources = [...(row?.sources ?? (leadId ? [leadId] : [])), m.id];
     await client.query(
       `INSERT INTO bot_actions(id,chat_id,requester,sources,payload,state) VALUES($1,$2,$3,$4,$5,'draft')
       ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,payload=excluded.payload,updated_at=now()`,
-      [id, t.id, requester(m.senderId), [...(row?.sources ?? []), m.id], seal(binding(t, id), d)],
+      [id, t.id, requester(m.senderId), sources, seal(binding(t, id), d)],
     );
     const ready =
       (d.kind === 'linked' && d.expect === 'confirm') || (d.kind === 'pickup' && d.step === 'approve');
-    const approvalTurns = submit || ready ? (row?.sources.length ?? 0) + 1 : undefined;
+    const approvalTurns = submit || ready ? sources.length : undefined;
     return {
       text: d.question ?? answer.text,
       form: { id, submit, sender: m.senderId, ...(approvalTurns && { approvalTurns }) },
@@ -616,23 +680,53 @@ export async function formTurn(
         return close(expired);
       }
       if (isLinked(d)) {
-        if (d.kind === 'table-intake') {
-          const answer = tableIntake(text, m.at, timeZone, d);
-          if (!answer) return close(expired);
+        if (d.kind === 'table-intake' || d.kind === 'service-intake') {
+          const answer =
+            d.kind === 'service-intake' ? serviceLink(text, d) : tableIntake(text, m.at, timeZone, d);
+          if (!answer) return close('I stopped that request. Nothing booked.');
           const { instruction, url } = answer;
-          if (!practiceAllowed(url ?? answer.draft?.url, t))
+          if (!practiceAllowed(url ?? ('draft' in answer ? answer.draft?.url : undefined), t))
             return close('That’s a private practice site. Send the business’s public booking link instead.');
           if (!instruction || !url) return persistLink(c, answer);
           if (calendarProvider(url) === setmoreProvider) return close(answer.text);
+          const requestedAt = d.kind === 'service-intake' ? d.requestedAt : m.at;
           return {
             sources: row.sources,
             run: async () => {
-              if (!(await admitBrowser(t, actor))) {
+              if (!calLink(url) && !(await admitBrowser(t, actor))) {
                 const text = await browserLimitReply(t, actor);
                 return (client) => persistLink(client, { text: text + ' Nothing booked.' });
               }
               const read = guestReader(url, documentTransport(transport));
-              const result = await startLinked(instruction, m.at, timeZone, read, transport?.linked);
+              const result = await startLinked(instruction, requestedAt, timeZone, read, transport?.linked);
+              if (!result && !calLink(url)) {
+                const next = await publishedDraft(
+                  t,
+                  new URL(url),
+                  d.kind === 'table-intake' ? 'Reserve' : 'Book appointment',
+                  read,
+                  instruction,
+                  requestedAt,
+                  timeZone,
+                );
+                if (next)
+                  return async (client) => {
+                    const current = await lookup(client, t, m.senderId);
+                    if (
+                      current?.id !== row.id ||
+                      !current.payload.equals(row.payload) ||
+                      !valid(current, t, d)
+                    )
+                      return null;
+                    return store(client, t, m, next, { previous: row });
+                  };
+              }
+              if (!result && d.kind === 'service-intake' && !calLink(url)) {
+                // An unrecognized page can still offer a read-only handoff.
+                // Reuse the public read and retire this intake before replying.
+                const help = await bookingHelp(new URL(url), { read, service: d.service, goal: 'booking' });
+                return async (client) => (await persistLink(client, help)) && help;
+              }
               return (client) => persistLink(client, result ?? { text: answer.text });
             },
           };
@@ -655,7 +749,7 @@ export async function formTurn(
       return haircut(d);
     }
     const field = missingField(d);
-    if ((!field && !d.saved) || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
+    if ((!field && !needsReview(d)) || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
     if (d.saved) {
       if (cancelHaircut(text)) return close('Got it, nothing booked.');
       if ((await readPreferences(c, actor))?.revision !== d.saved.revision) return close(profileChanged);
@@ -715,13 +809,17 @@ export async function formTurn(
       if (edit === 'phone') delete d.mobileProof;
       return ask();
     }
-    if (!field && d.saved) {
+    if (!field && needsReview(d)) {
       if (!acceptsBooking(text)) return ask();
       return store(c, t, m, d, { previous: row, last: prompt, confirmed: true });
     }
     const needsNotice = d.snappy && !d.values.phone;
     const disclosed = needsNotice && wasMobileNotice(d, prompt.text);
     const ok = answerFields(d, text, m.at);
+    if (d.spec.published && d.values.service && !supportedService(d.values.service))
+      return close(
+        'I can’t verify that service. Please finish directly on the site. Nothing was sent.\n' + d.spec.url,
+      );
     if (needsNotice && d.values.phone) {
       if (!disclosed) {
         delete d.values.phone;
@@ -838,21 +936,13 @@ export async function formTurn(
   }
   // Public Cal.com events have their own read budget. A calendar API
   // request must not consume one of the customer's cloud browser sessions.
-  const calendarURL =
-    agentEnabled && linksEnabled() && wantsAction(text) && !privateDetails(text) && calLink(text);
-  if (
-    calendarURL &&
-    !multipleBookings(text) &&
-    !suspicious(text) &&
-    serviceIntent(text)?.kind !== 'sensitive'
-  ) {
-    if (!(await admit())) return null;
+  function calendarSearch(instruction: string, calendarURL: string, initial?: Message): FormSearch {
     return {
-      sources: [],
+      sources: initial ? [initial.id] : [],
       run: async () => {
         const result = await startLinked(
-          text,
-          m.at,
+          instruction,
+          initial?.at ?? m.at,
           timeZone,
           async () => {
             throw Error('Unexpected website');
@@ -865,10 +955,20 @@ export async function formTurn(
             result ?? {
               text: 'I couldn’t match that request to a single appointment. Nothing booked.\n' + calendarURL,
             },
+            initial?.id,
           );
       },
     };
   }
+  const calendarURL =
+    agentEnabled && linksEnabled() && wantsAction(text) && !privateDetails(text) && calLink(text);
+  if (
+    calendarURL &&
+    !multipleBookings(text) &&
+    !suspicious(text) &&
+    serviceIntent(text)?.kind !== 'sensitive'
+  )
+    return (await admit()) ? calendarSearch(text, calendarURL) : null;
   if (fresh && !m.voiceKey && combinedCut(text)) {
     if (!(await admit())) return null;
     return safeReply('I can only check one service at a time. Can you send just the one you want first?');
@@ -994,16 +1094,26 @@ export async function formTurn(
       ? 'Book appointment'
       : (intent(text) ?? (link ? priorKind : selecting ? 'Join waitlist' : undefined));
   const followUp = ((link && priorKind === kind) || selecting) && !intent(text);
-  const initialAction = lead && wantsAction(addressedText(lead.text, botHandle() ?? 'hugo') ?? lead.text);
+  const initialText = lead && (addressedText(lead.text, botHandle() ?? 'hugo') ?? lead.text);
+  const initialAction = initialText && wantsAction(initialText);
   const action = wantsAction(text) || (followUp && initialAction);
   if (cancel.test(text)) return;
   if (join && (kind || branchLead || action)) {
     if (!(await admit())) return null;
     if (!(branchLead ? initialAction : action) || !enabledBranch(join.spec.url))
       return safeReply(join.handoff);
+    const size = partyCount(join.request);
+    const max = snappyPartyLimit(join.spec.url);
+    if (size && Number(size) > max)
+      return safeReply(
+        join.spec.label +
+          ' takes up to ' +
+          max +
+          ' online. Check with the restaurant about a larger party.\n' +
+          join.spec.url,
+      );
     if (t.is_group) {
       if (!directMessages()) return safeReply(join.handoff);
-      const size = partyCount(join.request);
       const request = 'join ' + join.spec.label + ' waitlist' + (size ? ' for ' + size : '');
       return safeReply(join.place + ', gotcha. Can you DM me “' + request + '”?');
     }
@@ -1018,7 +1128,7 @@ export async function formTurn(
         snappy: { street: join.street, place: join.place, engine: waitlistEngine()!, waiting },
         fingerprint,
         fields: ['partySize', 'name', 'phone'],
-        partySize: { min: 1, max: 10 },
+        partySize: { min: 1, max },
         values: {},
       };
       seedFields(d, join.request, m.at);
@@ -1046,6 +1156,10 @@ export async function formTurn(
       );
   if (service && !link && !matches.length && !t.is_group) {
     if (!(await admit())) return null;
+    if (agentEnabled && linksEnabled() && action && appointment?.label) {
+      const answer = serviceIntake(text, m.at, timeZone);
+      if (answer) return persistLink(c, answer);
+    }
     return safeReply(servicePrompt(service === 'sensitive'));
   }
   if (!matches.length && !link && kind === 'Reserve') return beginIntake();
@@ -1080,6 +1194,31 @@ export async function formTurn(
   if (t.is_group && !spec) return privateHandoff();
   if (spec && !action)
     return safeReply('Here’s the page for ' + spec.label + '. I haven’t submitted anything.\n' + spec.url);
+  // A bare event URL may answer Hugo's own appointment-link prompt. Bind
+  // both messages to the eventual approval and retain the original clock.
+  if (
+    agentEnabled &&
+    linksEnabled() &&
+    !spec &&
+    !readOnly &&
+    kind === 'Book appointment' &&
+    followUp &&
+    lead &&
+    initialText &&
+    initialAction &&
+    calLink(text)
+  ) {
+    if (
+      text !== url?.href ||
+      !last ||
+      Date.parse(lead.at) > Date.parse(last.at) ||
+      Date.parse(last.at) > Date.parse(m.at) ||
+      privateDetails(initialText) ||
+      serviceIntent(initialText)?.kind === 'sensitive'
+    )
+      return safeReply('I couldn’t match that to a single public appointment link. Nothing booked.');
+    return calendarSearch(initialText.replace(/[.!?]+$/, '') + ' ' + text, text, lead);
+  }
   if (process.env.HUGO_WEB_ENABLED !== '1')
     return safeReply('My browser isn’t connected right now. I haven’t opened anything.');
   if (!(await admitBrowser(t, actor))) return safeReply(await browserLimitReply(t, actor));
@@ -1090,7 +1229,7 @@ export async function formTurn(
       !readOnly &&
       url &&
       !url.search &&
-      (kind === 'Reserve' || kind === 'Book appointment')
+      (kind === 'Reserve' || kind === 'Book appointment' || (action && canUsePublishedForm(t, url.href)))
     ) {
       const read = documentTransport(transport);
       return {
@@ -1107,6 +1246,35 @@ export async function formTurn(
           ) {
             const linked = await startLinked(text, m.at, timeZone, reader, transport?.linked);
             if (linked) return (client) => persistLink(client, linked);
+          }
+          if (
+            action &&
+            (!followUp ||
+              (lead &&
+                last &&
+                (text === url.href || text + '/' === url.href) &&
+                Date.parse(lead.at) <= Date.parse(last.at) &&
+                Date.parse(last.at) <= Date.parse(m.at)))
+          ) {
+            const initial = followUp ? lead : undefined;
+            const draft = await publishedDraft(
+              t,
+              url,
+              kind,
+              reader,
+              initial ? initialText! : text,
+              initial?.at ?? m.at,
+              timeZone,
+            );
+            if (draft)
+              return async (client) => {
+                if ((await lookup(client, t, m.senderId)) || !canUsePublishedForm(t, url.href)) return null;
+                return store(client, t, m, draft, { lead: initial });
+              };
+          }
+          if (kind === 'Sign up' || kind === 'Join waitlist') {
+            const answer = await inspectBookingPage(url, reader).catch(() => unsupported);
+            return async () => safeReply(answer);
           }
           const answer = await bookingHelp(url, {
             read: reader,
@@ -1178,7 +1346,7 @@ export async function checkedMetaFormQuestion(
   return (
     !!d?.question &&
     d.question === text &&
-    (isCancellation(d) || isSalon(d) || isLinked(d) || !!d.saved || !!missingField(d))
+    (isCancellation(d) || isSalon(d) || isLinked(d) || needsReview(d) || !!missingField(d))
   );
 }
 
@@ -1241,7 +1409,9 @@ export async function checkedFormReply(
   });
   if (!unchanged) return clear(false);
   if (!marker.submit)
-    return !!d.question && (isCancellation(d) || isSalon(d) || isLinked(d) || !!d.saved || !!missingField(d));
+    return (
+      !!d.question && (isCancellation(d) || isSalon(d) || isLinked(d) || needsReview(d) || !!missingField(d))
+    );
   const answer = chat.find((m) => m.id === source)!;
   const prompt = d.delivery?.prompt;
   const sent = prompt && chat.find((m) => m.self && m.id === prompt.id);
@@ -1284,7 +1454,7 @@ export async function checkedFormReply(
       if (!d.delivery || d.delivery.approval !== source || row.sources.length < 2) return clear(false);
       return clear(await finishPickup(d, actor, (id, key) => claimPayment(id, actor, t.id, key), beforeFill));
     }
-    if (d.kind === 'table-intake') return clear(false);
+    if (d.kind === 'table-intake' || d.kind === 'service-intake') return clear(false);
     if (d.kind === 'test-order') {
       if (
         !d.delivery ||
@@ -1399,9 +1569,12 @@ export async function checkedFormReply(
       'You’re on the waitlist at ' + d.spec.label + ' for ' + d.values.partySize + '. Watch for their text.',
     );
   }
+  if (
+    needsReview(d) &&
+    (!acceptsBooking(answer.text) || !prompt || !prompt.text.endsWith(chatVoice(formPrompt(d))))
+  )
+    return clear(false);
   if (d.saved) {
-    if (!acceptsBooking(answer.text) || !prompt || !prompt.text.endsWith(chatVoice(formPrompt(d))))
-      return clear(false);
     const profile = await readPreferences(c, actor);
     if (!profile || d.saved.revision !== profile.revision) return clear(profileChanged);
     if (d.saved.name) d.values.name = profile.name;
@@ -1437,7 +1610,7 @@ export async function checkedFormReply(
       'I didn’t send this one. There may be an earlier request for that time. Check with the venue before trying again.',
     );
   if (status === 'failed') return clear('I couldn’t verify the form again. Nothing was sent.\n' + d.spec.url);
-  if (startsAt && status === 'confirmed' && d.spec.savedDetailsFor) {
+  if (startsAt && status === 'confirmed' && (d.spec.savedDetailsFor || d.spec.publishedZone)) {
     await recordVerifiedBooking(
       recordReceipt,
       { name: label, area: undefined, timeZone },

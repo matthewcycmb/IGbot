@@ -1,9 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inspectWhileChoosing, previewBranch, takePreview } from '../src/server/waitlist-preview';
+import { joinRequest } from '../src/server/waitlist';
 
 const url = 'https://gosnappy.io/lineup/?force=true&storeId=5065';
 const question = 'Which Big Way location?';
+test('a waitlist URL can only start a signup for the branch the requester named', () => {
+  const join = (place: string) =>
+    joinRequest('join the waitlist ' + place + ' ' + url, undefined, new URL(url));
+  assert.equal(join('')?.spec.url, url);
+  assert.equal(join('at Big Way Coquitlam Centre')?.spec.url, url);
+  assert.equal(join('at Big Way UBC'), undefined);
+  assert.equal(join('at Big Way 4300 Kingsway'), undefined);
+});
+
 function enable(t: import('node:test').TestContext) {
   const previous = process.env;
   process.env = { ...previous, HUGO_WEB_ENABLED: '1', HUGO_BIG_WAY_STORES: '5065' };

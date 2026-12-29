@@ -2,15 +2,23 @@ import { createHash } from 'node:crypto';
 import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 import { z } from 'zod';
 import { publicCitation } from './hugo-links';
+import { suspicious } from './hugo-safety';
 import { documentHtml } from './public-document';
+import { healthcareRequest, supportedService } from './service-request';
 
 export type FormField = 'name' | 'email' | 'phone' | 'partySize' | 'date' | 'time' | 'service';
 const buttons = ['Join waitlist', 'Sign up', 'Book appointment', 'Reserve'] as const;
-export type FormSpec = { label: string; url: string; button: (typeof buttons)[number] };
+export type FormSpec = {
+  label: string;
+  url: string;
+  button: (typeof buttons)[number];
+  published?: true;
+  publishedZone?: string;
+};
 export type FormValues = Partial<Record<FormField, string>>;
 
-// The operator supplies the endpoint. Neither a link from chat nor an action
-// discovered on a page can authorize a second destination.
+// Both configured forms and merchant-published tools post only to the
+// exact page inspected. An HTML action cannot authorize a second destination.
 export function validFormURL(value: string) {
   const url = URL.parse(value);
   return !!(
@@ -78,7 +86,8 @@ const attributes = new Map([
 // Only inert, server-rendered forms are supported, including in the cloud.
 // The tree never executes page code or loads assets. Unsupported fields,
 // hidden controls, form overrides and unexpected legal copy stop the task.
-function document(source: string) {
+const toolAttributes = new Set(['toolname', 'tooldescription', 'toolautosubmit']);
+function document(source: string, published = false) {
   requireForm(Buffer.byteLength(source) <= 128 * 1024 && source.split('<').length <= 2048);
   const tree = parse(source, {
     scriptingEnabled: false,
@@ -94,10 +103,16 @@ function document(source: string) {
     if (!('tagName' in node)) return '';
     const tag = node.tagName;
     requireForm(layout.has(tag) || attributes.has(tag));
-    if (tag === 'meta') requireForm(attr(node, 'charset')?.toLowerCase() === 'utf-8');
+    const zone = published && tag === 'meta' && attr(node, 'name') === 'hugo-guest-timezone';
+    if (tag === 'meta' && !zone) requireForm(attr(node, 'charset')?.toLowerCase() === 'utf-8');
     for (const a of node.attrs) {
       requireForm(
-        !a.namespace && (a.name === 'id' || a.name === 'class' || attributes.get(tag)?.includes(a.name)),
+        !a.namespace &&
+          (a.name === 'id' ||
+            a.name === 'class' ||
+            attributes.get(tag)?.includes(a.name) ||
+            (zone && (a.name === 'name' || a.name === 'content')) ||
+            (published && tag === 'form' && toolAttributes.has(a.name))),
       );
     }
     elements.push(node);
@@ -163,12 +178,69 @@ function bounds(field: FormField, el: Tree.Element): FormLimits | undefined {
   return { [field]: { ...(min && { min }), ...(max && { max }) } };
 }
 
-async function read(spec: FormSpec, transport: typeof documentHtml) {
+// An ordinary form or a tool that asks for human submission stays manual.
+// Match the tool, displayed action and user's request independently.
+const tools = {
+  'Join waitlist': /^join (?:the )?waitlist$/i,
+  'Sign up': /^sign up$/i,
+  Reserve: /^reserve (?:a )?table$/i,
+  'Book appointment': /^book (?:an )?appointment$/i,
+};
+export function publishedEndpoint(value: string) {
+  if (!validFormURL(value) || healthcareRequest(value)) return false;
+  const url = new URL(value);
+  return (
+    !/(?:^|\.)(?:cal\.com|gosnappy\.io|setmore\.com|opentable\.[a-z.]+|fresha\.com|booking\.com|mindbodyonline\.com|square\.site|squareup\.com|hugo-instagram\.vercel\.app)$/i.test(
+      url.hostname,
+    ) &&
+    !/(?:^|[./_-])(?:medical|clinic|dentist|health|patient|pay|charge|signup-account|checkout|login|register|admin|subscribe|donate|password)(?:$|[./_-])/i.test(
+      url.hostname + url.pathname,
+    )
+  );
+}
+
+function publishedIdentity(page: ReturnType<typeof document>, button: FormSpec['button']) {
+  const form = page.single('form');
+  const match = tools[button];
+  const label = page.text.get(page.single('h1'))!;
+  requireForm(
+    ['', 'true'].includes(attr(form, 'toolautosubmit') ?? 'absent') &&
+      match.test((attr(form, 'toolname') ?? '').replace(/[_-]/g, ' ')) &&
+      match.test(clean(attr(form, 'tooldescription') ?? '').replace(/\.$/, '')) &&
+      /^[\p{L}\d][\p{L}\p{M}\d &'’.-]{1,69}$/u.test(label) &&
+      !suspicious(label) &&
+      !healthcareRequest(label) &&
+      !/\.[a-z]|\d{5}|\b(?:payment|fee|deposit|charge|card|terms|subscribe|consent|marketing|sms|medical|clinic|password|verify|verified|confirmed|approve|send|instructions?)\b/i.test(
+        label,
+      ),
+  );
+  const zones = page.elements.filter(
+    (el) => el.tagName === 'meta' && attr(el, 'name') === 'hugo-guest-timezone',
+  );
+  if (!zones.length) return { label };
+  const publishedZone = attr(zones[0], 'content');
+  requireForm(
+    zones.length === 1 &&
+      zones[0].parentNode === page.single('head') &&
+      publishedZone &&
+      /^[A-Za-z_]+(?:\/[A-Za-z_-]+){1,2}$/.test(publishedZone),
+  );
+  new Intl.DateTimeFormat('en', { timeZone: publishedZone });
+  return { label, publishedZone };
+}
+
+async function read(spec: FormSpec, transport: typeof documentHtml, supplied?: ReturnType<typeof document>) {
   requireForm(validFormURL(spec.url) && !!spec.label.trim() && buttons.includes(spec.button));
+  if (spec.published) requireForm(publishedEndpoint(spec.url));
   const booking = spec.button === 'Book appointment' || spec.button === 'Reserve';
   const url = new URL(spec.url);
   const html = await transport(url);
-  const { elements, text, single } = document(html);
+  const page = supplied ?? document(html, spec.published);
+  if (spec.published) {
+    const identity = publishedIdentity(page, spec.button);
+    requireForm(identity.label === spec.label && identity.publishedZone === spec.publishedZone);
+  }
+  const { elements, text, single } = page;
   const form = single('form');
   const button = single('button');
   requireForm(
@@ -209,6 +281,12 @@ async function read(spec: FormSpec, transport: typeof documentHtml) {
     }
   }
   if (booking) requireForm(required.has('date') && required.has('time'));
+  if (spec.published) {
+    requireForm(required.has('email') || required.has('phone'));
+    if (spec.button === 'Reserve') requireForm(required.has('partySize'));
+    if (spec.button !== 'Book appointment') requireForm(!seen.has('service'));
+    if (spec.button === 'Sign up') requireForm(!seen.has('partySize'));
+  }
   const fingerprint = createHash('sha256')
     .update(JSON.stringify([spec.label, spec.url, spec.button, html]))
     .digest('hex');
@@ -218,6 +296,18 @@ async function read(spec: FormSpec, transport: typeof documentHtml) {
 export async function inspectForm(spec: FormSpec, transport = documentHtml) {
   const { required, fingerprint, limits } = await read(spec, transport);
   return { fields: [...required.keys()], fingerprint, ...limits };
+}
+
+export async function inspectPublishedForm(url: string, button: FormSpec['button'], html: string) {
+  if (!/toolautosubmit/i.test(html) || !publishedEndpoint(url)) return;
+  try {
+    const page = document(html, true);
+    const spec: FormSpec = { ...publishedIdentity(page, button), url, button, published: true };
+    const { required, fingerprint, limits } = await read(spec, async () => html, page);
+    return { spec, fields: [...required.keys()], fingerprint, ...limits };
+  } catch {
+    return;
+  }
 }
 
 // The caller claims this unique id durably before calling. The approved
@@ -239,6 +329,7 @@ export async function submitForm(
     for (const [field, { name, el }] of current.required) {
       const value = values[field];
       requireForm(Object.hasOwn(values, field) && value && validFormValue(field, value));
+      if (spec.published && field === 'service') requireForm(supportedService(value));
       requireForm(value.length <= Number(attr(el, 'maxlength') ?? 254));
       const { partySize } = current.limits;
       if (field === 'partySize' && partySize)
@@ -255,7 +346,7 @@ export async function submitForm(
     requireForm(!elements.some((el) => ['form', 'input', 'button'].includes(el.tagName)));
     const message = 'Confirmed ' + id;
     requireForm(
-      approval.dispatched && text.get(single('output')) === message && text.get(single('body')) === message,
+      approval.dispatched && text.get(single('output')) === message && text.get(single('html')) === message,
     );
     return 'confirmed';
   } catch {

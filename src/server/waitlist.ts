@@ -63,8 +63,10 @@ export function joinRequest(text: string, lead?: Message, url?: URL) {
     /\b(?:(?:at|in) \d{1,2}|noon|midnight|morning|evening|lunch|dinner|hours?|minutes?)\b|\d\s*(?:[ap]\.?m\b|:\d)/i;
   if ([stopped, day, date, time].some((rule) => rule.test(words))) return;
   if (!url && !isBigWay(request)) return;
-  const branch = url ? bigWayBranches.find((b) => url.href === branchURL(b)) : requestedBranch(text);
-  if (!branch) return;
+  // A shared store link must not silently override a different named branch.
+  const named = requestedBranch(url ? words : text);
+  const branch = url ? bigWayBranches.find((b) => url.href === branchURL(b)) : named;
+  if (!branch || (named && named !== branch)) return;
   const [name, street] = branch;
   const target = branchURL(branch);
   const label = 'Big Way ' + name;

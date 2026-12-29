@@ -17,8 +17,9 @@ import {
 import { dining } from './concierge-routing';
 import { answerFields, partyCount, type FormDraft } from './form-fields';
 import { linkWindow, parseSalonTurn, acceptsBooking, cancelHaircut } from './salon-language';
-import { serviceIntent } from './service-request';
+import { linkedBookingVerb, serviceIntent } from './service-request';
 import { suspicious, multipleBookings } from './hugo-safety';
+import { linksEnabled } from './hugo-capabilities';
 import { validFormValue } from './request-form';
 import { addSalonEvent } from './salon-calendar';
 import { bookingTimeKey, claimBooking } from './booking-claim';
@@ -65,11 +66,7 @@ const tools: LinkedTools = {
   submitCal,
   add: addSalonEvent,
 };
-export const linksEnabled = () =>
-  process.env.HUGO_CONCIERGE === '1' &&
-  process.env.HUGO_WEB_AGENT === '1' &&
-  process.env.HUGO_WEB_ENABLED === '1' &&
-  process.env.HUGO_LINK_CHECKOUT !== '0';
+export { linksEnabled };
 
 const practice = (t: Target) =>
   t.kind === 'guest' && (practiceVenue(t.venue) || t.agent?.site.source === 'practice');
@@ -327,10 +324,8 @@ export async function startLinked(
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
-  const verb =
-    /^(?:(?:hey )?hugo[, ]+)?(?:(?:can|could|would|will) (?:you|u) )?(?:(?:please|pls) )?(?:book|schedule|reserve) (?:(?:me|us) )?(?:an? )?/;
-  if (!verb.test(body + ' ')) return;
-  let rest = (body + ' ').replace(verb, '').trim();
+  if (!linkedBookingVerb.test(body + ' ')) return;
+  let rest = (body + ' ').replace(linkedBookingVerb, '').trim();
   const intent = serviceIntent(text);
   if (intent?.kind === 'sensitive') return;
   let target: Target;

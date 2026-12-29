@@ -903,10 +903,10 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         };
         await tc.test(
           'named agent site verifies the latest saved profile before releasing approved contact fields',
-          async () => {
+          async (named) => {
             const original = browser;
             const helpers = browser.linked!;
-            const url = 'https://studio.samplefixtures.ca/visits/haircut';
+            const url = 'https://studio.samplefixtures.ca/visits/appointments';
             const venue = {
               name: 'Oak Studio',
               url,
@@ -924,7 +924,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
               browser = async (page, post) => {
                 assert.equal(page.href, url);
                 assert(!post);
-                return '<a href="/visits/times">Book a haircut</a>';
+                return '<a href="/visits/times">Book a ' + venue.service + '</a>';
               };
               browser.linked = {
                 ...helpers,
@@ -932,6 +932,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
                   async quote(site, window, party, html) {
                     assert.equal(site.source, 'approved');
                     assert.equal(site.venue.name, venue.name);
+                    assert.equal(site.venue.service, venue.service);
                     assert.equal(site.venue.url, url);
                     assert.equal(party, undefined);
                     assert.doesNotMatch(
@@ -968,7 +969,9 @@ test('signed Meta DM questions survive missing Graph history, submission still r
                 await reset();
                 await setup({ ...profile, email: 'casey@example.org' });
                 const review = await turn(
-                  'hugo book me a haircut at Oak Studio in Coquitlam tomorrow afternoon ' + url,
+                  revoke
+                    ? 'hugo book me a haircut at Oak Studio in Coquitlam tomorrow afternoon ' + url
+                    : 'hugo can u please book me a haircut at Oak Studio in Coquitlam tomorrow afternoon?',
                 );
                 assert.match(
                   review,
@@ -990,6 +993,28 @@ test('signed Meta DM questions survive missing Graph history, submission still r
                 await noDraft();
               }
               assert.equal(quotes, 2);
+              await named.test(
+                'a service request followed by a public link needs a separate final approval',
+                async () => {
+                  await reset();
+                  venue.service = 'massage';
+                  process.env.HUGO_AGENT_SITES = JSON.stringify([venue]);
+                  assert.match(
+                    await turn('can you book me a massage tomorrow afternoon?'),
+                    /public booking link.*ask before booking/i,
+                  );
+                  assert.equal(quotes, 2);
+                  assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 0);
+                  assert.match(await turn(url), /Oak Studio.*Alex.*name and email/i);
+                  assert.equal(quotes, 3);
+                  assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 1);
+                  assert.match(await turn('Casey Vale, casey@example.org'), /send your name and email/i);
+                  assert.equal(releases.length, 1);
+                  assert.match(await turn('yes'), /^Booked!.*Oak Studio.*Confirmation #OAK-262/i);
+                  assert.equal(releases.length, 2);
+                  await noDraft();
+                },
+              );
             } finally {
               delete process.env.HUGO_AGENT_SITES;
               browser = original;
@@ -1063,6 +1088,111 @@ test('signed Meta DM questions survive missing Graph history, submission still r
           assert.deepEqual(sent, [base, cal]);
           await noDraft();
         });
+        await tc.test(
+          'a follow-up Cal link must match the requested service before asking for details',
+          async () => {
+            const original = browser.linked!;
+            let attempts = 0;
+            try {
+              for (const matches of [false, true]) {
+                await reset();
+                browser.linked = {
+                  ...original,
+                  async cal(...args) {
+                    const offer = await original.cal(...args);
+                    assert(offer);
+                    return { ...offer, title: matches ? 'Yoga Class' : 'Guitar Lesson' };
+                  },
+                  async submitCal(offer, contact, claim) {
+                    assert.equal(offer.title, 'Yoga Class');
+                    assert.deepEqual(contact, { name: 'Casey Vale', email: 'casey@example.org' });
+                    assert(await claim());
+                    attempts++;
+                    return { status: 'confirmed', reference: 'YOGA-1' };
+                  },
+                };
+                assert.match(await turn('schedule a yoga class tomorrow at 4pm'), /ask before booking/i);
+                const result = await turn(cal);
+                assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 0);
+                if (matches) {
+                  assert.match(result, /yoga class.*4pm.*name and email/i);
+                  assert.match(
+                    await turn('Casey Vale, casey@example.org'),
+                    /send your name and email to cal.com/i,
+                  );
+                  assert.equal(attempts, 0);
+                  assert.match(await turn('yes'), /^Booked!.*Cal.com/i);
+                } else assert.match(result, /nothing submitted/i);
+                await noDraft();
+              }
+              assert.equal(attempts, 1);
+            } finally {
+              browser.linked = original;
+            }
+          },
+        );
+        await tc.test(
+          'a bare Cal link continues a generic appointment only for the original request',
+          async () => {
+            const original = browser.linked!;
+            let reads = 0,
+              writes = 0;
+            try {
+              browser.linked = {
+                ...original,
+                async cal(...args) {
+                  reads++;
+                  return original.cal(...args);
+                },
+                async submitCal(offer, contact, claim) {
+                  assert.equal(offer.url, cal);
+                  assert.deepEqual(contact, { name: 'Casey Vale', email: 'casey@example.org' });
+                  assert(await claim());
+                  writes++;
+                  return { status: 'confirmed', reference: 'INTRO-1' };
+                },
+              };
+              for (const scenario of ['extra instruction', 'edited request', 'confirmed']) {
+                await reset();
+                const request =
+                  scenario === 'confirmed'
+                    ? 'can you book an appointment tomorrow at 4pm?'
+                    : 'book an appointment tomorrow at 4pm';
+                assert.match(await turn(request), /appointment link/i);
+                if (scenario === 'extra instruction') {
+                  assert.match(await turn('yes ' + cal), /nothing booked/i);
+                  assert.equal(reads, 0);
+                } else {
+                  assert.match(await turn(cal), /intro.*4pm.*name and email/i);
+                  const { rows } = await db().query(
+                    "SELECT sources FROM bot_actions WHERE chat_id=$1 AND state='draft'",
+                    [metaChatId(account, peer)],
+                  );
+                  assert.deepEqual(rows[0].sources, [transcript[0].id, transcript[2].id]);
+                  assert.match(
+                    await turn('Casey Vale, casey@example.org'),
+                    /send your name and email to cal.com/i,
+                  );
+                  assert.equal(writes, 0);
+                  if (scenario === 'edited request') {
+                    transcript[0].message = 'book an appointment tomorrow at 5pm';
+                    await receive('approve-' + ++sequence, 'yes');
+                    await deliver();
+                    assert(await processNext(api, undefined, browser));
+                    await deliverNext(api, undefined, browser);
+                    assert.equal(writes, 0);
+                  } else assert.match(await turn('yes'), /^Booked!.*Cal.com/i);
+                }
+                assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 0);
+                await noDraft();
+              }
+              assert.equal(reads, 2);
+              assert.equal(writes, 1);
+            } finally {
+              browser.linked = original;
+            }
+          },
+        );
         await tc.test('new browser origin requires fresh contact, price review and approval', async () => {
           await reset();
           await setup();
@@ -1215,6 +1345,17 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         assert.match(again, /assist#[\w-]{43}$/);
         assert.notEqual(live, again);
         assert.equal(visits.length, 2);
+        await noDraft();
+        await reset();
+        visits.length = 0;
+        assert.match(await turn('please book a manicure'), /ask before booking/i);
+        assert.match(await turn('https://lakeviewstudio.ca/'), /Nothing submitted/i);
+        assert.equal(visits.filter((url) => url === 'https://lakeviewstudio.ca/').length, 1);
+        await noDraft();
+        visits.length = 0;
+        assert.match(await turn('please book a yoga class'), /ask before booking/i);
+        assert.match(await turn('yes https://lakeviewstudio.ca/'), /nothing booked/i);
+        assert.equal(visits.length, 0);
         await noDraft();
       } finally {
         browser = before;

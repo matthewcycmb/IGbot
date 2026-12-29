@@ -386,11 +386,11 @@ const displayDay = new Intl.DateTimeFormat('en-US', {
 });
 // The controls already contain venue-local wall time. Format those parts
 // directly so a worker in another time zone cannot move the booking.
-function displaySlot(date: string, time: string, zone: string) {
+function displaySlot(date: string, time: string, zone?: string) {
   const day = displayDay.format(new Date(date + 'T12:00:00Z'));
   const [hour, minute] = time.split(':');
   const clock = (+hour % 12 || 12) + (minute === '00' ? '' : ':' + minute) + (+hour < 12 ? 'am' : 'pm');
-  const city = zone.split('/').at(-1)!.replaceAll('_', ' ');
+  const city = zone?.split('/').at(-1)?.replaceAll('_', ' ') ?? 'venue local';
   return ' on ' + day + ' at ' + clock + ' (' + city + ' time)';
 }
 
@@ -464,7 +464,7 @@ function mobileQuestion(d: FormDraft, missing: FormField[], retry: boolean) {
   const name = missing.includes('name') ? (missing.includes('partySize') ? 'name, ' : 'name and ') : '';
   const people = missing.includes('partySize')
     ? retry
-      ? ', and how many people (1 to 10)'
+      ? ', and how many people (1 to ' + (d.partySize?.max ?? 10) + ')'
       : ' and party size'
     : '';
   const queue =
@@ -493,15 +493,40 @@ function detail(d: FormDraft, field: FormField, retry: boolean) {
 // The exact sent message is also compared with the encrypted question
 // and with the provider's live history before accepting a mobile reply.
 export function wasMobileNotice(d: FormDraft, text: string) {
+  const retry = 'mobile number, and how many people (1 to ' + (d.partySize?.max ?? 10) + ')?\n\n';
   return (
     !!d.snappy &&
-    /mobile number(?: and party size|, and how many people \(1 to 10\))?\?\n\n/.test(text) &&
+    (/mobile number(?: and party size)?\?\n\n/.test(text) || text.includes(retry)) &&
     text.endsWith(chatVoice(mobileNotice(d)))
   );
 }
 
 export function formPrompt(d: FormDraft, retry = false) {
   const missing = missingFields(d);
+  if (d.spec.published && !missing.length) {
+    const { label, url, button, publishedZone } = d.spec;
+    const { date, time, partySize, service } = d.values;
+    const action = {
+      'Join waitlist': 'Join the waitlist at ',
+      'Sign up': 'Sign up with ',
+      'Book appointment': 'Book ' + (service || 'an appointment') + ' at ',
+      Reserve: 'Reserve a table at ',
+    }[button];
+    const details = new Intl.ListFormat('en').format(
+      d.fields.filter((f) => f === 'name' || f === 'phone' || f === 'email').map((f) => labels[f]),
+    );
+    return (
+      action +
+      label +
+      (partySize ? ' for ' + partySize : '') +
+      (date && time ? displaySlot(date, time, publishedZone) : '') +
+      '? I’ll send your ' +
+      details +
+      ' to ' +
+      new URL(url).hostname +
+      '. Works for u?'
+    );
+  }
   if (d.saved && !missing.length) {
     const { date, time, partySize } = d.values;
     if (!date || !time) throw Error('Missing reservation time');
@@ -539,6 +564,8 @@ export function formPrompt(d: FormDraft, retry = false) {
           ? ' Please label the name and service.'
           : '');
   if (d.snappy || d.question) return prompt;
+  if (d.spec.published)
+    return prompt + ' I’ll ask before sending anything to ' + new URL(d.spec.url).hostname + '.';
   if (d.saved) return prompt + ' I’ll check with you before sending it.';
   return (
     prompt +
@@ -559,7 +586,8 @@ export function formSummary(d: FormDraft) {
     Reserve: 'Your reservation is confirmed at ',
     'Book appointment': 'Your appointment is confirmed at ',
   }[button];
-  const slot = date && time ? displaySlot(date, time, timeZone) : '';
+  const slot =
+    date && time ? displaySlot(date, time, d.spec.published ? d.spec.publishedZone : timeZone) : '';
   return (
     lead +
     label +

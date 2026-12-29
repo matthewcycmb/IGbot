@@ -639,7 +639,7 @@ const metaReminderHelp =
   'No heart needed here. Try “remind me in 10 minutes to stretch”. For reminders 24 hours or more away, ask for a calendar alert.';
 
 function quickAnswer(text: string, direct: boolean, metaDirect = false) {
-  const capabilities = capabilityAnswer(text, direct);
+  const capabilities = capabilityAnswer(text, direct, metaDirect);
   if (capabilities) return capabilities;
   const calculated = chatCalculation(text);
   if (calculated) return calculated;

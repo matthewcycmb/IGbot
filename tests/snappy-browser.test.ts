@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { snappyPartyLimit } from '../src/server/big-way';
 import { confirmedSnappyReceipt, inspectSnappy, submitSnappy } from '../src/server/snappy-browser';
 
 const url = 'https://gosnappy.io/lineup/?force=true&storeId=5065';
@@ -8,6 +10,14 @@ const street = '2929 Barnet Hwy';
 const values = { partySize: '1', name: 'Jamie Test', phone: '604-555-0100' };
 const notice = { kind: 'mobile-after-notice', promptId: 'offline-disclosure-id' } as const;
 const active = { status: 'ACTIVE', myUuId: 'fixture-123', myLineupCode: 'A1', numberOfGuests: 1 };
+const burnaby = 'https://gosnappy.io/lineup/?force=true&storeId=2979';
+
+test('party limits follow the exact branch URL and can’t be changed by query parameters', () => {
+  assert.equal(snappyPartyLimit(url), 10);
+  assert.equal(snappyPartyLimit(burnaby), 8);
+  assert.equal(snappyPartyLimit(burnaby + '&storeId=5065'), 0);
+  assert.equal(snappyPartyLimit('https://gosnappy.io/lineup/?storeId=2979'), 0);
+});
 
 test('Snappy requires unambiguous identifiers and a matching party and branch when echoed', () => {
   const verify = (result: unknown) => confirmedSnappyReceipt(result, '5065', '1');
@@ -82,15 +92,19 @@ test(
     });
     Object.assign(process.env, { HUGO_WEB_ENABLED: '1', HUGO_CLOUD: '0', HUGO_BIG_WAY_STORES: '5065' });
     let html = fixture;
+    let pageUrl = url;
+    let anchorDelay = 0;
     let receipt: typeof active & { storeId?: number } = active;
     const posts: unknown[] = [];
     const seen: string[] = [];
     t.mock.method(globalThis, 'fetch', async (target: string, init: RequestInit) => {
       seen.push(target);
-      if (target === url || target === 'https://www.google.com/recaptcha/api2/anchor?fixture')
-        return new Response(target === url ? html : '<body>offline</body>', {
-          headers: { 'content-type': 'text/html' },
+      if (target === pageUrl || target === 'https://www.google.com/recaptcha/api2/anchor?fixture') {
+        if (target !== pageUrl && anchorDelay) await delay(anchorDelay);
+        return new Response(target === pageUrl ? html : '<body>offline</body>', {
+          headers: { 'content-type': 'text/html; charset=utf-8' },
         });
+      }
       if (target === 'https://gosnappy.io/v1/la/lineup' && init.method === 'POST') {
         assert.doesNotMatch(
           Buffer.from(init.body as Uint8Array).toString(),
@@ -177,5 +191,44 @@ test(
         },
       ]);
     });
+    await t.test(
+      'Burnaby needs its exact eight-person form, approved address and bilingual merchant',
+      async () => {
+        pageUrl = burnaby;
+        const street = '4300 Kingsway';
+        const local = fixture
+          .replaceAll('5065', '2979')
+          .replaceAll('Big Way Hot Pot (Coquitlam)', 'Big Way Hot Pot 大味 (Burnaby)')
+          .replace('2929 Barnet Hwy Unit 2660<br>Coquitlam', '7-4300 Kingsway<br>Burnaby');
+        const short = local.replace(
+          /<button type="button" aria-pressed="false">9<\/button>[^]*?Enter party size<\/button>/,
+          '',
+        );
+        const before = posts.length;
+        html = short;
+        await assert.rejects(inspectSnappy(pageUrl, street)); // Not enabled by the branch directory.
+        process.env.HUGO_BIG_WAY_STORES = '2979';
+        anchorDelay = 250;
+        const current = await inspectSnappy(pageUrl, street);
+        assert.equal(current.waiting, 20);
+        anchorDelay = 0;
+        const submitParty = (partySize: string) =>
+          submitSnappy(pageUrl, street, current.fingerprint, { ...values, partySize }, notice);
+        const previousReads = seen.length;
+        assert.equal(await submitParty('9'), 'failed');
+        assert.equal(seen.length, previousReads);
+        receipt = { ...active, storeId: 2979, numberOfGuests: 8 };
+        assert.equal(await submitParty('8'), 'confirmed');
+        assert.equal(posts.length, before + 1);
+        for (html of [
+          local,
+          short.replace('7-4300 Kingsway', '7-4250 Kingsway'),
+          short.replaceAll('大味 (Burnaby)', '大味 (Richmond）'),
+          short.replace('offers, and promotions', 'different terms'),
+        ])
+          await assert.rejects(inspectSnappy(pageUrl, street));
+        assert.equal(posts.length, before + 1);
+      },
+    );
   },
 );
