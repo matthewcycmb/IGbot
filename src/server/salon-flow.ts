@@ -22,6 +22,7 @@ import type { Message } from '../planner';
 import { areaReply, locationContext } from './bot-location';
 import { enforcementActive } from './enforcement';
 import { claimBooking } from './booking-claim';
+import { bindWebBooking } from './web-agent-cancel';
 import type { Thread } from './db';
 import { reserveBrowserJobs } from './computer-use';
 import { BrowserCapacityError } from './table-browser';
@@ -643,6 +644,10 @@ export async function finishSalonBooking(
         : 'I stopped before booking. You can finish directly here.\n' + venue.url;
     }
     if (!authorized || !bookingReference(receipt.reference)) return unknown;
+    if (browserVenue(venue))
+      await bindWebBooking(id, actor, thread.id, venue, slot.start, receipt.reference).catch(() => {
+        console.warn('Hugo could not link the verified booking to cancellation support.');
+      });
     const calendar = d.addCalendar
       ? (await current().catch(() => false)) &&
         (await tools.add(actor, venue, slot, id, current).catch(() => false))

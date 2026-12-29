@@ -10,6 +10,8 @@ export type Message = {
   voiceKey?: string;
   // A late answer to an expired form must still stay out of AI context.
   privateForm?: true;
+  // Only a validated public URL, never an invitation or session credential.
+  browserPage?: string;
   reminderTimePrompt?: true;
 };
 

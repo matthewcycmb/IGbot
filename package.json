@@ -51,6 +51,7 @@
     "verify:bookings": "node --import tsx scripts/check-booking-report.ts"
   },
   "dependencies": {
+    "@browserbasehq/stagehand": "4.5.0",
     "@fontsource-variable/dm-sans": "^6.0.0",
     "@fontsource-variable/manrope": "^6.0.0",
     "@fontsource/instrument-serif": "^6.0.0",

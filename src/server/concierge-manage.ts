@@ -129,7 +129,7 @@ export function manageBooking(text: string, recent: Message[]): string | undefin
   const how = venue.phone
     ? 'call ' + venue.name + ' at ' + venue.phone
     : 'contact ' + venue.name + ' in ' + venue.area + ' with your confirmation number';
-  return 'Your booking is unchanged. To ' + action + ', ' + how + '.\n' + venue.url;
+  return 'I didn’t send a change this time. To ' + action + ', ' + how + '.\n' + venue.url;
 }
 
 // Only an immediate reply or a swipe-reply to a receipt may supply an

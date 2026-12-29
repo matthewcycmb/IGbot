@@ -309,6 +309,54 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
   await t.test(
+    'unfamiliar site discovery and single-use takeover go through signed DM delivery',
+    async () => {
+      await reset();
+      const before = browser;
+      const env = { ...process.env };
+      try {
+        Object.assign(process.env, {
+          HUGO_WEB_AGENT: '1',
+          HUGO_CONCIERGE: '1',
+          APP_ORIGIN: 'https://hugo.bot',
+          BROWSERBASE_API_KEY: 'x'.repeat(32),
+          BROWSERBASE_PROJECT_ID: 'f14d8c88-ffff-4000-a919-08df8e40559c',
+          HUGO_LIVE_VIEW_HOSTS: 'www.selenium.dev',
+        });
+        const visits: string[] = [];
+        browser = async (url, post) => {
+          await db().query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [
+            metaChatId(account, peer),
+          ]);
+          visits.push(url.href);
+          assert.equal(post, undefined);
+          return url.pathname === '/'
+            ? '<a href="/book">Reserve a table</a>'
+            : '<form id="booking"><input type="email" required><button>Reserve</button></form>';
+        };
+        const reply = await turn('hugo book an appointment at https://lakeviewstudio.ca/');
+        assert.match(reply, /email.*Nothing submitted.*\nhttps:\/\/lakeviewstudio.ca\/book/i);
+        assert.deepEqual(visits, ['https://lakeviewstudio.ca/', 'https://lakeviewstudio.ca/book']);
+        const live = await turn('hugo open https://www.selenium.dev/selenium/web/web-form.html in live view');
+        assert.match(live, /https:\/\/hugo.bot\/assist#[\w-]{43}$/);
+        assert.equal((await db().query('SELECT 1 FROM bot_live_handoffs')).rowCount, 1);
+        const thread = (
+          await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [metaChatId(account, peer)])
+        ).rows[0];
+        assert.doesNotMatch(JSON.stringify(history(thread)), /assist#/);
+        assert.equal(visits.length, 2);
+        const again = await turn('open it in live view');
+        assert.match(again, /assist#[\w-]{43}$/);
+        assert.notEqual(live, again);
+        assert.equal(visits.length, 2);
+        await noDraft();
+      } finally {
+        browser = before;
+        process.env = env;
+      }
+    },
+  );
+  await t.test(
     'ordered channel selection through signed DMs never repeats a submitted booking',
     async (tc) => {
       const api = {
@@ -635,7 +683,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     await deliver();
     assert.match(replies.at(-1)!, /table for 4.*Kosoo.*7:30pm.*Casey/i);
     assert.equal(await processCall(browser.concierge), false);
-    assert.match(await turn('reschedule my reservation'), /unchanged.*reschedule.*Kosoo/i);
+    assert.match(await turn('reschedule my reservation'), /didn’t send a change.*reschedule.*Kosoo/i);
     await reset();
     await setup();
     assert.match(await turn(request), /call/i);

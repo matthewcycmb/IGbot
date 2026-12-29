@@ -5,6 +5,7 @@ export async function maintain() {
   if (scope() === 'bot')
     await db().query(`DELETE FROM bot_concierge_calls WHERE created_at<now()-interval '24 hours';
       DELETE FROM bot_setup_sessions WHERE expires_at<=now();
+      DELETE FROM bot_live_handoffs WHERE expires_at<=now();
       DELETE FROM bot_meta_grants WHERE expires_at<=now();
       DELETE FROM bot_provider_calls WHERE started_at<now()-interval '26 hours';
     DELETE FROM bot_latency WHERE recorded_at<now()-interval '7 days';

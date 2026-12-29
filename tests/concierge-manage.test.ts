@@ -45,7 +45,7 @@ afterEach(() => {
 });
 test('a verified booking links only the current approved branch without echoing the receipt', () => {
   const result = manageBooking('hugo can u cancel my haircut?', [receipt()])!;
-  assert.match(result, /unchanged/i);
+  assert.match(result, /didn’t send a change/i);
   assert.match(result, /cancel.*North Cuts in Coquitlam/i);
   assert.ok(result.endsWith('\n' + shop.url));
   assert.doesNotMatch(result, /CUT-42|25|calendar|3pm/);
@@ -54,13 +54,13 @@ test('a verified booking links only the current approved branch without echoing 
     /reschedule/i,
   );
   assert.match(manageBooking('move my booking at North Cuts to tomorrow', [receipt()])!, /reschedule/i);
-  assert.match(manageBooking('cancel it', [receipt()])!, /unchanged/i);
+  assert.match(manageBooking('cancel it', [receipt()])!, /didn’t send a change/i);
   const nextYear = receipt(salon.replace('Tue, Dec 29', 'Fri, Jan 1'));
   assert.match(manageBooking('reschedule that', [nextYear])!, /reschedule/i);
 });
 test('phone receipts resolve only a known branch and do not reveal the guest name', () => {
   const result = manageBooking('can you cancel my table at Kosoo Robson?', [receipt(byPhone)])!;
-  assert.match(result, /unchanged.*cancel.*Kosoo Robson.*\+16044288414/is);
+  assert.match(result, /didn’t send a change.*cancel.*Kosoo Robson.*\+16044288414/is);
   assert.ok(result.endsWith('\nhttps://kosoo.ca/'));
   assert.doesNotMatch(result, /Casey|7:30pm/);
   assert.equal(manageBooking('cancel my appointment', [receipt(byPhone)]), undefined);

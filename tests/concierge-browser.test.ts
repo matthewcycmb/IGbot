@@ -37,6 +37,18 @@ const cafe: ConciergeVenue = {
 };
 delete cafe.staff;
 delete cafe.submitUrl;
+const studioHome: ConciergeVenue = {
+  ...studio,
+  navigate: true,
+  url: 'https://studio.samplefixtures.ca/',
+  submitUrl: 'https://studio.samplefixtures.ca/book',
+};
+const cafeHome: ConciergeVenue = {
+  ...cafe,
+  navigate: true,
+  url: 'https://cafe.samplefixtures.ca/',
+  submitUrl: 'https://cafe.samplefixtures.ca/reservations',
+};
 const range = { from: '2099-01-02T20:00:00.000Z', until: '2099-01-03T00:00:00.000Z' };
 const start = '2099-01-02T22:00:00.000Z';
 const contact = { name: 'Casey Vale', phone: '+16045550123' };
@@ -49,6 +61,8 @@ function configure(t: TestContext) {
     BROWSERBASE_PROJECT_ID: projectId,
     BROWSERBASE_API_KEY: 'fictional-private-test-key',
     HUGO_WEB_ENABLED: '1',
+    HUGO_BROWSER_USE_ENABLED: '0',
+    HUGO_WEB_RENDER_HOSTS: '',
     HUGO_CONCIERGE: '1',
     HUGO_CONCIERGE_VENUES: JSON.stringify([studio, cafe]),
     DEBUG: '',
@@ -84,12 +98,23 @@ test('an approved URL, same-origin endpoint, service, credentials and full match
   for (const settings of [
     [studio, studio],
     [{ ...studio, submitUrl: cafe.url }],
+    [{ ...studio, navigate: true, submitUrl: cafe.url }],
+    [{ ...cafe, navigate: true }],
+    [{ ...studio, navigate: 'true' }],
     [{ ...studio, url: 'https://127.0.0.1/booking' }],
     [{ ...studio, url: studio.url + '?token=abc' }],
   ]) {
     process.env.HUGO_CONCIERGE_VENUES = JSON.stringify(settings);
     assert(!conciergeReady());
   }
+  const home = studioHome;
+  process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([home, cafe]);
+  process.env.HUGO_WEB_AGENT = '0';
+  assert.deepEqual(conciergeVenues(), [cafe]);
+  await assert.rejects(findConciergeSlots(home, range));
+  process.env.HUGO_WEB_AGENT = '1';
+  assert.deepEqual(conciergeVenues(), [home, cafe]);
+  await assert.rejects(findConciergeSlots({ ...home, navigate: false }, range));
   process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio]);
   delete process.env.BROWSERBASE_API_KEY;
   assert(!conciergeReady(studio));
@@ -200,6 +225,7 @@ test(
       claims = 0;
     const submissions: { body: string; endpoint: string }[] = [];
     const lookups: string[] = [];
+    const pages = new Map<string, string>();
     const clicks: string[] = [];
     t.mock.method(Resolver.prototype, 'resolve4', async () => [
       privateAddress ? '127.0.0.1' : '93.184.216.34',
@@ -218,10 +244,15 @@ test(
             assert((options.headers as Record<string, string>)['Idempotency-Key']);
           } else lookups.push(url.href);
           respond(
-            Object.assign(Readable.from([Buffer.from(post ? confirmation : pageHTML)]), {
-              statusCode: post && dropped ? 503 : 200,
-              headers: { 'content-type': 'text/html' },
-            }),
+            Object.assign(
+              Readable.from([
+                Buffer.from(post ? confirmation : pages.size ? (pages.get(url.href) ?? '') : pageHTML),
+              ]),
+              {
+                statusCode: post && dropped ? 503 : 200,
+                headers: { 'content-type': 'text/html' },
+              },
+            ),
           );
           done();
         },
@@ -236,8 +267,9 @@ test(
       }
       assert.equal(url, api);
       const settings = JSON.parse(String(init.body)).browserSettings;
+      const domain = pages.size ? 'samplefixtures.ca' : 'example.com';
       assert.deepEqual(settings.allowedDomains, [
-        pageHTML.includes('Sample Bistro') ? 'cafe.example.com' : 'studio.example.com',
+        (pageHTML.includes('Sample Bistro') ? 'cafe.' : 'studio.') + domain,
       ]);
       assert.equal(settings.recordSession, false);
       assert.equal(settings.logSession, false);
@@ -427,6 +459,95 @@ test(
     assert.equal(new URLSearchParams(submissions.at(-1)!.body).get('slot_id'), 'ref3');
     confirmation = confirmation.replace('Party of 2', 'Party of 3');
     assert.deepEqual(await bookConciergeSlot(cafe, table, contact, claim, 2), { status: 'uncertain' });
+    await t.test(
+      'rediscover the form before checkout and bind the exact page, date and approved action',
+      async () => {
+        process.env.HUGO_WEB_AGENT = '1';
+        const home = studioHome;
+        process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([home]);
+        const menu = home.url + 'appointments',
+          listing = home.url + 'availability',
+          selected = listing + '?date=2099-01-02';
+        pageHTML = html.replace('<script src="/app.js"></script>', '');
+        confirmation = receipt;
+        pages.set(home.url, '<h1>Sample Studio</h1><a href="/appointments">Book now</a>');
+        pages.set(menu, '<a href="/availability">View availability</a>');
+        pages.set(listing, pageHTML.replace('$25', '$30'));
+        pages.set(selected, pageHTML);
+        const path = [home.url, menu, listing, selected];
+        const mark = lookups.length;
+        const [chosen] = await findConciergeSlots(home, range);
+        assert.deepEqual(lookups.slice(mark), path);
+        assert.equal(chosen.priceCents, 2500, 'only the date-specific document can supply the price');
+        assert.notEqual(chosen.id, slot.id);
+        const initial = [claims, submissions.length, clicks.length];
+        const checkout = () => bookConciergeSlot(home, chosen, contact, claim);
+        pages.set(menu, '<a href="/new-availability">View availability</a>');
+        pages.set(home.url + 'new-availability', pageHTML);
+        pages.set(home.url + 'new-availability?date=2099-01-02', pageHTML);
+        assert.deepEqual(
+          await checkout(),
+          { status: 'unavailable' },
+          'identical fields on a changed page require a new quote',
+        );
+        assert.equal(lookups.at(-1), home.url + 'new-availability?date=2099-01-02');
+        pages.set(menu, '<a href="https://other.example.com/availability">View availability</a>');
+        assert.deepEqual(await checkout(), { status: 'failed' });
+        assert(!lookups.some((s) => s.startsWith('https://other.')));
+        pages.set(menu, '<a href="/availability">View availability</a>');
+        for (const page of [
+          pageHTML.replace('/book', '/different-action'),
+          pageHTML.replace('type="submit"', 'formaction="/book-other" type="submit"'),
+          '<form method="post" action="/book"><input name="email"><button>Subscribe</button></form>',
+          pageHTML.replace('</form>', '<input type="password"></form>'),
+          pageHTML + '<form method="post" action="/other"></form>',
+        ]) {
+          pages.set(listing, page);
+          assert.deepEqual(await checkout(), { status: 'failed' });
+          assert.equal(lookups.at(-1), listing, 'do not disclose dates until a matching form is found');
+        }
+        pages.set(listing, pageHTML);
+        pages.set(selected, pageHTML.replace('/book', '/different-action'));
+        assert.deepEqual(await checkout(), { status: 'failed' });
+        assert.deepEqual([claims, submissions.length, clicks.length], initial);
+        pages.set(selected, pageHTML);
+        const before = lookups.length;
+        assert.deepEqual(await checkout(), { status: 'confirmed', reference: 'STU-19' });
+        assert.deepEqual(lookups.slice(before), path);
+        assert.deepEqual(
+          [claims, submissions.length, clicks.length],
+          initial.map((n) => n + 1),
+        );
+        assert.equal(submissions.at(-1)?.endpoint, home.submitUrl);
+        assert.equal(submissions.at(-1)?.body, submissions[0].body);
+        pages.clear();
+      },
+    );
+    await t.test('only the final verified restaurant page receives the date and party filters', async () => {
+      process.env.HUGO_WEB_AGENT = '1';
+      const home = cafeHome;
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([home]);
+      const listing = home.url + 'availability',
+        selected = listing + '?date=2099-01-02&party_size=2';
+      pageHTML = restaurant;
+      confirmation =
+        '<h1>Reservation confirmed</h1><p>Sample Bistro, Coquitlam. Party of 2. 2099-01-02 3pm. $0 CAD. Reference: DIN-20</p>';
+      pages.set(home.url, '<a href="/availability">View availability</a>');
+      pages.set(listing, restaurant);
+      pages.set(selected, restaurant);
+      const before = lookups.length;
+      const [chosen] = await findConciergeSlots(home, range, 2);
+      assert.deepEqual(await bookConciergeSlot(home, chosen, contact, claim, 2), {
+        status: 'confirmed',
+        reference: 'DIN-20',
+      });
+      const path = [home.url, listing, selected];
+      assert.deepEqual(lookups.slice(before), [...path, ...path]);
+      assert.equal(submissions.at(-1)?.endpoint, home.submitUrl);
+      assert.equal(new URLSearchParams(submissions.at(-1)?.body).get('party_size'), '2');
+      pages.clear();
+      process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio, cafe]);
+    });
     assert.doesNotMatch(clicks.join(' '), /Casey|6045550123/);
     assert.match(clicks[0], /Test\+Guest/);
     pageHTML = html;

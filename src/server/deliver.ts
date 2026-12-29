@@ -197,8 +197,9 @@ async function rememberSend(
     senderId: 'owner',
     id: receiptId,
     at: sentAt,
-    text: text.replace(/\nhttps:\/\/[^\s/]+\/reminder#[\w-]+/g, ''),
+    text: text.replace(/\nhttps:\/\/[^\s/]+\/(?:reminder|assist)#[\w-]+/g, ''),
     replyTo: reply?.quoteId,
+    ...(reply?.browserPage && !row.is_group && { browserPage: reply.browserPage }),
     ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
     ...(reply?.form && !reply.form.submit && { privateForm: true as const }),
   });

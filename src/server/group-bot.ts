@@ -74,6 +74,8 @@ export type BotReply = {
   text: string;
   quoteId: string;
   sourceAt?: string;
+  // Only a validated public URL, never an invitation or session credential.
+  browserPage?: string;
   reminderTimePrompt?: true;
   reminderDueAt?: string;
   pin?: PinAction;

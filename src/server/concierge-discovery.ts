@@ -63,16 +63,10 @@ function destination(source: URL, href: string, label: string, widget: boolean) 
   if (local && bookingPageURL(local)?.href === local) return local;
 }
 
-// One inert document read. No page text or model output is ever interpreted
-// as a URL. Never call a discovered endpoint, run scripts, or submit a form.
-export async function discoverBooking(website: string): Promise<string | undefined> {
-  if (process.env.HUGO_WEB_ENABLED !== '1') return;
+// Inspect an inert page for an unambiguous published link, including
+// external booking widgets. These links may be returned but never visited.
+export function publishedBooking(source: URL, html: string): string | undefined {
   try {
-    const direct = provider(website);
-    if (direct) return direct;
-    const source = bookingPageURL(website);
-    if (!source || (source.href !== website && source.href !== website + '/')) return;
-    const html = await documentHtml(source, undefined, AbortSignal.timeout(3500));
     if (html.split('<', 12001).length > 12000) return;
     let depth = 0;
     const page = parse(html, {
@@ -124,6 +118,37 @@ export async function discoverBooking(website: string): Promise<string | undefin
     }
     page.childNodes.forEach(visit);
     if (results.size === 1) return results.values().next().value;
+  } catch {
+    /* fall back to the original site */
+  }
+}
+
+// Prefer a published provider link. If a Google listing points to a business
+// homepage, let the same bounded navigator inspect its public booking path.
+// Reuse the first response, including the original request's deadline.
+export async function discoverBooking(website: string): Promise<string | undefined> {
+  if (process.env.HUGO_WEB_ENABLED !== '1') return;
+  try {
+    const direct = provider(website);
+    if (direct) return direct;
+    const source = bookingPageURL(website);
+    if (!source || (source.href !== website && source.href !== website + '/')) return;
+    const signal = AbortSignal.timeout(19500);
+    const html = await documentHtml(source, undefined, AbortSignal.any([signal, AbortSignal.timeout(3500)]));
+    const published = publishedBooking(source, html);
+    if (process.env.HUGO_WEB_AGENT !== '1' || (published && new URL(published).origin !== source.origin))
+      return published;
+    const { navigateBooking } = await import('./web-agent');
+    const page = await navigateBooking(source, {
+      signal,
+      read: async (url, post, limit) => (url.href === source.href ? html : documentHtml(url, post, limit)),
+    });
+    if (page) {
+      const partner = publishedBooking(page.url, page.html);
+      if (partner && new URL(partner).origin !== source.origin) return partner;
+      if (page.url.href !== source.href) return page.url.href;
+    }
+    return published;
   } catch {
     // A read failure, untrusted page or ambiguous branch falls back to the
     // original public website, never a guessed booking URL.

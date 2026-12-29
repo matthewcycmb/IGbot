@@ -1,5 +1,13 @@
+import { bookingHelp, liveRequest } from './web-agent';
 import { bookingRoute } from './booking-dispatch';
 import { claimBooking } from './booking-claim';
+import {
+  approveWebCancel,
+  finishWebCancel,
+  startWebCancel,
+  validWebCancel,
+  type WebCancelDraft,
+} from './web-agent-cancel';
 import { providerHandoff } from './provider-handoff';
 import { mealMeSearch } from './mealme';
 import { placeSearch, purchaseHandoff, reviewedAddress, type BrowserPlan } from './concierge-routing';
@@ -93,8 +101,9 @@ function destinations(): FormDraft['spec'][] {
 
 type Row = { id: string; payload: Buffer; sources: string[]; created_at: Date };
 type Reply = Omit<BotReply, 'quoteId'>;
-type Draft = FormDraft | SalonDraft;
+type Draft = FormDraft | SalonDraft | WebCancelDraft;
 const isSalon = (d: Draft): d is SalonDraft => 'kind' in d && d.kind === 'haircut';
+const isCancellation = (d: Draft): d is WebCancelDraft => 'kind' in d && d.kind === 'web-cancel';
 export type FormSearch = {
   sources: string[];
   run: () => Promise<(c: PoolClient) => Promise<Reply | null>>;
@@ -113,19 +122,22 @@ const lookup = async (c: PoolClient, t: Thread, sender: string) =>
 const valid = (r: Row, t: Thread, d: Draft) =>
   +r.created_at >= +t.started_at &&
   Date.now() - +r.created_at < 600000 &&
-  (isSalon(d)
-    ? !t.is_group && isMetaChat(t.id) && validSalon(d, t.id)
-    : d.snappy
-      ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
-      : destinations().some(
-          (s) =>
-            s.label === d.spec.label &&
-            s.url === d.spec.url &&
-            s.button === d.spec.button &&
-            s.timeZone === d.spec.timeZone &&
-            s.savedDetailsFor === d.spec.savedDetailsFor &&
-            (!d.saved || (!t.is_group && isMetaChat(t.id) && !!t.meta_recipient && metaMode() === 'active')),
-        ));
+  (isCancellation(d)
+    ? validWebCancel(d, t)
+    : isSalon(d)
+      ? !t.is_group && isMetaChat(t.id) && validSalon(d, t.id)
+      : d.snappy
+        ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
+        : destinations().some(
+            (s) =>
+              s.label === d.spec.label &&
+              s.url === d.spec.url &&
+              s.button === d.spec.button &&
+              s.timeZone === d.spec.timeZone &&
+              s.savedDetailsFor === d.spec.savedDetailsFor &&
+              (!d.saved ||
+                (!t.is_group && isMetaChat(t.id) && !!t.meta_recipient && metaMode() === 'active')),
+          ));
 const needsPrivacy = (d: Pick<FormDraft, 'fields' | 'saved'>) =>
   !!d.saved || d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
 const cancel =
@@ -283,6 +295,27 @@ export async function formTurn(
   const text = raw.trim();
   const last = recent.at(-1);
   const age = Date.now() - Date.parse(m.at);
+  async function saveCancellation(d: WebCancelDraft): Promise<Reply> {
+    const id = row?.id ?? randomUUID();
+    const submit = !!d.delivery;
+    const values = [
+      id,
+      t.id,
+      requester(m.senderId),
+      [...(row?.sources ?? []), m.id],
+      seal(binding(t, id), d),
+    ];
+    await c.query(
+      `INSERT INTO bot_actions(id,chat_id,requester,sources,payload,state) VALUES($1,$2,$3,$4,$5,'draft')
+       ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,payload=excluded.payload,updated_at=now()`,
+      values,
+    );
+    return {
+      text: submit ? 'I couldn’t verify a cancellation.' : d.question,
+      form: { id, submit, sender: m.senderId },
+      omitQuote: true,
+    };
+  }
   const haircut = async (
     d?: SalonDraft,
     phone?: PhonePlan,
@@ -391,6 +424,18 @@ export async function formTurn(
       // Even a damaged draft must be removable without using the request budget.
       if (!cancelled) throw error;
       return close('I closed the draft and cleared your details. Check with the venue about any booking.');
+    }
+    if (isCancellation(d)) {
+      if (d.delivery) return close('Check with the venue before retrying. I can’t verify that cancellation.');
+      if (
+        !fresh ||
+        !valid(row, t, d) ||
+        row.sources.length !== 1 ||
+        row.sources[0] !== d.request.id ||
+        !approveWebCancel(d, t, m, text, recent)
+      )
+        return close('I didn’t send a cancellation. Ask again if you want to cancel.');
+      return saveCancellation(d);
     }
     // Closing a draft cannot undo a provider write. After a worker interruption
     // the delivery may have reached the venue even if no receipt came back.
@@ -512,6 +557,39 @@ export async function formTurn(
     return ask(!ok);
   }
   if (continuationOnly) return m.replyTo ? null : undefined;
+  const agentEnabled =
+    process.env.HUGO_WEB_AGENT === '1' &&
+    process.env.HUGO_WEB_ENABLED === '1' &&
+    fresh &&
+    !m.voiceKey &&
+    !t.is_group &&
+    isMetaChat(t.id) &&
+    metaMode() === 'active' &&
+    !!t.meta_recipient;
+  if (agentEnabled) {
+    const prior =
+      last?.senderId === 'owner' &&
+      last.browserPage &&
+      (!m.replyTo || m.replyTo === last.id) &&
+      Date.parse(m.at) - Date.parse(last.at) < 300000
+        ? last
+        : undefined;
+    const live = liveRequest(text, prior?.browserPage);
+    if (live) {
+      if (!(await admit())) return null;
+      const url = live.url;
+      if (!url) return safeReply('Which site? Send one public link without account details.');
+      if (!(await admitBrowser(t, actor)))
+        return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
+      return {
+        sources: prior && !text.includes('://') ? [prior.id] : [],
+        run: async () => {
+          const answer = await bookingHelp(url, {}, true);
+          return async () => answer;
+        },
+      };
+    }
+  }
   if (fresh && !m.voiceKey && combinedCut(text)) {
     if (!(await admit())) return null;
     return safeReply('I can only check one service at a time. Can you send just the one you want first?');
@@ -527,6 +605,8 @@ export async function formTurn(
     !multipleBookings(text)
   ) {
     const context = m.replyTo ? recent.filter((h) => h.id === m.replyTo) : recent;
+    const cancellation = await startWebCancel(c, t, m, text, recent, actor);
+    if (cancellation) return saveCancellation(cancellation);
     const reminder = bookingReminder(text, context.at(-1));
     if (reminder)
       return (await admit())
@@ -691,6 +771,26 @@ export async function formTurn(
   if (!(await admitBrowser(t, actor)))
     return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
   try {
+    if (
+      !spec &&
+      agentEnabled &&
+      !readOnly &&
+      url &&
+      !url.search &&
+      (kind === 'Reserve' || kind === 'Book appointment')
+    ) {
+      const read = documentTransport(transport);
+      return {
+        sources: followUp && lead ? [lead.id] : [],
+        run: async () => {
+          const answer = await bookingHelp(url, {
+            read,
+            goal: /\b(?:availability|openings|times)\b/i.test(text) ? 'availability' : 'booking',
+          });
+          return async () => answer;
+        },
+      };
+    }
     if (!spec) return safeReply(await inspectBookingPage(url!, documentTransport(transport)));
     const form = await inspectForm(spec, documentTransport(transport));
     const d: FormDraft = { ...form, spec, values: {} };
@@ -749,7 +849,11 @@ export async function checkedMetaFormQuestion(
 ): Promise<boolean> {
   if (marker.submit !== false) return false;
   const d = await metaDraft(c, t, source, marker);
-  return !!d?.question && d.question === text && (isSalon(d) || !!d.saved || !!missingField(d));
+  return (
+    !!d?.question &&
+    d.question === text &&
+    (isCancellation(d) || isSalon(d) || !!d.saved || !!missingField(d))
+  );
 }
 
 // Only before a submission attempt. A failed history read must not retain
@@ -787,7 +891,11 @@ export async function checkedFormReply(
     await remove(c, row.id);
     return result;
   };
-  if (!valid(row, t, d) || marker.submit !== !!d.delivery || (t.is_group && (isSalon(d) || needsPrivacy(d))))
+  if (
+    !valid(row, t, d) ||
+    marker.submit !== !!d.delivery ||
+    (t.is_group && (isCancellation(d) || isSalon(d) || needsPrivacy(d)))
+  )
     return clear(false);
   const marks = await c.query<{ message_id: string; digest: string | null }>(
     'SELECT message_id,digest FROM message_marks WHERE chat_id=$1 AND message_id=ANY($2::text[])',
@@ -805,7 +913,8 @@ export async function checkedFormReply(
     );
   });
   if (!unchanged) return clear(false);
-  if (!marker.submit) return !!d.question && (isSalon(d) || !!d.saved || !!missingField(d));
+  if (!marker.submit)
+    return !!d.question && (isCancellation(d) || isSalon(d) || !!d.saved || !!missingField(d));
   const answer = chat.find((m) => m.id === source)!;
   const prompt = d.delivery?.prompt;
   const sent = prompt && chat.find((m) => m.self && m.id === prompt.id);
@@ -813,7 +922,7 @@ export async function checkedFormReply(
   const latest = Date.parse(answer.at);
   if (
     (prompt && (!sent || sent.text !== prompt.text || (answer.replyTo && answer.replyTo !== sent.id))) ||
-    (!prompt && (isSalon(d) || needsPrivacy(d) || d.snappy)) ||
+    (!prompt && (isCancellation(d) || isSalon(d) || needsPrivacy(d) || d.snappy)) ||
     !Number.isFinite(cutoff) ||
     cutoff > latest ||
     latest > Date.now() + 5000 ||
@@ -826,15 +935,20 @@ export async function checkedFormReply(
         (!t.is_group || (!m.self && m.senderId === answer.senderId)),
     ) ||
     Date.now() - latest > 90000 ||
-    (!isSalon(d) && (missingField(d) || !validSlot(d, new Date().toISOString())))
+    (!isCancellation(d) && !isSalon(d) && (missingField(d) || !validSlot(d, new Date().toISOString())))
   )
     return clear('I couldn’t verify the latest details, so I didn’t submit anything.');
   const beforeFill = async () =>
     Date.now() - latest < 90000 &&
     valid(row, t, d) &&
-    (isSalon(d) || validSlot(d, new Date().toISOString())) &&
+    (isCancellation(d) || isSalon(d) || validSlot(d, new Date().toISOString())) &&
     !(await c.query(pendingFor('$1') + ' LIMIT 1', [t.id])).rowCount;
   const actor = mac('reservation-actor', answer.senderId);
+  if (isCancellation(d)) {
+    if (row.sources.length !== 2 || row.sources[0] !== d.request.id || source !== d.delivery?.approval)
+      return clear(false);
+    return clear(await finishWebCancel(c, t, d, actor, chat, beforeFill, documentTransport(transport)));
+  }
   const stillCurrent = async () =>
     (await beforeFill()) && (!d.saved || (await readPreferences(c, actor))?.revision === d.saved.revision);
   if (isSalon(d)) {
