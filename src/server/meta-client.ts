@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { unescape as decodeQueryComponent } from 'node:querystring';
 import { z } from 'zod';
 import { retrySeconds } from '../provider';
 import { hugoWelcome } from '../group-welcome';
@@ -187,23 +188,26 @@ function setupMessages(
   };
 }
 
-// A buyer can paste either Hugo's invitation or the merchant's checkout
-// URL, including inside a link wrapper. Public /cart/variant:count links
-// carry no session and remain usable.
-export function hasPrivateCartLink(text: string) {
-  const path = text
-    .normalize('NFKC')
-    .replace(/\p{Cf}/gu, '')
-    .replace(/%(?:25)?2f/gi, '/')
-    .replace(/%(?:25)?23/gi, '#');
-  return /\/cart(?:#[\w-]{16,}|\/c\/)/i.test(path);
+// A copied handoff may be inside a redirect or doubly encoded by a share
+// sheet. Decode only for detection. Public waitlist URLs and /cart/variant:count
+// still work, even when the surrounding text contains a literal percent sign.
+export function hasPrivateActionLink(text: string) {
+  let path = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  for (let i = 0; i < 2 && path.includes('%'); i++)
+    path = decodeQueryComponent(path)
+      .normalize('NFKC')
+      .replace(/\p{Cf}/gu, '');
+  return (
+    /\/(?:cart(?:#[\w-]{16,}|\/c\/)|waitlist#[\w-]{43})/i.test(path) ||
+    /gosnappy\.io\/lineup\/?\?(?:[^\s#]*&)?(?:telephone|name)=/i.test(path)
+  );
 }
 
 // History may return the private plain-link fallback after a missed webhook.
 // Keep only the original prompt for echo detection, even for an older template.
 function historyText(text: string, self: boolean) {
   if (/\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(text)) return '';
-  if (hasPrivateCartLink(text)) return '';
+  if (hasPrivateActionLink(text)) return '';
   if (text.includes('buy.stripe.com/') && text.includes('client_reference_id=')) return '';
   const link = /\/connect#[\w-]{43}/.test(text);
   if (!self) return link ? '' : text;

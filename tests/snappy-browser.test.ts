@@ -319,6 +319,19 @@ test(
             body: { errorMsg: 'reCAPTCHA verification failed' },
             outcome: 'challenge',
           },
+          { label: 'access denied', status: 403, body: { errorMsg: 'Forbidden' }, outcome: 'denied' },
+          {
+            label: 'conflicting verification',
+            status: 409,
+            body: { errorMsg: 'verification' },
+            outcome: 'unknown',
+          },
+          {
+            label: 'verification limited',
+            status: 400,
+            body: { errorMsg: 'Too many verification attempts' },
+            outcome: 'limited',
+          },
           {
             label: 'already joined',
             status: 400,

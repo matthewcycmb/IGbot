@@ -1,4 +1,5 @@
 import { pickupQuote, preparePickup } from './hosted-pickup';
+import { offerWaitlist } from './snappy-transfer';
 import { paymentRequest, invitePayment, claimPayment } from './private-checkout';
 import { pickupRequest, pickupIntake, validPickup, finishPickup, type PickupDraft } from './pickup-intake';
 import {
@@ -1629,13 +1630,25 @@ export async function checkedFormReply(
     if (status === 'limited')
       return clear('Snappy is limiting requests. Please check with ' + d.spec.label + ' or try later.');
     if (status === 'closed') return clear(d.spec.label + ' isn’t taking waitlist entries right now.');
-    if (status === 'challenge')
-      return clear('Snappy needs you to finish verification. Open the waitlist here 👇\n' + d.spec.url);
-    if (status === 'verification')
+    if (status === 'denied')
+      return clear('Snappy declined my request. You can open their waitlist directly 👇\n' + d.spec.url);
+    if (status === 'challenge' || status === 'verification') {
+      const transfer =
+        (await beforeFill()) && (await offerWaitlist(c, t, d.spec.url, d.values, source, marks.rows));
+      const reason =
+        status === 'challenge'
+          ? 'Snappy didn’t accept my verification.'
+          : 'Snappy couldn’t finish verification. I didn’t join the waitlist.';
       return clear(
-        'Snappy couldn’t finish verification. I didn’t join the waitlist. You can finish here 👇\n' +
-          d.spec.url,
+        transfer
+          ? reason +
+              ' Finish for ' +
+              d.values.partySize +
+              ' on your phone. Enter your last 4 digits, then tap Join on Snappy.\n\nPrivate prefill link · 5 min 👇\n' +
+              transfer
+          : reason + ' You can finish here 👇\n' + d.spec.url,
       );
+    }
     if (status !== 'confirmed' && status !== 'failed')
       return clear(
         'I couldn’t verify the result. Check your texts or ask ' + d.spec.label + ' before joining again.',

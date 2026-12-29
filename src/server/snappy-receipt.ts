@@ -1,7 +1,7 @@
 import { bookingReference } from './salon-types';
 
 export const snappyJoin = 'https://gosnappy.io/v1/la/lineup';
-type Rejection = 'rejected' | 'invalid_mobile' | 'challenge' | 'limited' | 'duplicate' | 'closed';
+type Rejection = 'rejected' | 'invalid_mobile' | 'challenge' | 'limited' | 'duplicate' | 'closed' | 'denied';
 type Result = 'confirmed' | 'unknown' | Rejection;
 type Reply = Record<string, unknown>;
 
@@ -52,16 +52,17 @@ function rejection(status: number, body: unknown): Rejection | 'unknown' {
   if (object(body) && (body.myLineupCode || body.myUuId || body.success === true || body.status === 'ACTIVE'))
     return 'unknown';
   if (status === 429) return 'limited';
-  if (status === 401 || status === 403) return 'challenge';
+  // An authorization failure alone is not an invitation to verify or retry.
+  if (status === 401 || status === 403) return 'denied';
   if (![400, 409, 422].includes(status)) return 'unknown';
   const message =
     object(body) && typeof body.errorMsg === 'string' ? body.errorMsg.slice(0, 512).toLowerCase() : '';
   if (/already (?:on|in|joined|registered|exists|have|has)|duplicate|existing (?:line|wait)/.test(message))
     return 'duplicate';
-  if (/captcha|verification|verify (?:you|that)|security check/.test(message)) return 'challenge';
   if (/too many|rate limit/.test(message)) return 'limited';
   if (/closed|no longer accepting|waitlist is full/.test(message)) return 'closed';
   if (status === 409) return 'unknown';
+  if (/captcha|verification|verify (?:you|that)|security check/.test(message)) return 'challenge';
   if (
     /(?:phone|mobile|telephone)/.test(message) &&
     /invalid|not valid|incorrect|valid (?:mobile|phone)/.test(message)

@@ -69,6 +69,10 @@ export const hugoGuides: Record<string, Guide> = {
         'In a private chat, a link can identify a restaurant that Hugo supports. For these bookings, Hugo checks openings in Browserbase and asks you to approve the specific offer before sending your name, phone number and reservation details to the restaurant’s booking site.',
       ],
       [
+        'Finishing a Big Way waitlist entry',
+        'If Snappy needs you to finish, Hugo may send a private link that expires in five minutes. An encrypted record holds your name, the first six digits of your mobile number, a check for the remaining digits, your branch and party size. Keep the link private. Enter the last four digits once to choose whether to prefill the form. Prefill puts your name and number in Snappy’s web address, which can appear in browser history and site logs. You can open a blank form instead. You decide whether to join on Snappy.',
+      ],
+      [
         'Places and travel',
         'Hugo may use Google Places to find a business, Browserbase to check booking pages, and OpenTable or Mindbody to look for openings. For flight and hotel searches, Hugo may send Duffel airports or a city centre, dates and the number of adults. A search does not make a booking. Keep passport and payment details out of chat. If you open a separate travel site, its own privacy policy applies.',
       ],

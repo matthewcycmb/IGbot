@@ -414,6 +414,48 @@ test('legacy setup links stay private when welcome copy changes', async (t) => {
   assert.equal(items[0].text, metaWelcome);
   assert(!JSON.stringify(items).includes(setupToken));
 });
+test('private waitlist links stay out of recovered Graph history in both directions', async (t) => {
+  process.env.META_LOGIN = 'unified';
+  const key = 'a_-'.repeat(14) + 'z';
+  const link = 'https://hugo.example/waitlist#' + key;
+  const wrapped = 'https://l.instagram.com/?u=' + encodeURIComponent(link) + '&extra=1';
+  const cases = [
+    link,
+    wrapped,
+    encodeURIComponent(wrapped),
+    link.replace('waitlist', 'wait\u200blist'),
+    '100% ' + link.replace('/waitlist#', '%2f%77aitlist%23'),
+    encodeURIComponent(link.replace('waitlist', 'cart')),
+    'https://gosnappy.io/lineup/?force=true&storeId=5065&name=casey&telephone=6045550100',
+    encodeURIComponent('https://gosnappy.io/lineup/?telephone=6045550100&storeId=5065'),
+  ];
+  const rows = cases.flatMap((value, i) => [
+    { ...incoming, id: 'in' + i, message: 'what about ' + value + '?' },
+    { ...outgoing, id: 'out' + i, message: 'finish here\n' + value },
+  ]);
+  const publicUrls = [
+    'https://restaurant.example/waitlist#join-the-line-for-dinner',
+    'https://restaurant.example/waitlist?storeId=5065',
+    'https://gosnappy.io/lineup/?force=true&storeId=5065',
+    'https://restaurant.example/waitlist/' + key,
+    'https://restaurant.example/cart/123:4',
+  ];
+  rows.push(...publicUrls.map((message, i) => ({ ...incoming, id: 'public' + i, message })));
+  const { client } = fixture(
+    t,
+    multi,
+    { id: chatId, messages: { data: rows.slice(0, cases.length * 2) } },
+    multi,
+    { id: chatId, messages: { data: rows.slice(cases.length * 2) } },
+  );
+  const items = [...(await client.history(peer)), ...(await client.history(peer))];
+  assert.equal(items.length, rows.length);
+  for (const item of items) {
+    const original = rows.find((row) => row.id === item.id)!;
+    assert.equal(item.text, item.id.startsWith('public') ? original.message : '');
+    assert(!item.emptyItem);
+  }
+});
 test('an explicit rejected button payload gets one metered plain fallback and the 24h check runs again', async (t) => {
   process.env.APP_ORIGIN = setupOrigin;
   const { client, calls, routes } = fixture(t, badTemplate(), receipt, badTemplate(), badTemplate());

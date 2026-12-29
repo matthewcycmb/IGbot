@@ -29,7 +29,7 @@ import { botHandle, mac, open, scope, seal } from './config';
 import { metaRecipient, withoutPhonePreviews } from './meta-routing';
 import { isMetaChat, channelOwner } from './meta-config';
 import { graph, recordGraphFailure, MetaAdmissionHold } from './meta-transport';
-import { fitsMetaText, MetaError } from './meta-client';
+import { fitsMetaText, hasPrivateActionLink, MetaError } from './meta-client';
 import { historyRetryAt } from './instagram';
 import type { BotAI } from './bot-ai';
 import { nudgeContext, stillOpen, suggestNudge } from './group-nudges';
@@ -205,11 +205,16 @@ async function rememberSend(
   const recent = history(row)
     .filter((m) => Date.parse(m.at) > Date.now() - 86400000)
     .slice(-19);
+  const prompt = text.replace(
+    /\n?https?:\/\/[^\s/]+\/(?:(?:reminder|assist|checkout|connect|cart)#[\w-]+|waitlist#[\w-]{43})/gi,
+    '',
+  );
   recent.push({
     senderId: 'owner',
     id: receiptId,
     at: sentAt,
-    text: text.replace(/\n?https?:\/\/[^\s/]+\/(?:reminder|assist|checkout|connect|cart)#[\w-]+/gi, ''),
+    // Drop the whole message if an encoded or wrapped invitation remains.
+    text: hasPrivateActionLink(prompt) ? '' : prompt,
     replyTo: reply?.quoteId,
     ...(reply?.browserPage && !row.is_group && { browserPage: reply.browserPage }),
     ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),

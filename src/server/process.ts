@@ -2,7 +2,7 @@ import { isSetupRequest, setupEnabled, setupTurn } from './personal-setup';
 import { randomUUID } from 'node:crypto';
 import { channelOwner, isMetaChat } from './meta-config';
 import { metaRecipient } from './meta-routing';
-import { hasPrivateCartLink, MetaError } from './meta-client';
+import { hasPrivateActionLink, MetaError } from './meta-client';
 import { beginMetaTyping } from './meta-typing';
 import { recordTaskReport, type TaskReason } from './task-reports';
 import { leaseMs, startTurnHeartbeat } from './worker-leases';
@@ -65,7 +65,7 @@ function normalize(m: RemoteMessage): Message {
 }
 export function history(t: Thread) {
   return t.history && t.history_until && t.history_until.getTime() > Date.now()
-    ? open<Message[]>(t.id, t.history)
+    ? open<Message[]>(t.id, t.history).filter((m) => !hasPrivateActionLink(m.text))
     : [];
 }
 
@@ -298,7 +298,7 @@ type ExpiryStage = 'inbox_expired' | 'inference_expired';
 function containsCredential(text: string) {
   const value = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
   return (
-    hasPrivateCartLink(value) ||
+    hasPrivateActionLink(value) ||
     /(?:\/|%2f)(?:connect|reminder|assist|checkout)(?:#|%23)[\w-]{16,}/i.test(value) ||
     /\b(?:link|(?:setup|pairing|verification|link)\s*code)[\s:#-]*(?:is\s+)?\d(?:[\s-]?\d){5}/i.test(value) ||
     /^\s*\d{6}[.!?]*\s*$/.test(value)
@@ -400,6 +400,7 @@ async function processMessage(
     [t.id, m.id, mac('content', m.text)],
   );
   if (!mark.rowCount) return;
+  if (!handle && hasPrivateActionLink(m.text)) return;
   if (recent.some((h) => h.id === m.id)) return;
   const age = Date.parse(now) - Date.parse(m.at);
   if (support) {
@@ -1253,7 +1254,12 @@ export async function syncNext(api: Client) {
     );
     const excluded = new Set(removed.rows.map((r) => r.message_id));
     for (const m of remote)
-      if (Date.parse(m.at) < t.started_at.getTime() && !excluded.has(m.id) && !(await echo(c, m)))
+      if (
+        Date.parse(m.at) < t.started_at.getTime() &&
+        !excluded.has(m.id) &&
+        !hasPrivateActionLink(m.text) &&
+        !(await echo(c, m))
+      )
         earlier.push(normalize(m));
     const result = await evaluate({
       history: earlier,

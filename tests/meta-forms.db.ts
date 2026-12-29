@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { GET as getPhoto } from '../src/app/api/hugo-confirmation/[file]/route';
 import { POST } from '../src/app/api/meta/route';
+import { POST as waitlistPost } from '../src/app/waitlist/route';
 import { deliverConfirmation, queueConfirmation, recoverConfirmations } from '../src/server/booking-receipts';
 import { mac, open, seal } from '../src/server/config';
 import { controlDb, db, owner, transaction, type Thread } from '../src/server/db';
@@ -540,6 +541,99 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       else if (outcome === 'closed') assert.match(replies[1], /isn’t taking/i);
       else assert.match(replies[1], /verification.*https:\/\/gosnappy.io\/lineup/s);
       assert.equal(await drafts(), 0);
+    });
+  }
+
+  for (const scenario of [
+    'challenge',
+    'verification',
+    'wrong digits',
+    'disabled',
+    'expired',
+    'stopped',
+    'edit',
+    'newer',
+  ] as const) {
+    await t.test('Snappy private handoff · ' + scenario, async (tc) => {
+      const original = browser;
+      tc.after(() => {
+        browser = original;
+        delete process.env.APP_ORIGIN;
+        process.env.HUGO_BIG_WAY_STORES = '5065';
+      });
+      process.env.APP_ORIGIN = 'https://bot.example';
+      let attempts = 0;
+      const party = scenario === 'challenge' ? 4 : 5;
+      browser = {
+        async inspectSnappy() {
+          return { fingerprint: 'reviewed', waiting: 11 };
+        },
+        async submitSnappy(_url, _street, _print, values, _notice, current) {
+          assert(current && (await current()));
+          assert.equal(values.partySize, String(party));
+          attempts++;
+          return scenario === 'verification' ? 'verification' : 'challenge';
+        },
+      };
+      await db().query('DELETE FROM bot_provider_calls; DELETE FROM bot_web_budget');
+      peer = String(BigInt(peer) + 100n);
+      const chat = metaChatId(account, peer);
+      haveHistory = true;
+      const priorPhotos = photos.length;
+      replies.length = transcript.length = reads.length = 0;
+      await receive('request', 'hugo book me a table at bigway coquitlam centre for ' + party + ' ppl');
+      await deliver();
+      await receive('contact', 'casey 6045550100');
+      transcript.push(message('preview', '', false));
+      await deliver();
+      assert.equal(replies.length, 2);
+      assert.match(replies[1], /verification/i);
+      assert.doesNotMatch(replies[1], /casey|604555|0100|gosnappy|you’re on the waitlist/i);
+      const key = /https:\/\/bot\.example\/waitlist#([\w-]{43})$/.exec(replies[1])?.[1];
+      assert(key);
+      const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [chat])).rows[0];
+      assert(!JSON.stringify(history(thread)).includes(key));
+      const redeem = (digits = '0100', origin = 'https://bot.example') =>
+        waitlistPost(
+          new Request('https://bot.example/waitlist', {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify({ key, digits }),
+          }),
+        );
+      assert.equal((await redeem('0100', 'https://wrong.example')).status, 410);
+      assert.equal((await redeem('100')).status, 410);
+      if (scenario === 'wrong digits') assert.equal((await redeem('0101')).status, 410);
+      if (scenario === 'disabled') process.env.HUGO_BIG_WAY_STORES = '2979';
+      if (scenario === 'expired')
+        await db().query('UPDATE bot_live_handoffs SET expires_at=now() WHERE token_key=$1', [
+          mac('waitlist-link', key),
+        ]);
+      if (scenario === 'stopped') await db().query('UPDATE threads SET stopped=true WHERE id=$1', [chat]);
+      if (scenario === 'edit')
+        await db().query(
+          "UPDATE message_marks SET digest='changed' WHERE chat_id=$1 AND message_id='request'",
+          [chat],
+        );
+      if (scenario === 'newer')
+        await db().query("INSERT INTO message_marks(chat_id,message_id) VALUES($1,'cancel')", [chat]);
+      const responses = await Promise.all([redeem(), redeem()]);
+      const expected = scenario === 'verification' || scenario === 'challenge';
+      assert.deepEqual(responses.map((r) => r.status).sort(), expected ? [200, 410] : [410, 410]);
+      for (const response of responses) {
+        assert.match(response.headers.get('cache-control')!, /no-store/);
+        if (response.ok)
+          assert.deepEqual(await response.json(), {
+            url: 'https://gosnappy.io/lineup/?force=true&storeId=5065',
+            branch: 'Coquitlam',
+            party,
+            name: 'casey',
+            prefix: '604555',
+          });
+        else assert.equal(await response.text(), '');
+      }
+      assert.equal(photos.length, priorPhotos);
+      assert.equal(attempts, 1);
     });
   }
 

@@ -10,7 +10,7 @@ import { hugoReady, monitorSnapshot } from '../src/server/hugo-monitor';
 import { resetAfterGap, status as dashboard } from '../src/server/account';
 import { createBotAI, type BotAI, type BotInput } from '../src/server/bot-ai';
 import { CloudWake, drainCloud, recoverWorkers, wakeCloud } from '../src/server/cloud';
-import { mac } from '../src/server/config';
+import { mac, open } from '../src/server/config';
 import { clearData, configureDirectMessages, controlDb, db, owner, transaction } from '../src/server/db';
 import { deliverNext } from '../src/server/deliver';
 import { ingest } from '../src/server/inbox';
@@ -308,6 +308,34 @@ describe('official private inbox and Unipile groups', () => {
     assert.equal(seen.length, 1);
     assert.ok(seen[0].history.some((message) => message.text === 'Finish here.'));
     assert.ok(!JSON.stringify(seen).includes(link));
+  });
+
+  test('private waitlist links reach the customer but never chat memory, tools or follow-up context', async () => {
+    await activate();
+    const key = randomBytes(32).toString('base64url');
+    const link = 'https://bot.example/waitlist#' + key;
+    const wrapped = 'https://l.instagram.com/?u=' + encodeURIComponent(encodeURIComponent(link));
+    await webhook([entry('one', 'how do we play charades?')]);
+    await drain({
+      ...ai,
+      async decide() {
+        return { kind: 'answer', text: 'Finish here.\n' + link };
+      },
+    });
+    await deliver();
+    assert.ok(graphSends[0].message.text.includes(link));
+    await webhook([entry('two', 'can you check ' + link), entry('three', 'hugo check ' + wrapped)]);
+    await drain();
+    assert.equal(await deliverNext(api), false);
+    assert.equal(seen.length, 0);
+    const { rows } = await db().query('SELECT id, history FROM threads WHERE history IS NOT NULL');
+    assert.equal(rows.length, 1);
+    assert(!JSON.stringify(open(rows[0].id, rows[0].history)).includes(key));
+    await webhook([entry('four', 'what else should we play?')]);
+    await drain();
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0].history.some((message) => message.text === 'Finish here.'));
+    assert(!JSON.stringify(seen).includes(key));
   });
 
   test('personal setup is optional, one-time and restricted to a signed private sender', async (t) => {
