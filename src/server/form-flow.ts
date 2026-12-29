@@ -1561,12 +1561,20 @@ export async function checkedFormReply(
       { kind: 'mobile-after-notice', promptId: proof.id },
       beforeFill,
     );
+    if (status === 'verification')
+      return clear(
+        'Snappy couldn’t finish verification. I didn’t join the waitlist. You can finish here 👇\n' +
+          d.spec.url,
+      );
     if (status !== 'confirmed' && status !== 'failed')
       return clear(
         'I couldn’t verify the result. Check your texts or ask ' + d.spec.label + ' before joining again.',
       );
     if (status === 'failed')
-      return clear('I stopped before joining. You can finish on Snappy.\n' + d.spec.url);
+      return clear(
+        'I couldn’t verify the waitlist form. I didn’t submit your details. You can finish here 👇\n' +
+          d.spec.url,
+      );
     const branch = enabledBranch(d.spec.url);
     if (branch)
       recordReceipt?.({

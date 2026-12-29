@@ -8,7 +8,7 @@ import { validFormValue, type FormValues } from './request-form';
 import { bookingReference } from './salon-types';
 
 type Preview = { fingerprint: string; waiting?: number };
-type Outcome = 'failed' | 'unknown' | 'confirmed';
+type Outcome = 'failed' | 'verification' | 'unknown' | 'confirmed';
 type Approval = {
   fingerprint: string;
   party: string;
@@ -159,7 +159,10 @@ function verification(request: Request) {
   const u = new URL(request.url());
   if (request.method() === 'GET')
     return (
-      (u.origin === 'https://www.google.com' && /^\/recaptcha\/(?:api\.js|api2\/anchor)$/.test(u.pathname)) ||
+      // The anchor can be visible while its verification worker is still
+      // loading. Without that worker the site's submit button hangs.
+      (u.origin === 'https://www.google.com' &&
+        /^\/recaptcha\/(?:api\.js|api2\/(?:anchor|webworker\.js))$/.test(u.pathname)) ||
       (u.origin === 'https://www.gstatic.com' &&
         /^\/recaptcha\/releases\/[\w-]+\/(?:recaptcha__en\.js|styles__ltr\.css)$/.test(u.pathname))
     );
@@ -188,14 +191,21 @@ export function confirmedSnappyReceipt(value: unknown, store: string, party: str
   );
 }
 
-function sameRequest(request: Request, id: string, approval: Approval) {
+function sameRequest(request: Request, id: string, approval: Approval, force: boolean) {
   const body = request.postDataJSON();
   return (
+    body &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
     request.headers().storeid === id &&
     matchesNumber(body.storeId, id) &&
     body.customerName === approval.name &&
-    body.telephone === '+1' + approval.phone &&
+    // Snappy displays a fixed +1, but some versions serialize only the
+    // national digits. Never strip arbitrary prefixes from a proposed POST.
+    (body.telephone === approval.phone || body.telephone === '+1' + approval.phone) &&
     matchesNumber(body.numberOfGuests, approval.party) &&
+    (body.service === undefined || body.service === 'DINE_IN') &&
+    (body.forceLineup === undefined || body.forceLineup === force) &&
     !body.email &&
     !body.noSms &&
     !body.cpAdditionalRequest &&
@@ -219,6 +229,8 @@ async function session(url: string, street: string, approval?: Approval): Promis
     blocked = false,
     opened = false,
     verified = '';
+  let phase = 'opening';
+  let verificationRequired = false;
   try {
     const context = await chrome.browser.newContext({
       permissions: [],
@@ -258,9 +270,10 @@ async function session(url: string, street: string, approval?: Approval): Promis
               armed &&
               request.frame() === page.mainFrame() &&
               !request.isNavigationRequest() &&
-              sameRequest(request, id, approval),
+              sameRequest(request, id, approval, new URL(url).searchParams.get('force') === 'true'),
           );
           attempt = finalizing = true;
+          phase = 'approval';
           // Reserve the single attempt before awaiting the final cancellation check.
           // If the browser closed while waiting, discard the request.
           if (
@@ -273,7 +286,9 @@ async function session(url: string, street: string, approval?: Approval): Promis
             return;
           }
           sent = true;
+          phase = 'receipt';
         } else if (!captcha && (!publicGet(request, id) || request.isNavigationRequest() || armed)) {
+          if (target.startsWith('https://www.google.com/recaptcha/api2/bframe?')) verificationRequired = true;
           if (request.isNavigationRequest() || request.method() !== 'GET') stop();
           return await route.abort();
         }
@@ -328,10 +343,17 @@ async function session(url: string, street: string, approval?: Approval): Promis
         await route.fulfill({ status: response.status, headers: safe, body: bytes });
       } catch {
         if (attempt) finished = true;
+        // A rejected first payload is terminal. Late duplicates must never
+        // end the wait for the first request's receipt or cause a retry.
+        if (request.url() === join && !finalizing && !sent) {
+          phase = 'request_mismatch';
+          stop();
+        }
         await route.abort().catch(() => {});
       }
     });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 9000 });
+    phase = 'verification_frame';
     // An iframe can already have a body while the initial about:blank
     // document is still waiting on Google's response.
     const iframe = await page.locator(`iframe[title="reCAPTCHA"][src^="${anchorURL}"]`).elementHandle();
@@ -339,12 +361,15 @@ async function session(url: string, street: string, approval?: Approval): Promis
     check(frame);
     await frame.waitForURL((value) => value.href.startsWith(anchorURL), { waitUntil: 'commit' });
     await frame.locator('body').waitFor({ state: 'attached' });
+    phase = 'form_review';
     const preview = await review(page, url, location);
     check(!blocked && verified && frame.url() === verified);
     if (!approval) return preview;
+    phase = 'approval';
     check(
       preview.fingerprint === approval.fingerprint && (!approval.beforeFill || (await approval.beforeFill())),
     );
+    phase = 'fill';
     const form = page.locator('app-main form');
     await form
       .locator('button[type=button][aria-pressed]')
@@ -354,8 +379,12 @@ async function session(url: string, street: string, approval?: Approval): Promis
     await form.locator('input#mobile').fill(approval.phone);
     check((await review(page, url, location, approval)).fingerprint === approval.fingerprint && !blocked);
     armed = true;
+    phase = 'verification';
     await form.locator('button[type=submit]').click();
-    for (let i = 0; i < 100 && !finished && !blocked; i++)
+    for (let i = 0; i < 100 && !sent && !finished && !blocked; i++)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    // A slow verification must not consume the 5.5s receipt fetch budget.
+    for (let i = 0; i < 60 && sent && !finished && !blocked; i++)
       await new Promise((resolve) => setTimeout(resolve, 100));
   } catch {
     if (!approval) throw Error('Snappy handoff required');
@@ -363,7 +392,13 @@ async function session(url: string, street: string, approval?: Approval): Promis
     blocked = true;
     await chrome.close().catch(() => {});
   }
-  return confirmed ? 'confirmed' : sent ? 'unknown' : 'failed';
+  if (confirmed) return 'confirmed';
+  // Log a fixed stage only. Never log the phone, name, URL or browser errors.
+  console.warn('Snappy waitlist incomplete', { phase, sent });
+  if (sent) return 'unknown';
+  if (verificationRequired || phase === 'verification_frame' || phase === 'verification')
+    return 'verification';
+  return 'failed';
 }
 
 export async function inspectSnappy(url: string, street: string): Promise<Preview> {

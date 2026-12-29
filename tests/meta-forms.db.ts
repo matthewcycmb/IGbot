@@ -323,6 +323,51 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     });
   }
 
+  for (const outcome of ['verification', 'unknown', 'confirmed'] as const) {
+    await t.test('Coquitlam party of four · ' + outcome, async (tc) => {
+      const previous = browser;
+      tc.after(() => {
+        browser = previous;
+      });
+      let attempts = 0;
+      browser = {
+        async inspectSnappy() {
+          return { fingerprint: 'approved', waiting: 15 };
+        },
+        async submitSnappy(url, _street, fingerprint, fields, consent, current) {
+          attempts++;
+          assert.equal(url, 'https://gosnappy.io/lineup/?force=true&storeId=5065');
+          assert.equal(fingerprint, 'approved');
+          assert.equal(fields.partySize, '4');
+          assert.equal(fields.phone, '+12365550151');
+          assert.equal(consent.kind, 'mobile-after-notice');
+          assert(current && (await current()));
+          return outcome;
+        },
+      };
+      await db().query('DELETE FROM bot_provider_calls');
+      peer = String(BigInt(peer) + 100n);
+      haveHistory = true;
+      replies.length = transcript.length = reads.length = 0;
+      await receive('four-request', 'yo hugo can u book me a table at bigway coquitlam for 4 ppl');
+      await deliver();
+      assert.match(replies[0], /Coquitlam for 4.*name.*mobile number/i);
+      await receive('four-mobile', 'casey, 236 555 0151');
+      transcript.push(message('four-card', '', false));
+      await deliver();
+      assert.equal(attempts, 1);
+      assert.equal(replies.length, 2);
+      assert.doesNotMatch(replies[1], /casey|555/i);
+      if (outcome === 'confirmed') assert.match(replies[1], /on the waitlist.*Coquitlam.*for 4/i);
+      if (outcome === 'verification')
+        assert.match(replies[1], /verification.*didn’t join.*\nhttps:\/\/gosnappy.io/);
+      if (outcome === 'unknown') {
+        assert.match(replies[1], /check your texts/i);
+        assert.doesNotMatch(replies[1], /https:|you’re on the waitlist/i);
+      }
+    });
+  }
+
   // Another peer. Unified Login may ignore user_id and return several chats.
   await db().query('DELETE FROM bot_provider_calls');
   peer = '9007199254740994';

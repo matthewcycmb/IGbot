@@ -41,7 +41,7 @@ test('Snappy requires unambiguous identifiers and a matching party and branch wh
   ])
     assert.equal(verify({ ...active, ...patch }), false);
 });
-const fixture = `<!doctype html><html><body>
+const formFixture = `<!doctype html><html><body>
 <iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?fixture"></iframe>
 <app-main><h2>Join the waitlist</h2><p>A text notification will be sent when your table is ready.</p>
 <div>Parties Waiting 20</div>
@@ -59,10 +59,47 @@ document.querySelectorAll('[aria-pressed]').forEach(b=>b.onclick=()=>{
 document.querySelector('[aria-pressed=true]').setAttribute('aria-pressed','false');
 b.setAttribute('aria-pressed','true');
 });
+`;
+const fixture =
+  formFixture +
+  `
 document.querySelector('form').onsubmit=e=>{
 e.preventDefault();
 const body = JSON.stringify({customerName:document.querySelector('#name').value, telephone:'+1'+document.querySelector('#mobile').value, numberOfGuests:document.querySelector('[aria-pressed=true]').innerText,storeId:5065,captchaToken:'offline fixture only'});
 for(let i=0;i<2;i++) fetch('/v1/la/lineup',{method:'POST',headers:{storeid:'5065','content-type':'application/json'},body}).catch(()=>{});
+};
+</script></body></html>`;
+
+// This iframe and its worker are both served by the offline fetch mock. The
+// form cannot issue its request until the worker replies to the iframe.
+const workerUrl = 'https://www.google.com/recaptcha/api2/webworker.js?hl=en&v=fixture';
+const workerFrame = `<body><script>
+window.onmessage = event => {
+  if (event.origin !== 'https://gosnappy.io' || event.data !== 'start') return;
+  const worker = new Worker('${workerUrl}');
+  worker.onmessage = reply => parent.postMessage(reply.data, event.origin);
+  worker.postMessage('start');
+};
+</script></body>`;
+const nationalFixture =
+  formFixture +
+  `
+document.querySelector('form').onsubmit = event => {
+  event.preventDefault();
+  document.querySelector('iframe').contentWindow.postMessage('start', 'https://www.google.com');
+};
+window.onmessage = event => {
+  if (event.origin !== 'https://www.google.com' || event.data !== 'fixture') return;
+  const body = JSON.stringify({
+    forceLineup: true, noSms: false, storeId: '5065',
+    customerName: document.querySelector('#name').value, email: '',
+    telephone: document.querySelector('#mobile').value, cpAdditionalRequest: '',
+    service: 'DINE_IN', numberOfGuests: Number(document.querySelector('[aria-pressed=true]').innerText),
+    captchaToken: event.data
+  });
+  for (let i=0; i<2; i++) fetch('/v1/la/lineup', {
+    method: 'POST', headers: {storeid:'5065', 'content-type':'application/json'}, body
+  }).catch(()=>{});
 };
 </script></body></html>`;
 
@@ -94,6 +131,7 @@ test(
     let html = fixture;
     let pageUrl = url;
     let anchorDelay = 0;
+    let anchorHtml = '<body>offline</body>';
     let receipt: typeof active & { storeId?: number } = active;
     const posts: unknown[] = [];
     const seen: string[] = [];
@@ -101,10 +139,14 @@ test(
       seen.push(target);
       if (target === pageUrl || target === 'https://www.google.com/recaptcha/api2/anchor?fixture') {
         if (target !== pageUrl && anchorDelay) await delay(anchorDelay);
-        return new Response(target === pageUrl ? html : '<body>offline</body>', {
+        return new Response(target === pageUrl ? html : anchorHtml, {
           headers: { 'content-type': 'text/html; charset=utf-8' },
         });
       }
+      if (target === workerUrl && init.method === 'GET')
+        return new Response("self.onmessage = () => self.postMessage('fixture');", {
+          headers: { 'content-type': 'application/javascript' },
+        });
       if (target === 'https://gosnappy.io/v1/la/lineup' && init.method === 'POST') {
         assert.doesNotMatch(
           Buffer.from(init.body as Uint8Array).toString(),
@@ -191,6 +233,50 @@ test(
         },
       ]);
     });
+    await t.test(
+      'Coquitlam accepts exactly the approved national digits after the iframe worker runs',
+      async () => {
+        html = nationalFixture;
+        anchorHtml = workerFrame;
+        receipt = { ...active, storeId: 5065, numberOfGuests: 4 };
+        const details = { partySize: '4', name: 'Casey', phone: '+12365550151' };
+        const before = posts.length;
+        const submitParty = () => submitSnappy(url, street, preview.fingerprint, details, notice);
+        const firstRead = seen.length;
+        assert.equal(await submitParty(), 'confirmed');
+        assert.deepEqual(seen.slice(firstRead), [
+          url,
+          'https://www.google.com/recaptcha/api2/anchor?fixture',
+          workerUrl,
+          'https://gosnappy.io/v1/la/lineup',
+        ]);
+        assert.deepEqual(posts.slice(before), [
+          {
+            forceLineup: true,
+            noSms: false,
+            storeId: '5065',
+            customerName: 'Casey',
+            email: '',
+            telephone: '2365550151',
+            cpAdditionalRequest: '',
+            service: 'DINE_IN',
+            numberOfGuests: 4,
+            captchaToken: 'fixture',
+          },
+        ]);
+        // The rendered field is still correct, only the outgoing number changed.
+        html = nationalFixture.replace("document.querySelector('#mobile').value", "'2365550152'");
+        const secondRead = seen.length;
+        assert.equal(await submitParty(), 'failed');
+        assert.deepEqual(seen.slice(secondRead), [
+          url,
+          'https://www.google.com/recaptcha/api2/anchor?fixture',
+          workerUrl,
+        ]);
+        assert.equal(posts.length, before + 1);
+        anchorHtml = '<body>offline</body>';
+      },
+    );
     await t.test(
       'Burnaby needs its exact eight-person form, approved address and bilingual merchant',
       async () => {
