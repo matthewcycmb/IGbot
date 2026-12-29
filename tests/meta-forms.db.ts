@@ -490,7 +490,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     };
     assert.match(
       await turn('can u get the phone number to reserve a table at that korean place on robson?'),
-      /6044288414/,
+      /6044288414\.\nhttps:\/\/kosoo\.ca\/$/,
     );
     await noDraft();
     assert.match(await turn('what’s the address?'), /1128 Robson Street, Vancouver/i);

@@ -65,7 +65,7 @@ function phoneLabel(place: string) {
 function contactInfo(place: string) {
   const location = resolveRestaurant(place);
   return location
-    ? location.name + ' takes reservations at ' + location.phone + '.\\n' + location.url
+    ? location.name + ' takes reservations at ' + location.phone + '.\n' + location.url
     : 'I couldn’t verify a public contact number.';
 }
 function unavailable(place: string) {
