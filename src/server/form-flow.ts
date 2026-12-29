@@ -1,3 +1,5 @@
+import { paymentRequest, invitePayment, claimPayment } from './private-checkout';
+import { pickupRequest, pickupIntake, validPickup, finishPickup, type PickupDraft } from './pickup-intake';
 import {
   beginTestOrder,
   latestTestOrder,
@@ -20,7 +22,8 @@ import {
 } from './linked-checkout';
 import { calLink } from './cal-link';
 import { guestRequestURL } from './guest-discovery';
-import { documentHtml } from './public-document';
+import { tableIntake, validTableIntake, type TableIntake } from './table-intake';
+import { guestReader } from './concierge-browser';
 import { calendarProvider, setmoreProvider } from './public-calendar-guard';
 import { bookingHelp, liveRequest } from './web-agent';
 import { bookingRoute } from './booking-dispatch';
@@ -34,6 +37,7 @@ import {
 } from './web-agent-cancel';
 import { providerHandoff } from './provider-handoff';
 import { mealMeSearch } from './mealme';
+import { takeoutMenu } from './takeout-menu';
 import { placeSearch, purchaseHandoff, reviewedAddress, type BrowserPlan } from './concierge-routing';
 import { partnerRequest } from './concierge-partner';
 import { travelRequest } from './concierge-travel';
@@ -71,7 +75,7 @@ import { privateDetails } from './action-intent';
 import { multipleBookings, suspicious } from './hugo-safety';
 import { bigWayAnswer, isBigWay, isBranchQuestion, branchSelection } from './big-way';
 import { actionInstruction } from './computer-request';
-import { admitBrowser } from './computer-use';
+import { admitBrowser, browserLimitReply } from './computer-use';
 import { bookingPageURL, inspectBookingPage } from './booking-page';
 import { inspectForm, submitForm, validFormURL, type FormSpec } from './request-form';
 import {
@@ -125,9 +129,11 @@ function destinations(): FormDraft['spec'][] {
 
 type Row = { id: string; payload: Buffer; sources: string[]; created_at: Date };
 type Reply = Omit<BotReply, 'quoteId'>;
-type Draft = FormDraft | SalonDraft | WebCancelDraft | LinkedDraft | TestOrder;
-const isLinked = (d: Draft): d is LinkedDraft | TestOrder =>
-  'kind' in d && (d.kind === 'linked' || d.kind === 'test-order');
+type LinkIntent = PickupDraft | LinkedDraft | TestOrder | TableIntake;
+type Draft = FormDraft | SalonDraft | WebCancelDraft | LinkIntent;
+const isLinked = (d: Draft): d is LinkIntent =>
+  'kind' in d &&
+  (d.kind === 'pickup' || d.kind === 'linked' || d.kind === 'test-order' || d.kind === 'table-intake');
 const isSalon = (d: Draft): d is SalonDraft => 'kind' in d && d.kind === 'haircut';
 const isCancellation = (d: Draft): d is WebCancelDraft => 'kind' in d && d.kind === 'web-cancel';
 export type FormSearch = {
@@ -145,14 +151,14 @@ const lookup = async (c: PoolClient, t: Thread, sender: string) =>
       [t.id, requester(sender)],
     )
   ).rows[0];
-const validIntent = (d: LinkedDraft | TestOrder, t: Thread) =>
-  d.kind === 'test-order'
-    ? canTestOrder(t.id)
-    : validLinked(d) &&
-      (!(
-        d.target.kind === 'guest' && d.target.venue.url.startsWith('https://hugo-instagram.vercel.app/guest/')
-      ) ||
-        allowedTestChat(t.id));
+const practiceAllowed = (url: string | undefined, t: Thread) =>
+  !url?.startsWith('https://hugo-instagram.vercel.app/guest/') || allowedTestChat(t.id);
+const validIntent = (d: LinkIntent, t: Thread) => {
+  if (d.kind === 'pickup') return linksEnabled() && validPickup(d);
+  if (d.kind === 'test-order') return canTestOrder(t.id);
+  if (d.kind === 'table-intake') return linksEnabled() && validTableIntake(d) && practiceAllowed(d.url, t);
+  return validLinked(d) && (d.target.kind !== 'guest' || practiceAllowed(d.target.venue.url, t));
+};
 const valid = (r: Row, t: Thread, d: Draft) =>
   +r.created_at >= +t.started_at &&
   Date.now() - +r.created_at < 600000 &&
@@ -354,7 +360,7 @@ export async function formTurn(
   }
   async function persistLink(
     client: PoolClient,
-    answer: LinkedAnswer | { text: string; draft?: TestOrder },
+    answer: LinkedAnswer | { text: string; draft?: LinkIntent; issue?: 'payment' },
   ): Promise<Reply | null> {
     const current = await lookup(client, t, m.senderId);
     if (
@@ -365,7 +371,7 @@ export async function formTurn(
     const d = answer.draft;
     if (!d) {
       if (row) await remove(client, row.id);
-      return safeReply(answer.text);
+      return { ...safeReply(answer.text), ...('issue' in answer && answer.issue && { issue: answer.issue }) };
     }
     if (!validIntent(d, t)) {
       if (row) await remove(client, row.id);
@@ -379,7 +385,34 @@ export async function formTurn(
       ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,payload=excluded.payload,updated_at=now()`,
       [id, t.id, requester(m.senderId), [...(row?.sources ?? []), m.id], seal(binding(t, id), d)],
     );
-    return { text: d.question ?? answer.text, form: { id, submit, sender: m.senderId }, omitQuote: true };
+    const ready =
+      (d.kind === 'linked' && d.expect === 'confirm') || (d.kind === 'pickup' && d.step === 'approve');
+    const approvalTurns = submit || ready ? (row?.sources.length ?? 0) + 1 : undefined;
+    return {
+      text: d.question ?? answer.text,
+      form: { id, submit, sender: m.senderId, ...(approvalTurns && { approvalTurns }) },
+      omitQuote: true,
+    };
+  }
+  async function pickup(previous?: PickupDraft): Promise<FormSearch> {
+    const profile = previous?.step === 'approve' ? undefined : await readPreferences(c, actor);
+    const contact = { name: profile?.name, phone: profile?.phone };
+    return {
+      sources: row?.sources ?? [],
+      run: async () => {
+        const answer = await pickupIntake(text, actor, contact, previous);
+        if (answer?.draft?.delivery && last && previous?.question === last.text) {
+          answer.draft.delivery = { approval: m.id, prompt: { id: last.id, text: last.text } };
+        }
+        return async (client) => {
+          if (profile && (await readPreferences(client, actor))?.revision !== profile.revision) {
+            if (row) await remove(client, row.id);
+            return safeReply(profileChanged);
+          }
+          return persistLink(client, answer ?? { text: 'Stopped. Nothing ordered.' });
+        };
+      },
+    };
   }
   const haircut = async (
     d?: SalonDraft,
@@ -547,6 +580,28 @@ export async function formTurn(
         return close(expired);
       }
       if (isLinked(d)) {
+        if (d.kind === 'table-intake') {
+          const answer = tableIntake(text, m.at, timeZone, d);
+          if (!answer) return close(expired);
+          const { instruction, url } = answer;
+          if (!practiceAllowed(url ?? answer.draft?.url, t))
+            return close('That’s a private practice site. Send the business’s public booking link instead.');
+          if (!instruction || !url) return persistLink(c, answer);
+          if (calendarProvider(url) === setmoreProvider) return close(answer.text);
+          return {
+            sources: row.sources,
+            run: async () => {
+              if (!(await admitBrowser(t, actor))) {
+                const text = await browserLimitReply(t, actor);
+                return (client) => persistLink(client, { text: text + ' Nothing booked.' });
+              }
+              const read = guestReader(url, documentTransport(transport));
+              const result = await startLinked(instruction, m.at, timeZone, read, transport?.linked);
+              return (client) => persistLink(client, result ?? { text: answer.text });
+            },
+          };
+        }
+        if (d.kind === 'pickup') return pickup(d);
         if (d.kind === 'test-order') return persistLink(c, approveTestOrder(d, text, m.id, last));
         const answer = continueLinked(d, text, m.at, m.id, last, transport?.linked);
         if (!('search' in answer)) return persistLink(c, answer);
@@ -555,7 +610,7 @@ export async function formTurn(
           run: async () => {
             const updated =
               d.target.kind === 'guest' && !(await admitBrowser(t, actor))
-                ? { text: 'I can’t recheck that time right now. Nothing booked.' }
+                ? { text: (await browserLimitReply(t, actor)) + ' Nothing booked.' }
                 : await answer.search();
             return (client) => persistLink(client, updated);
           },
@@ -663,8 +718,7 @@ export async function formTurn(
       if (!(await admit())) return null;
       const url = live.url;
       if (!url) return safeReply('Which site? Send one public link without account details.');
-      if (!(await admitBrowser(t, actor)))
-        return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
+      if (!(await admitBrowser(t, actor))) return safeReply(await browserLimitReply(t, actor));
       return {
         sources: prior && !text.includes('://') ? [prior.id] : [],
         run: async () => {
@@ -687,6 +741,20 @@ export async function formTurn(
         },
       };
     }
+    const payment = paymentRequest(m, t, last);
+    if (payment) {
+      if (!(await admit())) return null;
+      if (!payment.url) return safeReply(payment.question!);
+      const url = payment.url;
+      return {
+        sources: [],
+        run: async () => {
+          const result = await invitePayment(url, t, actor, m.id);
+          return async () => ({ ...result, omitQuote: true });
+        },
+      };
+    }
+    if (pickupRequest(text, actor)) return (await admit()) ? pickup() : null;
     const test = beginTestOrder(m.text, t.id);
     if (test) return (await admit()) ? persistLink(c, test) : null;
     const product = productLink(text);
@@ -769,9 +837,18 @@ export async function formTurn(
       return (await admit()) ? haircut(undefined, undefined, route.plan) : null;
     if (route?.method === 'phone') return (await admit()) ? haircut(undefined, route.phone) : null;
     if (route?.method === 'salon') return (await admit()) ? haircut() : null;
-    const partner = mealMeSearch(text) ?? partnerRequest(text, m.at);
+    let partner = mealMeSearch(text) ?? partnerRequest(text, m.at);
     if (!partner) {
-      const handoff = providerHandoff(text) ?? purchaseHandoff(text);
+      const prior =
+        last?.senderId === 'owner' &&
+        (!m.replyTo || m.replyTo === last.id) &&
+        Date.parse(m.at) >= Date.parse(last.at) &&
+        Date.parse(m.at) - Date.parse(last.at) < 300000
+          ? last.text
+          : undefined;
+      const takeout = providerHandoff(text) ?? (agentEnabled ? takeoutMenu(text, prior) : undefined);
+      if (takeout && typeof takeout !== 'string') partner = takeout;
+      const handoff = typeof takeout === 'string' ? takeout : !partner && purchaseHandoff(text);
       if (handoff) return (await admit()) ? safeReply(handoff) : null;
     }
     const lookupJob = partner ?? travelRequest(text, m.at) ?? placeSearch(text);
@@ -782,7 +859,7 @@ export async function formTurn(
         run: async () => {
           const answer = (await admitBrowser(t, actor))
             ? await lookupJob.search().catch(() => 'I couldn’t check that just now. Nothing booked.')
-            : 'I’ve hit my search limit for now. Try again in an hour.';
+            : await browserLimitReply(t, actor, 'search');
           return async () => safeReply(answer);
         },
       };
@@ -850,7 +927,8 @@ export async function formTurn(
       return safeReply(join.place + ', gotcha. Can you DM me “' + request + '”?');
     }
     const preview = branchLead && last ? takePreview(t.id, last.id, join.spec.url) : undefined;
-    if (!preview && !(await admitBrowser(t, actor))) return safeReply(join.handoff);
+    if (!preview && !(await admitBrowser(t, actor)))
+      return safeReply((await browserLimitReply(t, actor)) + ' ' + join.handoff);
     try {
       const { fingerprint, waiting } = await (preview ??
         (await waitlistBrowser(transport)).inspectSnappy(join.spec.url, join.street));
@@ -868,7 +946,12 @@ export async function formTurn(
       return safeReply(join.handoff);
     }
   }
-  if (!kind) return;
+  const beginIntake = async () => {
+    if (link || !agentEnabled || !linksEnabled()) return;
+    const answer = tableIntake(text, m.at, timeZone);
+    if (answer) return (await admit()) ? persistLink(c, answer) : null;
+  };
+  if (!kind) return beginIntake();
   if (isBigWay(text) && !link) {
     if (selecting && (await admit())) return safeReply(bigWayAnswer(text));
     return;
@@ -884,7 +967,7 @@ export async function formTurn(
     if (!(await admit())) return null;
     return safeReply(servicePrompt(service === 'sensitive'));
   }
-  if (!matches.length && !link && kind === 'Reserve') return; // Existing venue, flight and hotel tools.
+  if (!matches.length && !link && kind === 'Reserve') return beginIntake();
   if (!(await admit())) return null;
   if (link && !url)
     return safeReply('Can you send one public HTTPS booking link without any login or personal details?');
@@ -918,8 +1001,7 @@ export async function formTurn(
     return safeReply('Here’s the page for ' + spec.label + '. I haven’t submitted anything.\n' + spec.url);
   if (process.env.HUGO_WEB_ENABLED !== '1')
     return safeReply('My browser isn’t connected right now. I haven’t opened anything.');
-  if (!(await admitBrowser(t, actor)))
-    return safeReply('I’ve hit my browser limit for now. Try again in an hour.');
+  if (!(await admitBrowser(t, actor))) return safeReply(await browserLimitReply(t, actor));
   try {
     if (
       !spec &&
@@ -935,25 +1017,14 @@ export async function formTurn(
         run: async () => {
           // Share this read with ordinary navigation, only on this turn.
           // An unrecognized page must keep the existing read-only handoff.
-          let first: Promise<string> | undefined;
-          const reader: typeof documentHtml = (page, post, signal, limit) => {
-            const load = () => (read ?? documentHtml)(page, post, signal, limit);
-            if (post || url.href !== page.href) return load();
-            return (first ??= load());
-          };
+          const reader = guestReader(url.href, read);
           if (
             action &&
             linksEnabled() &&
             guestRequestURL(text) === url.href &&
             calendarProvider(url.href) !== setmoreProvider
           ) {
-            const linked = await startLinked(
-              text,
-              m.at,
-              timeZone,
-              (page) => reader(page, undefined, AbortSignal.timeout(5000)),
-              transport?.linked,
-            );
+            const linked = await startLinked(text, m.at, timeZone, reader, transport?.linked);
             if (linked) return (client) => persistLink(client, linked);
           }
           const answer = await bookingHelp(url, {
@@ -1127,6 +1198,11 @@ export async function checkedFormReply(
     return clear(await finishWebCancel(c, t, d, actor, chat, beforeFill, documentTransport(transport)));
   }
   if (isLinked(d)) {
+    if (d.kind === 'pickup') {
+      if (!d.delivery || d.delivery.approval !== source || row.sources.length < 2) return clear(false);
+      return clear(await finishPickup(d, actor, (id, key) => claimPayment(id, actor, t.id, key), beforeFill));
+    }
+    if (d.kind === 'table-intake') return clear(false);
     if (d.kind === 'test-order') {
       if (
         !d.delivery ||

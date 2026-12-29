@@ -130,9 +130,10 @@ These rolling ceilings apply across worker restarts. Strict limits fit a single 
 | Operation | Per person | Per chat | Entire pilot |
 | --- | --- | --- | --- |
 | Addressed requests and eligible AI turns | 12/min, 40/hour | 30/min, 120/hour | [Provider and worker capacity](hugo-capacity/launch.md) |
-| New table requests including manual handoffs | 3/hour | 6/hour | 12/hour |
+| [Browser and search jobs](hugo-computer-use.md) | 5/hour | 10/hour | `HUGO_WEB_HOURLY_LIMIT` (default 20/hour) |
+| New table requests including manual handoffs | 5/hour | 8/hour | 12/hour |
 | Open table requests | 1 | 1 | 3 |
-| Table quote attempts | 3/hour | 5/hour | 10/hour |
+| Table quote attempts | 5/hour | 8/hour | 10/hour |
 | Table submissions, including failed attempts | 1/24 hours | 1/24 hours | 1/hour, 3/24 hours |
 
 A public directory link uses the ordinary chat budget. It never starts a booking. Each provider submission requires a fresh private review, one venue and up to eight diners. A second quote for the same request needs a one-minute gap. Submissions within two hours of another requested dining time are blocked in the daily window. Unresolved attempts stop new submissions while the outcome is retained. Verify directly with the restaurant before retrying after any uncertain result. The limits cannot govern steps someone takes independently on another site.

@@ -9,6 +9,7 @@ export async function maintain() {
       DELETE FROM bot_meta_grants WHERE expires_at<=now();
       DELETE FROM bot_provider_calls WHERE started_at<now()-interval '26 hours';
     DELETE FROM bot_latency WHERE recorded_at<now()-interval '7 days';
+    DELETE FROM bot_monitor_alerts WHERE code LIKE 'task.v1.%' AND last_logged<now()-interval '7 days';
     DELETE FROM bot_history_limits WHERE retry_at<now()-interval '1 minute';
     DELETE FROM chat_tasks WHERE expires_at<=now();
     DELETE FROM bot_direct_probes WHERE occurred_at < now()-interval '5 minutes';

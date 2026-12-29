@@ -822,6 +822,30 @@ export default function Page() {
           </a>
         )}
         {handle && <OperatorAlerts profile={p} />}
+        {handle && monitor?.reports !== undefined && (
+          <details className="private-mode service-status">
+            <summary>Task reports {monitor.reports && `· ${monitor.reports.length}`}</summary>
+            {monitor.reports === null ? (
+              <p>Reports are temporarily unavailable.</p>
+            ) : monitor.reports.length === 0 ? (
+              <p>No failed tasks reported in the past week.</p>
+            ) : (
+              <>
+                <p>Up to 50 recent reports from the past week. Times shown in {p.timezone}.</p>
+                {monitor.reports.map((report) => (
+                  <section key={report.reference} style={{ marginBlock: '1rem' }}>
+                    <strong>{report.title}</strong>
+                    <p>
+                      {report.channel} · {time(report.at, p.timezone)}
+                    </p>
+                    <p>{report.action}</p>
+                    <small>Reference {report.reference}</small>
+                  </section>
+                ))}
+              </>
+            )}
+          </details>
+        )}
         {handle && state?.directMessages && <PrivateMessages profile={p} handle={handle} />}
         {handle && p.tools && (
           <details className="private-mode service-status">

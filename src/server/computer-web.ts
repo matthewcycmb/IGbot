@@ -44,7 +44,17 @@ function affinity(goal: string, value: string) {
 // Match the complete goal to one visible destination before screenshot
 // inference. Preserve numbers, negations and qualifiers. Never guess between
 // duplicate labels or between overlapping names.
-const canonical = (s: string) => s.normalize('NFC').toLowerCase().trim().replace(/\s+/gu, ' ');
+function canonical(s: string) {
+  const label = s.normalize('NFC').toLowerCase().trim().replace(/\s+/gu, ' ');
+  // A read-only label like "View our dinner menu" needs no model call.
+  // Strip navigation words only for these complete public page names.
+  const page = label.replace(/^(?:(?:view|see) (?:our |the )?|our )/, '');
+  return /^(?:(?:(?:breakfast|brunch|lunch|dinner|takeout|drinks) )?menu|(?:(?:opening|store|business) )?hours|locations)$/.test(
+    page,
+  )
+    ? page
+    : label;
+}
 export function exactControl(goal: string, links: SiteLink[]) {
   const target = canonical(goal);
   if (!/^[\p{L}\d][\p{L}\d &’'-]{1,79}$/u.test(target)) return;

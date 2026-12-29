@@ -11,6 +11,7 @@ import {
   conciergeVenues,
   confirmation,
   findConciergeSlots,
+  guestReader,
   type ConciergeVenue,
 } from '../src/server/concierge-browser';
 
@@ -764,6 +765,53 @@ test(
       pages.clear();
       process.env.HUGO_CONCIERGE_VENUES = JSON.stringify([studio, cafe]);
     });
+    await t.test(
+      'guest offers share one trusted public GET, never the dated inventory or checkout',
+      async () => {
+        process.env.HUGO_WEB_AGENT = '1';
+        process.env.HUGO_LINK_CHECKOUT = '1';
+        const { GET } = await import('../src/app/guest/[shop]/[step]/route');
+        const { startLinked } = await import('../src/server/linked-checkout');
+        const home = studioHome.url + 'guest/cedar/services';
+        const listing = studioHome.url + 'guest/cedar/slots';
+        const filtered = listing + '?date=2099-01-02';
+        for (const url of [home, listing, filtered]) {
+          const step = url === home ? 'services' : 'slots';
+          const response = await GET(new Request(url), { params: Promise.resolve({ shop: 'cedar', step }) });
+          pages.set(
+            url,
+            (await response.text()).replaceAll('hugo-instagram.vercel.app', 'studio.samplefixtures.ca'),
+          );
+        }
+        pageHTML = pages.get(home)!;
+        const first = guestReader(home);
+        const before = lookups.length;
+        const result = await startLinked(
+          'book a haircut tomorrow at 3pm ' + home,
+          '2099-01-01T17:00:00Z',
+          'America/Vancouver',
+          first,
+        );
+        const target = result?.draft?.target;
+        assert(target?.kind === 'guest' && target.offer, JSON.stringify(result));
+        assert.deepEqual(lookups.slice(before), [home, listing, filtered]);
+        const { venue, offer } = target;
+        const submitted = submissions.length;
+        // A saved draft, an already-consumed reader and an injected reader
+        // cannot replay a declaration after the merchant revokes it.
+        pages.set(home, '<h1>No guest checkout</h1>');
+        await assert.rejects(findConciergeSlots(venue, range, undefined, true, first));
+        const injected = guestReader(home, async () => pageHTML);
+        await injected(new URL(home));
+        await assert.rejects(findConciergeSlots(venue, range, undefined, true, injected));
+        assert.deepEqual(await bookConciergeSlot(venue, offer, contact, claim, undefined, true), {
+          status: 'failed',
+        });
+        assert.deepEqual(lookups.slice(before + 3), [home, home, home]);
+        assert.equal(submissions.length, submitted);
+        pages.clear();
+      },
+    );
     assert.doesNotMatch(clicks.join(' '), /Casey|6045550123/);
     assert.match(clicks[0], /Test\+Guest/);
     pageHTML = html;

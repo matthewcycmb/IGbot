@@ -1,4 +1,5 @@
 import type { Appointment } from './appointment-plan';
+import type { TaskReason } from './task-reports';
 import { routeOrigin } from './hugo-routes';
 import { randomUUID } from 'node:crypto';
 import { Temporal } from '@js-temporal/polyfill';
@@ -69,6 +70,7 @@ export function followsGreeting(history: Message[], handle: string, now: string)
 }
 
 export type BotReply = {
+  issue?: TaskReason;
   setupToken?: string;
   plainSetupLink?: boolean;
   text: string;
@@ -80,7 +82,7 @@ export type BotReply = {
   reminderDueAt?: string;
   pin?: PinAction;
   appointment?: Appointment;
-  form?: { id: string; submit: boolean; sender: string };
+  form?: { id: string; submit: boolean; sender: string; approvalTurns?: number };
   omitQuote?: true;
   awaitingSite?: true;
   previewUrl?: string;
@@ -272,18 +274,28 @@ export async function assistGroup(
     ...(!thread.is_group && isMetaChat(thread.id) && { metaDirect: true }),
   };
   if (turn?.defer) return { input, mealFollowup };
-  const text = await draftAssistant(input, plans, injected, mealFollowup);
-  if (text !== undefined) await queueReply(c, thread, latest, { text });
+  let issue: TaskReason | undefined;
+  const text = await draftAssistant(input, plans, injected, mealFollowup, (reason) => {
+    issue = reason;
+  });
+  if (text !== undefined) await queueReply(c, thread, latest, { text, issue });
 }
 
 // This step needs no SQL client. A typed conversation can release every
 // connection while the conversation model and any restaurant search run.
-export async function draftAssistant(input: BotInput, plans: Plan[], injected?: BotAI, mealFollowup = false) {
+export async function draftAssistant(
+  input: BotInput,
+  plans: Plan[],
+  injected?: BotAI,
+  mealFollowup = false,
+  onFailure?: (reason: TaskReason) => void,
+) {
   const { history, timeZone, now, addressed, direct, metaDirect } = input;
   let searching = false;
   try {
     const ai = availableBotAI(injected);
     if (!ai) {
+      if (addressed) onFailure?.('ai');
       if (addressed) return 'chat’s down for a bit. i can still help with simple reminders';
       return;
     }
@@ -323,14 +335,20 @@ export async function draftAssistant(input: BotInput, plans: Plan[], injected?: 
       return 'what do you need?';
     }
   } catch (error) {
+    let reason: TaskReason = searching ? 'dining' : 'ai';
     if (error && typeof error === 'object' && 'status' in error && error.status === 429) {
       const quota =
         ('code' in error && error.code === 'api_key_spend_limit_exceeded') ||
         ('type' in error && error.type === 'insufficient_quota');
       // No model input, account details or untrusted provider text in logs.
       console.warn(quota ? 'Hugo model spending limit reached' : 'Hugo model temporarily rate limited');
-      if (direct) return 'I’m here. I can’t answer that right now, but I can still set reminders.';
+      reason = quota ? 'model_budget' : 'model_limit';
+      if (direct) {
+        onFailure?.(reason);
+        return 'I’m here. I can’t answer that right now, but I can still set reminders.';
+      }
     }
+    if (addressed) onFailure?.(reason);
     if (addressed)
       return searching
         ? 'couldn’t verify any spots there. wanna try a different neighbourhood?'

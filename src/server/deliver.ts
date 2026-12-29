@@ -1,4 +1,5 @@
 import type { FollowUpTarget } from './late-reply';
+import { isTaskReason, recordTaskReport, reportTaskFailure } from './task-reports';
 import { appointmentPlan, withAppointment } from './appointment-plan';
 import { appointmentVote } from '../planner/time';
 import { checkedFormReply, checkedMetaFormQuestion, clearMetaFormAttempt } from './form-flow';
@@ -58,6 +59,9 @@ export function deliveryText(p: Plan, kind: Delivery['kind'], o: Owner) {
   return receiptText(p, o.organizer_name);
 }
 const keys = (d: Delivery) => [d.chat_id, d.plan_id, d.revision, d.kind];
+const scheduledDelivery = (d: Delivery) => ['chat_reminder', 'remind', 'second'].includes(d.kind);
+const reportUndelivered = (d: Delivery, t: Thread) =>
+  recordTaskReport(scheduledDelivery(d) ? 'reminder_delivery' : 'delivery', t, JSON.stringify(keys(d)));
 const whereKey = 'chat_id=$1 AND plan_id=$2 AND revision=$3 AND kind=$4';
 const replyLifetime = 90_000;
 
@@ -178,6 +182,8 @@ async function claim() {
       `UPDATE deliveries SET status=$5,attempted_at=now(),reply_body=CASE WHEN $5='sending' THEN reply_body END WHERE ${whereKey}`,
       [...keys(d), status],
     );
+    if (status === 'unavailable' && overdue && t.bot_approved && allowed(channelOwner(o, t.id), t))
+      await reportUndelivered(d, t);
     return { ...d, status, cue };
   });
 }
@@ -197,7 +203,7 @@ async function rememberSend(
     senderId: 'owner',
     id: receiptId,
     at: sentAt,
-    text: text.replace(/\nhttps:\/\/[^\s/]+\/(?:reminder|assist)#[\w-]+/g, ''),
+    text: text.replace(/\n?https?:\/\/[^\s/]+\/(?:reminder|assist|checkout|connect)#[\w-]+/gi, ''),
     replyTo: reply?.quoteId,
     ...(reply?.browserPage && !row.is_group && { browserPage: reply.browserPage }),
     ...(reply?.reminderTimePrompt && { reminderTimePrompt: true as const }),
@@ -220,11 +226,12 @@ export async function deliverNext(
   const d = await claim();
   if (!d) return false;
   if (d.status !== 'sending') return true;
-  const scheduled = scope() === 'bot' && ['chat_reminder', 'remind', 'second'].includes(d.kind);
+  const scheduled = scope() === 'bot' && scheduledDelivery(d);
   const timings: Record<string, number> = {};
   let sourceTime: Date | undefined;
   let refillMs: number | undefined;
   let complete: (() => Promise<void>) | undefined;
+  let prepareBooking: (() => Promise<void>) | undefined;
   const hint = d.cue ? await suggestNudge(d.cue, injected) : undefined;
   const send = () =>
     transaction(async (c) => {
@@ -233,10 +240,11 @@ export async function deliverNext(
         .rows[0];
       const p = row?.plans.find((p) => p.id === d.plan_id);
       const finish = async (status: string, providerId?: string, digest?: string, writer = c) => {
-        await writer.query(
+        const result = await writer.query(
           `UPDATE deliveries SET status=$5,provider_id=$6,digest=$7,reply_body=CASE WHEN $5='pending' THEN reply_body END WHERE ${whereKey} AND status='sending'`,
           [...keys(d), status, providerId, digest],
         );
+        if (status === 'unavailable' && result.rowCount && row?.bot_approved) await reportUndelivered(d, row);
       };
       if (!row || !allowed(o, row) || !o.account_id) return finish('cancelled');
       const meta = isMetaChat(row.id);
@@ -361,7 +369,13 @@ export async function deliverNext(
           // source evidence before a form action, appointment or delayed reply.
           if (reply?.form?.submit || source || (p?.appointment && d.kind === 'confirm')) {
             try {
-              const submission = reply?.form?.submit ? { bookingApproval: d.plan_id } : undefined;
+              const submission = reply?.form?.submit
+                ? {
+                    bookingApproval: d.plan_id,
+                    formId: reply.form.approvalTurns ? reply.form.id : undefined,
+                    turns: reply.form.approvalTurns,
+                  }
+                : undefined;
               recent = (await client.history(recipient.id, submission).then(checked('verify_history'))).map(
                 (m) => ({
                   ...m,
@@ -495,6 +509,7 @@ export async function deliverNext(
           return finish('cancelled');
         if (row.bot_approved && (await enforcementActive())) return finish('cancelled');
         let appointment = reply?.appointment;
+        let issue = reply?.issue;
         if (reply?.form) {
           if (o.interrupted) return finish('cancelled');
           const result = unverifiableForm
@@ -505,7 +520,10 @@ export async function deliverNext(
               : await checkedFormReply(c, row, d.plan_id, reply.form, recent, transport);
           if (!result) return finish('cancelled');
           if (result !== true) {
-            if (typeof result !== 'string') appointment = result.appointment;
+            if (typeof result !== 'string') {
+              appointment = 'appointment' in result ? result.appointment : undefined;
+              if ('issue' in result && isTaskReason(result.issue)) issue = result.issue;
+            }
             text = chatVoice(typeof result === 'string' ? result : result.text);
             digest = mac('outbound', text);
           }
@@ -524,6 +542,21 @@ export async function deliverNext(
           actionStarted = true;
           text = chatVoice(await executePin(api, o.account_id, row, reply.pin, recent));
           digest = mac('outbound', text);
+        }
+        if (
+          d.kind === 'reply' &&
+          reply &&
+          row.bot_approved &&
+          (!reply.form || reply.form.submit) &&
+          !reply.setupToken &&
+          !reply.pin &&
+          !reply.reminderDueAt
+        ) {
+          const reported = await reportTaskFailure(text, row, JSON.stringify(keys(d)), issue);
+          if (reported !== text && (!meta || fitsMetaText(reported))) {
+            text = reported;
+            digest = mac('outbound', text);
+          }
         }
         sentAt = new Date().toISOString();
         const sendStarted = Date.now();
@@ -627,6 +660,11 @@ export async function deliverNext(
               )
             : await api.send(o.account_id, d.chat_id, text, reply?.omitQuote ? undefined : reply?.quoteId);
         measureSend();
+        if (client && recipient && signals && reply?.form?.approvalTurns && !reply.form.submit) {
+          const formId = reply.form.id;
+          prepareBooking = () =>
+            client.prepareBooking(recipient.id, formId).catch((error) => recordGraphFailure(o, error));
+        }
       } catch (error) {
         // A local quota hold occurs before HTTP dispatch. Never retry an
         // ambiguous send, form submission, or pin with side effects.
@@ -744,6 +782,12 @@ export async function deliverNext(
     return false;
   }
   if (question) onQuestion?.(question);
+  if (prepareBooking) {
+    // The prompt has been sent and committed. Release the inbound worker and
+    // all DB locks before resolving the short-lived directory hint.
+    signals?.waitingForReceipt();
+    await prepareBooking().catch(() => {});
+  }
   // After commit, split preparation at the earliest receipt and the start of
   // the processing transaction. A delayed duplicate can arrive after recovery.
   // Use IDs only for the lookup. Store anonymous durations in one batch.

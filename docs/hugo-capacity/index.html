@@ -103,7 +103,7 @@ th,td{padding:.57em .54em .57em 0}.stats>div{padding:10px 14px}.controls{gap:6px
 <tr><td>First DM and reminder</td><td>1,000</td><td>Three history reads per lifecycle</td></tr>
 </tbody></table>
 <p class="note">The figures above are optimistic arithmetic ceilings. They assume unshared capacity for this workload, evenly spread use and no rejections. New DM lookup, confirmation and reminder count in the same modeled day. A 3,000-read allowance says nothing about permission to automate. The 300/hour guard permits at most 7,200 ordinary requests over 24 hours.</p>
-<h3>Computer use has separate limits</h3><p>Hugo admits 20 browser requests per hour across chats, eight per chat and three per sender. The reviewed restaurant booking flow allows one submission per hour and three per day across the account. These limits would still block a public booking service after a messaging upgrade.</p><footer><span>Capacity estimate · One Hugo sender · No real traffic</span><span>02 / 04</span></footer>
+<h3>Computer use has separate limits</h3><p>Hugo admits five browser jobs per sender and ten per chat in a rolling hour. The shared allowance defaults to 20 jobs per hour. The reviewed restaurant booking flow allows one submission per hour and three per day across the account. These limits would still block a public booking service after a messaging upgrade.</p><footer><span>Capacity estimate · One Hugo sender · No real traffic</span><span>02 / 04</span></footer>
 </section>
 <section id="tests">
 <header><b class="brand">hugo.</b><span>Local load tests &nbsp; / &nbsp; Real PostgreSQL, simulated Instagram</span></header>

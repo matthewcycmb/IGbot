@@ -39,7 +39,13 @@ async function recent(c: PoolClient) {
   await c.query('SELECT pg_advisory_xact_lock(723340,3)');
   if (!locked.rowCount) throw new PublicError('Booking is unavailable.', 503);
   const rows = await c.query<Attempt>(
-    "SELECT b.*, a.state, extract(epoch from statement_timestamp()-b.attempted_at)::float AS age FROM bot_booking_attempts b LEFT JOIN bot_actions a ON a.id=b.action_id WHERE b.source_key NOT LIKE 'salon:%' AND (b.attempted_at>statement_timestamp()-interval '24 hours' OR (b.phase='submit' AND a.state IN ('pending','unknown','submitting')))",
+    `SELECT b.*, a.state, extract(epoch from statement_timestamp()-b.attempted_at)::float AS age
+     FROM bot_booking_attempts b LEFT JOIN bot_actions a ON a.id=b.action_id
+     WHERE b.source_key NOT LIKE 'salon:%'
+       AND b.source_key NOT LIKE 'sandbox:%'
+       AND b.source_key NOT LIKE 'payment:%'
+       AND (b.attempted_at>statement_timestamp()-interval '24 hours'
+         OR (b.phase='submit' AND a.state IN ('pending','unknown','submitting')))`,
   );
   return rows.rows;
 }
@@ -88,8 +94,8 @@ export async function beginTable(c: PoolClient, key: Identity, followUp: boolean
     atLimit(
       requests.filter((r) => r.age < hour),
       key,
-      3,
-      6,
+      5,
+      8,
       12,
     )
   )
@@ -136,7 +142,7 @@ export async function claimTable(c: PoolClient, input: ActionRequest, phase: 'qu
   if (!key) throw new PublicError('Start a fresh table request in the chat.', 409);
   if (phase === 'quote') {
     const quotes = rows.filter((r) => r.phase === 'quote' && r.age < hour);
-    if (quotes.some((r) => r.action_id === key.action_id && r.age < 60) || atLimit(quotes, key, 3, 5, 10))
+    if (quotes.some((r) => r.action_id === key.action_id && r.age < 60) || atLimit(quotes, key, 5, 8, 10))
       throw new PublicError('Table checks are limited. Wait at least a minute before trying again.', 429);
     await charge(c, key, phase);
     return;

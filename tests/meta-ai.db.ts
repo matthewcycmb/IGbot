@@ -156,6 +156,25 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
       mac('meta-credential', process.env.META_IG_ACCESS_TOKEN!),
     ]);
   });
+  test('copied browser takeover and payment links never reach the model or request history', async () => {
+    const token = 'private'.repeat(8);
+    for (const page of ['checkout', 'assist']) {
+      for (const path of ['/' + page + '#', '%2F' + page + '%23']) {
+        assert(await send(1, 'link-' + path, 'Explain https://bot.example' + path + token));
+        assert(
+          await processNext(api, {
+            ...model,
+            async decide() {
+              return assert.fail('Link sent to model');
+            },
+          }),
+        );
+      }
+    }
+    assert.deepEqual(await replies(), []);
+    assert.equal((await db().query('SELECT 1 FROM threads WHERE history IS NOT NULL')).rowCount, 0);
+    assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 0);
+  });
   test('a private question about acting on my behalf describes enabled tools without executing one', async (t) => {
     const env = process.env;
     process.env = { ...env, OPENAI_API_KEY: 'fixture', HUGO_WEB_ENABLED: '1', HUGO_BIG_WAY_STORES: '5065' };

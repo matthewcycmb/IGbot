@@ -87,9 +87,32 @@ export function practiceVenue(v: ConciergeVenue) {
   );
 }
 
-// An encrypted draft is evidence of the user's selection, not continuing
-// authority to send. Require the public opt-in to still match on every read.
-async function verifyPublished(v: ConciergeVenue) {
+// Only a real public GET can be reused, once, for the initial quote. The
+// reader is a per-turn closure. Neither it nor the HTML enters the draft.
+type Reader = typeof documentHtml;
+const firstReads = new WeakMap<Reader, { href: string; expires: number }>();
+export function guestReader(href: string, read: Reader = documentHtml): Reader {
+  let first: Promise<string> | undefined;
+  const reader: Reader = (page, post, signal, limit) => {
+    if (post || page.search || page.href !== href || limit) return read(page, post, signal, limit);
+    if (!first) {
+      first = read(new URL(href), undefined, signal);
+      if (read === documentHtml) firstReads.set(reader, { href, expires: Date.now() + 5000 });
+    }
+    return first;
+  };
+  return reader;
+}
+function quoteReader(url: string, candidate?: Reader) {
+  const current = candidate && firstReads.get(candidate);
+  if (candidate && current?.href === url && firstReads.delete(candidate) && current.expires > Date.now())
+    return candidate;
+  return guestReader(url);
+}
+
+// Re-parse the declaration for each quote. Checkout always uses a fresh
+// public GET for both rehearsal and the final check before submission.
+async function verifyPublished(v: ConciergeVenue, read: Reader = documentHtml) {
   if (
     process.env.HUGO_WEB_AGENT !== '1' ||
     process.env.HUGO_CONCIERGE !== '1' ||
@@ -99,7 +122,8 @@ async function verifyPublished(v: ConciergeVenue) {
   )
     return false;
   const { discoverGuest } = await import('./guest-discovery');
-  return isDeepStrictEqual(await discoverGuest(v.url), v);
+  const current = await discoverGuest(v.url, (page) => read(page, undefined, AbortSignal.timeout(5000)));
+  return isDeepStrictEqual(current, v);
 }
 
 function approved(venue: ConciergeVenue) {
@@ -630,12 +654,17 @@ function schedulingForm(html: string, url: URL, expected?: string) {
 
 // Re-discover on every quote and checkout. The terminal page is only
 // evidence of where to look. Never use its unfiltered price or slots.
-async function availability(v: ConciergeVenue, published: boolean) {
+async function availability(v: ConciergeVenue, published: boolean, read: Reader) {
   const home = new URL(v.url);
   if (!v.navigate) return { url: home, endpoint: v.submitUrl ?? v.url };
   requireMatch(v.submitUrl || v.discoverSubmit);
   const { navigateBooking } = await import('./web-agent');
-  const page = await navigateBooking(home, { goal: 'availability', target: v.submitUrl, service: v.service });
+  const page = await navigateBooking(home, {
+    goal: 'availability',
+    target: v.submitUrl,
+    service: v.service,
+    read,
+  });
   requireMatch(
     page &&
       (published || approved(v)) &&
@@ -652,16 +681,18 @@ async function inspect(
   party?: number,
   request?: SalonSlot,
   published = false,
+  firstRead?: Reader,
 ) {
   const engine = driver();
-  requireMatch(engine && (published ? await verifyPublished(v) : approved(v)));
+  const read = published && !request ? quoteReader(v.url, firstRead) : documentHtml;
+  requireMatch(engine && (published ? await verifyPublished(v, read) : approved(v)));
   requireMatch(
     party === undefined
       ? !restaurant(v)
       : restaurant(v) && Number.isInteger(party) && party > 0 && party <= 99,
   );
   const date = dayOf(v, when);
-  const { url, endpoint } = await availability(v, published);
+  const { url, endpoint } = await availability(v, published, read);
   const discovered = v.navigate ? url.href : undefined;
   url.searchParams.set('date', date);
   if (party) url.searchParams.set('party_size', String(party));
@@ -754,11 +785,12 @@ export async function findConciergeSlots(
   window: SalonWindow,
   party?: number,
   published = false,
+  firstRead?: Reader,
 ): Promise<SalonSlot[]> {
   const from = Date.parse(window.from),
     until = Date.parse(window.until);
   if (!(from < until && until > Date.now())) return [];
-  const { slots } = await inspect(v, window.from, party, undefined, published);
+  const { slots } = await inspect(v, window.from, party, undefined, published, firstRead);
   return slots
     .filter((s) => {
       const time = Date.parse(s.start);

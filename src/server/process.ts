@@ -4,6 +4,7 @@ import { channelOwner, isMetaChat } from './meta-config';
 import { metaRecipient } from './meta-routing';
 import { MetaError } from './meta-client';
 import { beginMetaTyping } from './meta-typing';
+import { recordTaskReport, type TaskReason } from './task-reports';
 import { leaseMs, startTurnHeartbeat } from './worker-leases';
 import { isDeepStrictEqual } from 'node:util';
 import { appointmentPlan, withAppointment } from './appointment-plan';
@@ -291,7 +292,7 @@ type ExpiryStage = 'inbox_expired' | 'inference_expired';
 function containsCredential(text: string) {
   const value = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
   return (
-    /(?:\/|%2f)(?:connect|reminder)(?:#|%23)[\w-]{40,}/i.test(value) ||
+    /(?:\/|%2f)(?:connect|reminder|assist|checkout)(?:#|%23)[\w-]{16,}/i.test(value) ||
     /\b(?:link|(?:setup|pairing|verification|link)\s*code)[\s:#-]*(?:is\s+)?\d(?:[\s-]?\d){5}/i.test(value) ||
     /^\s*\d{6}[.!?]*\s*$/.test(value)
   );
@@ -981,10 +982,30 @@ async function finishTurn(prepared: Exclude<Awaited<ReturnType<typeof prepareNex
   // No transaction or borrowed pool client spans either external model call.
   const finishTyping = beginMetaTyping(org, thread, claim);
   let text: string | undefined;
+  let issue: TaskReason | undefined;
   let persist: Awaited<ReturnType<FormSearch['run']>> | undefined;
   try {
-    if (turn.formSearch) persist = await turn.formSearch.run();
-    else text = await draftAssistant(structuredClone(turn.input), turn.plans, ai, turn.mealFollowup);
+    if (turn.formSearch) {
+      try {
+        persist = await turn.formSearch.run();
+      } catch {
+        // This is the read-only lookup stage. Keep the same source, STOP
+        // and ownership checks before queuing an answer to the latest turn.
+        persist = async () => ({
+          text: 'Oh, I couldn’t finish that lookup. Mind trying again in a bit?',
+          issue: 'browser',
+        });
+      }
+    } else
+      text = await draftAssistant(
+        structuredClone(turn.input),
+        turn.plans,
+        ai,
+        turn.mealFollowup,
+        (reason) => {
+          issue = reason;
+        },
+      );
   } finally {
     finishTyping?.();
   }
@@ -1039,7 +1060,7 @@ async function finishTurn(prepared: Exclude<Awaited<ReturnType<typeof prepareNex
     // Preflight rolled back this local nudge adjustment along with the
     // provisional mark. Apply it once, in the final commit with the plan.
     if (t.is_group) await advanceNudge(c, t.id, turn.latest);
-    if (text !== undefined) await queueReply(c, t, turn.latest, { text });
+    if (text !== undefined) await queueReply(c, t, turn.latest, { text, issue });
     await save(c, t, turn.plans, turn.recent);
   });
   return true;
@@ -1141,7 +1162,10 @@ async function prepareNext(api: Client, ai?: BotAI, transport?: FormTransport) {
             [job.id],
           );
           if (failed.stop) await mute(c, job.chat_id, true);
-          if (failed.retries >= 4) console.warn('Hugo event exhausted preparation attempts');
+          if (failed.retries >= 4) {
+            console.warn('Hugo event exhausted preparation attempts');
+            if (!failed.stop && t.bot_approved) await recordTaskReport('inbox', t, job.id);
+          }
         }
         return true;
       }

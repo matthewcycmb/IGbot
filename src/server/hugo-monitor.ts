@@ -156,6 +156,7 @@ type Totals = {
   ai_high: boolean;
   ai_cooldown: boolean;
   failed_event: boolean;
+  task_failure: boolean;
   stale_event: boolean;
   allowance: number | null;
   remaining: number;
@@ -175,6 +176,7 @@ const totalsQuery = {
   query_timeout: 3000,
   text: `SELECT h.allowance,h.remaining,h.reset_at,h.checked_at,l.retry_at,
     EXISTS(SELECT 1 FROM events WHERE retries>=4 AND body IS NULL AND received_at>now()-interval '1 hour') AS failed_event,
+    EXISTS(SELECT 1 FROM bot_monitor_alerts WHERE code LIKE 'task.v1.%' AND last_logged>now()-interval '1 hour') AS task_failure,
     EXISTS(SELECT 1 FROM events WHERE body IS NOT NULL AND run_at<now()-interval '30 seconds') AS stale_event,
     EXISTS(SELECT 1 FROM bot_ai_capacity WHERE month=date_trunc('month',now() AT TIME ZONE 'UTC')::date AND usd>=ceiling*0.8) AS ai_high,
     EXISTS(SELECT 1 FROM bot_ai_capacity WHERE blocked_until>now()) AS ai_cooldown,
@@ -223,6 +225,7 @@ export async function botActivity(accountId?: string): Promise<Activity> {
     state.callsToday = r.calls;
     if (r.stale_event) state.alerts.push('inbox_backlog');
     if (r.failed_event) state.alerts.push('inbox_failed');
+    if (r.task_failure) state.alerts.push('task_failures');
     state.searchesToday = r.searches;
     state.usdToday = r.usd;
     state.unknownPriceCalls = r.unpriced;

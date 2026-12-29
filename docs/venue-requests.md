@@ -67,9 +67,9 @@ Hugo encrypts the request and receipt in its database. The worker clears unsubmi
 
 | Stage | Per requester | Per group | Across the operator’s account |
 | --- | --- | --- | --- |
-| New requests per rolling hour | 3 | 6 | 12 |
+| New requests per rolling hour | 5 | 8 | 12 |
 | Open requests for provider review | 1 | 1 | 3 |
-| Preview or quote attempts per rolling hour | 3 | 5 | 10 |
+| Preview or quote attempts per rolling hour | 5 | 8 | 10 |
 | Submission attempts per rolling 24 hours | 1 | 1 | 3 |
 
 Allow at least one minute between preview attempts for the same request. Across all groups, Hugo permits one submission attempt per hour. Failed attempts still count. Unresolved submissions block further submissions. Within the rolling day, another requested dining time must be at least two hours away from a previously submitted slot. See [the booking limits](../src/server/booking-limits.ts).

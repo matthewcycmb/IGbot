@@ -318,6 +318,15 @@ test('operator can review delivery, speed and AI spending without requesting cha
   profile.tools = { email: false, calendar: false, task: false, table: false };
   profile.usage = { model: 'mock-model', calls: 51, searches: 4, usd: 6.1, unpriced: 2 };
   profile.monitor = {
+    reports: [
+      {
+        reference: '12345678abcdef01',
+        channel: 'Meta DM',
+        title: 'Receipt unverified',
+        action: 'Reconcile with the merchant before any retry.',
+        at: '2026-12-28T09:00:00Z',
+      },
+    ],
     deliveries: { sent: 12, failed: 4, overdue: 1 },
     replyP95Ms: 9250,
     unavailable: false,
@@ -333,6 +342,9 @@ test('operator can review delivery, speed and AI spending without requesting cha
   await expect(warnings).toContainText('delivery failure rate');
   await expect(warnings).toContainText('Reply times reached');
   await expect(warnings).toContainText('past their scheduled send time');
+  await page.getByText('Task reports · 1').click();
+  await expect(page.getByText('Receipt unverified')).toBeVisible();
+  await expect(page.getByText('Reference 12345678abcdef01')).toBeVisible();
   await page.getByText('Connected services & usage').click();
   const delivery = page.getByRole('region', { name: 'Message delivery' });
   await expect(delivery).toContainText('Past hour · 12 sent · 4 failed');
@@ -349,6 +361,7 @@ test('operator can review delivery, speed and AI spending without requesting cha
   await expect(page.getByRole('button', { name: 'Set up Hugo' })).toBeVisible();
   await expect(page.getByText('Connected services & usage')).toHaveCount(0);
   await expect(page.getByText(/mock-model|Estimated AI spending|Reply time \(p95\)/)).toHaveCount(0);
+  await expect(page.getByText(/Task reports|12345678abcdef01/)).toHaveCount(0);
 });
 
 test('no reply samples and unavailable metrics never appear as zero-second replies', async ({ page }) => {

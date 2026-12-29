@@ -1,6 +1,6 @@
 // Signed DMs through the real queue. Graph, Unipile and the waitlist are offline fixtures.
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { POST } from '../src/app/api/meta/route';
@@ -251,11 +251,17 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     const actors: string[] = [];
     const calendars: string[] = [];
     const queries: string[] = [];
+    let lockProbe: Promise<unknown> | undefined;
     const tools: SalonTools = {
       ready: () => true,
       find: async (v, w) => {
-        // A read cannot block cancellations or consume a pool connection.
-        await db().query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [metaChatId(account, peer)]);
+        // Concurrent venues must not contend with the test's own NOWAIT probe.
+        // One independent writer checks the thread stays available to cancel.
+        await (lockProbe ??= db()
+          .query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [metaChatId(account, peer)])
+          .finally(() => {
+            lockProbe = undefined;
+          }));
         queries.push(v.id);
         return [
           { id: 'cut', start: new Date(Date.parse(w.from) + 3 * 3600000).toISOString(), priceCents: 3500 },
@@ -308,6 +314,199 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     process.env.APP_ORIGIN = 'https://bot.example';
     return transaction((c) => savePreferences(c, mac('reservation-actor', peer), value));
   }
+  await t.test('public takeout asks once, then returns a verified menu without ordering', async () => {
+    await reset();
+    const env = { ...process.env };
+    try {
+      Object.assign(process.env, {
+        HUGO_WEB_AGENT: '1',
+        HUGO_CONCIERGE: '1',
+        HUGO_MEALME_ORDERS: '0',
+        HUGO_CHECKOUT_LINKS: JSON.stringify([
+          { kind: 'food', name: 'River Pizza', url: 'https://order.toasttab.com/online/river-pizza' },
+        ]),
+      });
+      assert.match(await turn('hugo order takeout'), /Which restaurant.*pay directly/i);
+      assert.match(
+        await turn('River Pizza'),
+        /nothing ordered.*\nhttps:\/\/order.toasttab.com\/online\/river-pizza/i,
+      );
+      assert.equal((await db().query('SELECT 1 FROM bot_web_budget')).rowCount, 0);
+      await noDraft();
+    } finally {
+      process.env = env;
+    }
+  });
+  await t.test('MealMe pickup through signed DMs and durable delivery', async (tc) => {
+    // All non-MealMe requests go through the existing local Graph fixture.
+    const graph = globalThis.fetch;
+    const env = { ...process.env };
+    tc.after(() => {
+      process.env = env;
+    });
+    for (const outcome of ['cancel', 'cancel after approval', 'edit', 'confirmed', 'unverified'] as const) {
+      await tc.test(outcome, async (step) => {
+        await reset();
+        Object.assign(process.env, {
+          HUGO_WEB_AGENT: '1',
+          HUGO_CONCIERGE: '1',
+          HUGO_MEALME_SEARCH: '1',
+          HUGO_MEALME_ORDERS: '1',
+          HUGO_MEALME_OPERATOR_ACTOR: mac('reservation-actor', peer),
+          HUGO_MEALME_ORDER_LIMIT_CENTS: '2500',
+          MEALME_API_KEY: 'synthetic',
+        });
+        const service = { id: 'grubhub' };
+        const restaurant = {
+          id: 'r1',
+          name: 'River Pizza',
+          address: '42 Main Street, Seattle, WA 98101',
+          isOpen: true,
+          cuisines: ['Pizza'],
+          orderable: true,
+          merchantType: 'restaurant',
+          service,
+        };
+        const dish = { id: 'p1', name: 'Cheese Pizzas', priceCents: 1000, groups: [] };
+        const quote = {
+          service,
+          quoteId: randomUUID(),
+          restaurantName: restaurant.name,
+          externalCustomerId: '',
+          fulfillmentType: 'pickup',
+          realOrder: true,
+          checkoutMode: 'submit',
+          checkoutUsageCredits: 20,
+          quote: {
+            subtotalCents: 2000,
+            taxCents: 200,
+            serviceFeeCents: 100,
+            deliveryFeeCents: 0,
+            tipCents: 0,
+            totalCents: 2300,
+            currency: 'usd',
+            expiresAt: new Date(Date.now() + 600000).toISOString(),
+          },
+        };
+        const orderId = randomUUID();
+        const calls: string[] = [];
+        const writes: RequestInit[] = [];
+        step.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit) => {
+          const url = new URL(input);
+          if (url.origin !== 'https://api.mealme.ai') return graph(input, init);
+          assert.equal(new Headers(init.headers).get('authorization'), 'Bearer synthetic');
+          const path = url.pathname.replace(/^\/api\/v2/, '');
+          calls.push(path);
+          const ok = (data: unknown) => Response.json({ data });
+          if (path === '/account')
+            return ok({
+              environment: 'live',
+              currency: 'usd',
+              apiCallCents: 0,
+              balanceCents: 5000,
+              dailyOrders: { remainingCents: 5000 },
+              billing: { apiCallsFree: true, usageCreditCents: 5 },
+            });
+          if (path === '/restaurants/search') {
+            assert.equal(url.searchParams.get('address'), '98101');
+            return ok({ restaurants: [restaurant], location: { latitude: 47, longitude: -122 } });
+          }
+          if (path === '/restaurants/r1/menu') return ok({ service, restaurantId: 'r1', items: [dish] });
+          if (path === '/orders/quote') {
+            const body = JSON.parse(String(init.body));
+            assert.deepEqual(body.recipient, { name: 'Casey Vale', phone: '+12025550123' });
+            assert.deepEqual(body.items, [{ id: 'p1', quantity: 2, optionIds: [] }]);
+            assert.equal(body.confirmRealOrder, undefined);
+            quote.externalCustomerId = body.externalCustomerId;
+            return ok(quote);
+          }
+          if (path === '/quotes/' + quote.quoteId) return ok(quote);
+          if (path === '/orders') {
+            writes.push(init);
+            return ok({ id: orderId, status: 'placing' });
+          }
+          if (path === '/orders/' + orderId)
+            return ok({
+              id: orderId,
+              service,
+              quoteId: quote.quoteId,
+              restaurantName: restaurant.name,
+              externalCustomerId: quote.externalCustomerId,
+              fulfillmentType: 'pickup',
+              totalCents: outcome === 'confirmed' ? 2300 : 2500,
+              providerOrderId: 'TEST-1234',
+              status: 'confirmed',
+              items: [{ name: dish.name, quantity: 2 }],
+            });
+          assert.fail('Unexpected MealMe request');
+        });
+        assert.match(await turn('Hugo, order takeout'), /item, quantity, restaurant and US ZIP/i);
+        assert.equal(calls.length, 0);
+        assert.match(
+          await turn('2 cheese pizzas from River Pizza in 98101'),
+          /first and last name and US phone/i,
+        );
+        const review = await turn('Casey Vale, (202) 555-0123');
+        assert.match(review, /2 × Cheese Pizzas for pickup ASAP at River Pizza/);
+        assert.match(review, /\$24\.00 USD from the workspace wallet\? Reply “order \$24\.00”/);
+        assert.equal(await turn('yes'), review);
+        assert.equal(writes.length, 0);
+        if (outcome === 'cancel') {
+          assert.match(await turn('cancel'), /cancelled the draft/i);
+        } else {
+          if (outcome === 'edit') transcript[2].message = '3 cheese pizzas from River Pizza in 98101';
+          await receive('order-' + ++sequence, 'order $24.00');
+          assert.equal(writes.length, 0);
+          if (outcome === 'cancel after approval') {
+            await receive('cancel-' + ++sequence, 'cancel');
+            assert(await deliverNext(api, undefined, browser));
+            await deliver();
+            assert.match(replies.at(-1)!, /cancelled the draft before sending/i);
+          } else {
+            // Competing workers must never place two orders or send two receipts.
+            const results = await Promise.all([
+              deliverNext(api, undefined, browser),
+              deliverNext(api, undefined, browser),
+            ]);
+            assert.equal(results.filter(Boolean).length, 1);
+            assert.equal(await deliverNext(api, undefined, browser), false);
+          }
+          if (outcome === 'edit') {
+            // Graph reconciliation queues the edited item for the next worker.
+            assert(await processNext(api, undefined, browser));
+            await deliverNext(api, undefined, browser);
+          }
+        }
+        await noDraft();
+        assert.equal(calls.filter((path) => path === '/orders/quote').length, 1);
+        if (outcome === 'edit' || outcome === 'cancel' || outcome === 'cancel after approval') {
+          assert.equal(writes.length, 0);
+          assert.doesNotMatch(replies.join(' '), /Confirmed for pickup/);
+          return;
+        }
+        assert.equal(writes.length, 1);
+        assert.equal(replies.length, 5);
+        const key = new Headers(writes[0].headers).get('Idempotency-Key');
+        assert.ok(key);
+        assert.equal(
+          (await db().query('SELECT 1 FROM bot_booking_attempts WHERE action_id=$1', [key])).rowCount,
+          1,
+        );
+        assert.deepEqual(JSON.parse(String(writes[0].body)), {
+          quoteId: quote.quoteId,
+          confirmRealOrder: true,
+          maxTotalCents: 2300,
+        });
+        assert.deepEqual(calls.slice(-3), ['/quotes/' + quote.quoteId, '/orders', '/orders/' + orderId]);
+        if (outcome === 'confirmed')
+          assert.equal(replies.at(-1), 'Confirmed for pickup at River Pizza! Order #TEST-1234.');
+        else {
+          assert.match(replies.at(-1)!, /may have gone through.*Check MealMe.*reported this to the team/i);
+          assert.doesNotMatch(replies.at(-1)!, /Confirmed|TEST-1234/);
+        }
+      });
+    }
+  });
   await t.test(
     'linked checkout through signed private DMs, source checks and durable delivery',
     async (tc) => {
@@ -423,6 +622,11 @@ test('signed Meta DM questions survive missing Graph history, submission still r
             return ++reads === 1 ? { status: 'pending' } : { status: 'verified', reference: 'ZN-12345678' };
           };
           assert.match(await turn('hugo check test order'), /still processing/);
+          // Simulate a pending order issued before sandbox claims were namespaced.
+          const legacy = await db().query(
+            "UPDATE bot_booking_attempts SET source_key=substring(source_key from 9) WHERE source_key LIKE 'sandbox:%'",
+          );
+          assert.equal(legacy.rowCount, 1);
           assert.match(await turn('hugo check test order'), /Zinc verified.*ZN-12345678/);
           assert.equal(writes, 1);
           assert.equal(reads, 2);
@@ -482,6 +686,64 @@ test('signed Meta DM questions survive missing Graph history, submission still r
             await noDraft();
           }
         });
+        await tc.test(
+          'restaurant intake checks one matching public page, then waits for verified approval',
+          async () => {
+            await reset();
+            lost = false;
+            const url = 'https://booking.ourcycles.ca/guest/birch/services';
+            const route = await import('../src/app/guest/[shop]/[step]/route');
+            const html = await (
+              await route.GET(new Request(url), {
+                params: Promise.resolve({ shop: 'birch', step: 'services' }),
+              })
+            ).text();
+            let visits = 0;
+            let finds = 0;
+            const helpers = browser.linked!;
+            browser = async (page, post) => {
+              assert.equal(page.href, url);
+              assert.equal(post, undefined);
+              await db().query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [
+                metaChatId(account, peer),
+              ]);
+              visits++;
+              return html.replaceAll('hugo-instagram.vercel.app', page.hostname);
+            };
+            browser.linked = {
+              ...helpers,
+              async find(venue, window, party) {
+                assert.equal(venue.name, 'Birch Bistro');
+                assert.equal(party, 4);
+                finds++;
+                return [{ id: 'a'.repeat(64), start: window.from, priceCents: 0 }];
+              },
+            };
+            assert.match(await turn('hugo book me a table'), /restaurant.*day.*time.*people/i);
+            assert.match(await turn('Birch Bistro in Vancouver, for four'), /link.*time/i);
+            assert.match(await turn('tomorrow at 7:30pm'), /booking link/i);
+            assert.equal(visits, 0);
+            assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 0);
+            assert.match(await turn(url), /table for 4.*Birch Bistro.*7:30pm.*phone number/i);
+            assert.equal(visits, 1);
+            assert.equal(finds, 1);
+            assert.equal((await db().query('SELECT * FROM bot_web_budget')).rowCount, 1);
+            assert.match(await turn(contact), /send your name/i);
+            assert(!sent.includes(url));
+            assert.match(await turn('yes'), /Booked!.*C1234/i);
+            assert.equal(sent.filter((v) => v === url).length, 1);
+            await noDraft();
+            await reset();
+            assert.match(
+              await turn('get me a table for 4 at Birch Bistro in Toronto tomorrow at 7pm'),
+              /booking link/i,
+            );
+            assert.match(await turn(url), /nothing booked/i);
+            assert.equal(visits, 2);
+            assert.equal(finds, 1);
+            await noDraft();
+          },
+        );
       } finally {
         browser = before;
         process.env = env;
@@ -1311,6 +1573,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
         assert.match(await turn(start), /Works for u/i);
         const reply = await turn('yes');
         assert.match(reply, /couldn’t verify.*before trying again/i);
+        assert.match(reply, /I’ve reported this to the team\.$/);
         assert.doesNotMatch(reply, /https:|Booked!|calendar|confirmation #/i);
         assert.deepEqual(calendars, []);
         await noDraft();

@@ -37,6 +37,7 @@ The command does not load local environment files. It prints readiness and the w
 | `delivery_backlog`                               | A pending or sending delivery is more than 90 seconds past both its due date and any deferral                                                            |
 | `inbox_expired` | An addressed question passed the five-minute limit before preparation in the past hour. Check the queue, leases and upstream delay. |
 | `inference_expired` | A question reached the cutoff while the model was answering in the past hour. Check dispatch age and model latency. |
+| `task_failures` | At least one task report arrived in the past hour. Open Task reports on the private operator dashboard. |
 | `slow_replies`                                   | At least five reply samples in the past 15 minutes, with p95 at or above `HUGO_REPLY_WARN_MS`, default 8000 ms                                           |
 | `metrics_unavailable`                            | The private aggregate query failed                                                                                                                       |
 | `notification_failed`                            | The optional HTTPS notification endpoint is misconfigured or failed                                                                                      |
@@ -58,6 +59,14 @@ The following three values break down `preparation`. Avoid adding them to the to
 | `processing` | Worker transaction start to the reply entering the delivery queue, including model work |
 
 Unavailable or inconsistent boundaries are omitted. Compare a long ingress with the request timestamps for `/api/webhook` before blaming a model or changing its timeout. A normal webhook and the inbox recovery path can see the same message. Verify one successful delivery per source and check the visible chat before attempting any retry.
+
+## Task reports
+
+The signed-in operator can open **Task reports** to see up to 50 recent failures. Each entry gives the time, channel, failure category, suggested next step and an opaque reference. Start by checking the channel or provider at that time. Reconcile uncertain receipts and cancellations with the merchant before considering another submission.
+
+Hugo records each failure under a `task.v1.` key in `bot_monitor_alerts`. Replays of the same operation and failure share one reference. The dashboard derives all text from fixed categories. Reports omit messages, usernames, chat IDs, URLs, provider errors and payment details. Maintenance clears reports after seven days.
+
+Hugo only mentions reporting after PostgreSQL acknowledges an independent write. If reporting fails, the original recovery instructions remain intact. Failed sends can still appear in the dashboard even if the customer never receives a reply. The optional alert endpoint receives only the aggregate code `task_failures`.
 
 ## Optional alert delivery
 

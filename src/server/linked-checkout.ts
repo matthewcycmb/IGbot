@@ -149,7 +149,11 @@ function prompt(d: LinkedDraft): LinkedAnswer {
 const fallback = (t: Target): LinkedAnswer => ({
   text: 'I couldn’t verify a time I can book. Nothing submitted. You can check here.\n' + direct(t),
 });
-async function search(d: LinkedDraft, api: LinkedTools): Promise<LinkedAnswer> {
+async function search(
+  d: LinkedDraft,
+  api: LinkedTools,
+  firstRead?: typeof documentHtml,
+): Promise<LinkedAnswer> {
   const t = d.target;
   if (!d.window || (t.kind === 'guest' && dining(t.venue.service) && !t.party)) return prompt(d);
   try {
@@ -166,7 +170,7 @@ async function search(d: LinkedDraft, api: LinkedTools): Promise<LinkedAnswer> {
       if (t.offer.practice)
         return { text: 'That’s a demo listing. I found ' + label(d) + '. Nothing booked.' };
     } else {
-      const slots = await api.find(t.venue, d.window, t.party, true);
+      const slots = await api.find(t.venue, d.window, t.party, true, firstRead);
       t.offer = slots.find(
         (s) =>
           Date.parse(s.start) > Date.now() &&
@@ -190,7 +194,7 @@ export async function startLinked(
   text: string,
   now: string,
   zone: string,
-  read: (url: URL) => Promise<string>,
+  read: typeof documentHtml,
   api = tools,
 ): Promise<LinkedAnswer | undefined> {
   if (!linksEnabled() || text.length > 600 || suspicious(text) || multipleBookings(text)) return;
@@ -221,7 +225,7 @@ export async function startLinked(
     target = { kind: 'cal', url, service };
   } else {
     const page = new URL(url);
-    const html = await read(page).catch(() => undefined);
+    const html = await read(page, undefined, AbortSignal.timeout(5000)).catch(() => undefined);
     if (!html) return;
     const venue = await discoverGuest(url, async () => html);
     if (!venue) {
@@ -246,7 +250,12 @@ export async function startLinked(
       rest = rest.replace(/\b(?:for|party of|group of) (?:\d{1,2}|[a-z]+)(?: people| guests)?\b/, ' ');
     else if (table && /\b(?:party|group|people|guests|for \d+\b(?!:))/.test(rest)) return;
     const named = 'at ' + venue.name.toLowerCase();
-    if (rest.trim().startsWith(named)) rest = rest.trim().slice(named.length);
+    // A branch supplied in a previous message is part of the request.
+    // Only consume it when the merchant declares that same location.
+    const location = named + ' in ' + venue.area.toLowerCase();
+    rest = rest.trim();
+    const prefix = [location, named].find((s) => rest === s || rest.startsWith(s + ' '));
+    if (prefix) rest = rest.slice(prefix.length);
     target = { kind: 'guest', venue, party: party ? Number(party) : undefined };
     zone = venue.timeZone;
   }
@@ -256,6 +265,7 @@ export async function startLinked(
   return search(
     { kind: 'linked', zone, target, values: {}, expect: 'time', window: window || undefined },
     api,
+    read,
   );
 }
 

@@ -43,7 +43,9 @@ The result is a verified destination. A matching hours or admission line may be 
 
 ### Limits and actions
 
-Hugo admits three browser requests per person across chats, eight per conversation and twenty across the pilot in a rolling hour. The ledger stores keyed digests and timestamps. Failed visits and requests awaiting approval count toward those budgets. The worker also applies its existing group, direct-message, stop, edit and throttling checks.
+Hugo can skip the selection model for a unique public link such as “View our dinner menu” when someone asks for the dinner menu. Different links that both match the same page name require clarification.
+
+Hugo allows five browser jobs per person across chats and ten per conversation in a rolling hour. The operator sets the shared hourly allowance through `HUGO_WEB_HOURLY_LIMIT` (default 20). Each venue in a multi-venue search uses a job. When a browser request hits a cap, Hugo estimates the next available slot from the latest applicable expiry, rounded up to a minute. The ledger stores keyed digests and timestamps. Failed visits and requests awaiting approval count toward those budgets. The worker also applies its existing group, direct-message, stop, edit and throttling checks.
 
 [Browser bookings](browser-tables.md) require a configured, consenting venue, private diner information, a current offer and specific approval. On the native adapter a verified click releases one inspected request to the merchant. Matching confirmation is required before Hugo reports a booking. Group hearts only confirm reminders. Gmail drafts, Calendar and Tasks use their scoped connectors. A public page has no authority over any of these actions.
 

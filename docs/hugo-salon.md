@@ -36,7 +36,7 @@ A private draft expires after ten minutes. A submission requires the original si
 
 ## Speed and checks
 
-Ordinary intake does not use an AI model. Read-only discovery uses a renewable worker lease outside the inbox transaction. It checks at most two matching partner locations at a time, in parallel with the requested calendar. The earliest applicable start wins, with a lower price breaking a tie. Searches count against the existing browser guard of three per person, eight per chat and twenty overall per hour. The final booking recheck is part of the same request. These pilot limits are independent of the Browserbase plan.
+Ordinary intake does not use an AI model. Read-only discovery uses a renewable worker lease outside the inbox transaction. It checks at most two matching partner locations at a time, in parallel with the requested calendar. The earliest applicable start wins, with a lower price breaking a tie. Searches count against the existing browser guard of five per person, ten per chat and a configurable account limit of 20 per hour by default. The final booking recheck is part of the same request. These pilot limits are independent of the Browserbase plan.
 
 Run `npm run qa` for the full isolated suite. For a focused pass, run the following from the project root with the existing local test database.
 

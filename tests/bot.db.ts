@@ -2193,16 +2193,16 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
         ],
       }),
     );
-    for (const [n, chat] of [chatId, chatId, other.id, other.id].entries()) {
+    for (const [n, chat] of [chatId, chatId, other.id, other.id, chatId, other.id].entries()) {
       await drain(
         incoming('meter-' + n, alice, '@igbot book a table for four at Test Grill', undefined, chat),
       );
     }
-    assert.equal(model.mock.callCount(), 3);
+    assert.equal(model.mock.callCount(), 5);
     const attempts = (
       await db().query("SELECT actor_key,chat_key FROM bot_booking_attempts WHERE phase='request'")
     ).rows;
-    assert.equal(attempts.length, 3);
+    assert.equal(attempts.length, 5);
     assert(attempts.every((row) => row.actor_key === mac('reservation-actor', alice)));
     assert.equal(new Set(attempts.map((row) => row.chat_key)).size, 2);
     const identities = (await db().query('SELECT DISTINCT requester FROM bot_actions')).rows;
@@ -2220,19 +2220,21 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
       (await tableAsk(group, 'source-B', alice, async () => ({ ...booking, count: 9 })))!,
       /eight/,
     );
-    assert.match(
-      (await tableAsk(group, 'source-C', alice, async () => {
-        throw Error('timeout');
-      }))!,
-      /couldn’t/,
-    );
+    for (const source of ['source-C', 'retry-1', 'retry-2']) {
+      assert.match(
+        (await tableAsk(group, source, alice, async () => {
+          throw Error('timeout');
+        }))!,
+        /couldn’t/,
+      );
+    }
     // The pseudonym in the next thread differs. The separately keyed actor is the same.
     const calls = mock.fn(async () => booking);
     assert.match((await tableAsk(other, 'source-D', 'other-thread-alias', calls, alice))!, /Too many/);
     assert.equal(calls.mock.callCount(), 0);
     assert.deepEqual(await actionCards(), []);
     const attempts = (await db().query('SELECT * FROM bot_booking_attempts')).rows;
-    assert.equal(attempts.length, 3);
+    assert.equal(attempts.length, 5);
     assert(!JSON.stringify(attempts).includes(chatId));
     assert(!JSON.stringify(attempts).includes('source-A'));
     assert(!JSON.stringify(attempts).includes('Test Grill'));
@@ -2242,12 +2244,16 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
   });
 
   test('switching speakers cannot bypass the per-chat or operator cap under concurrent requests', async () => {
-    for (const group of [await thread(), await extraGroup('other')]) {
+    // The first chat gets eight reads. Only four operator slots then remain.
+    for (const [group, available] of [
+      [await thread(), 8],
+      [await extraGroup('other'), 4],
+    ] as const) {
       const results = await Promise.all(
         Array.from({ length: 10 }, (_, i) => tableAsk(group, 'table-' + i, group.id + 'person-' + i)),
       );
-      assert.equal(results.filter((text) => text?.includes('opentable.ca')).length, 6);
-      assert.equal(results.filter((text) => text?.includes('Too many')).length, 4);
+      assert.equal(results.filter((text) => text?.includes('opentable.ca')).length, available);
+      assert.equal(results.filter((text) => text?.includes('Too many')).length, 10 - available);
     }
     const third = await extraGroup('third');
     assert.match((await tableAsk(third, 'table', bystander))!, /Too many/);
@@ -2329,13 +2335,13 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
     const pair = await Promise.allSettled([run(), run()]);
     assert.deepEqual(pair.map((r) => r.status === 'rejected' && r.reason.status).sort(), [429, 502]);
     assert.equal(quote.mock.callCount(), 1);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       await db().query(
         "UPDATE bot_booking_attempts SET attempted_at=attempted_at-interval '61 seconds' WHERE phase='quote'",
       );
-      await assert.rejects(run(), { status: i < 2 ? 502 : 429 });
+      await assert.rejects(run(), { status: i < 4 ? 502 : 429 });
     }
-    assert.equal(quote.mock.callCount(), 3);
+    assert.equal(quote.mock.callCount(), 5);
     assert.equal((await actionCards())[0].state, 'ready');
   });
 

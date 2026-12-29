@@ -646,3 +646,25 @@ test('Unified Login never expands ambiguous or mismatched conversations', async 
     invalid.map(() => metaRoutes.conversations),
   );
 });
+
+test('warming a booking resolves only its directory entry and still checks fresh cancellations on approval', async (t) => {
+  process.env.META_IG_APP_ID = '77113';
+  const stop = { ...incoming, id: 'm3', message: 'cancel', created_time: '2026-01-02T03:04:07Z' };
+  const { client, calls, routes } = fixture(t, idRow, {
+    id: chatId,
+    messages: { data: [stop, outgoing, incoming] },
+  });
+  await client.prepareBooking(peer, 'table');
+  assert.deepEqual(routes, [metaRoutes.conversations]);
+  const messages = await client.history(peer, { bookingApproval: incoming.id, formId: 'table', turns: 3 });
+  assert.deepEqual(routes, [metaRoutes.conversations, metaRoutes.conversation]);
+  assert.equal(
+    new URL(calls[1].url).searchParams.get('fields'),
+    'messages.limit(8){id,created_time,from,to,message}',
+  );
+  assert.deepEqual(
+    messages.map((m) => m.id),
+    ['m1', 'm2', 'm3'],
+  );
+  assert.equal(messages.at(-1)?.text, 'cancel');
+});

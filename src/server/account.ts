@@ -3,6 +3,7 @@ import { metaStatus } from './meta-routing';
 import { providerUsage, withEnforcementReview } from './provider-usage';
 import { catalogNames } from './catalog-tools';
 import { botActivity, workerFresh } from './hugo-monitor';
+import { taskReports } from './task-reports';
 import { botModel } from '../planner/ai';
 import { z } from 'zod';
 import { type Unipile, ProviderError } from '../provider';
@@ -452,11 +453,12 @@ async function operatorMeta(o: Owner): Promise<MetaStatus> {
   };
 }
 async function operatorMetrics(accountId: string, o: Owner) {
-  const [activity, enforcement, endpoints, meta] = await Promise.all([
+  const [activity, enforcement, endpoints, meta, reports] = await Promise.all([
     botActivity(accountId),
     enforcementStatus(),
     providerUsage(),
     operatorMeta(o),
+    taskReports(),
   ]);
   const { alerts, callsToday, searchesToday, usdToday, unknownPriceCalls, deliveries, replyP95Ms } = activity;
   // A failed metrics query must never clear an active approval hold.
@@ -472,6 +474,7 @@ async function operatorMetrics(accountId: string, o: Owner) {
     meta,
     endpoints,
     monitor: {
+      reports,
       deliveries,
       replyP95Ms,
       unavailable: alerts.includes('metrics_unavailable'),

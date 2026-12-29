@@ -47,6 +47,8 @@ For a merchant whose booking page moves, see [website navigation and private han
 
 ### Restaurant links in private DMs
 
+With linked checkout enabled, an unmatched request like “Hugo, book me a table” starts a private draft. Hugo asks for the missing restaurant or public booking link, day, time and party size together. A follow-up link can identify the restaurant. Any supplied name and branch must match the merchant’s published guest checkout. Only a complete request uses browser capacity. If Hugo cannot verify a match, the customer can finish on the original site. The draft cannot authorize a submission.
+
 A customer can send “book a table for 4 tomorrow at 7pm” followed by one approved restaurant’s public booking link in the same message. The canonical HTTPS link must exactly match the `url` of one configured entry with service `restaurant`, `dining` or `table`. A link with extra tracking parameters, a different path or multiple matching branches cannot select a venue. Hugo uses the approved configuration for lookup and submission. The pasted link can neither change the submission destination nor authorize a booking.
 
 This supported browser flow needs no restaurant API key. It still requires operator approval and a compatible form and receipt. Hugo collects missing details, shows the offer and waits for a direct yes before submitting. A Google Places result or an arbitrary restaurant website is only a lead for discovery. Test link selection with `tests/concierge-link.test.ts` and signed messages with `tests/meta-forms.db.ts`.
@@ -75,7 +77,30 @@ The [100 Stars flow](hugo-salon.md#100-stars-guest-checkout) has its own browser
 
 ## Costs, retention and shutdown
 
-- Search and browser jobs share a rolling hourly budget of three per person, eight per chat and `HUGO_WEB_HOURLY_LIMIT` across Hugo, default 20. Failed jobs count. Each job may use several billable provider requests. Call queue limits are two per chat per hour, one per destination per 15 minutes and 12 total per hour. Duplicate requests from the same actor for the same place and time are suppressed for 24 hours unless cancelled. These limits do not cap charges. Set provider budgets and monitor bills separately.
+- Search and browser jobs share a rolling hourly budget of five per person, ten per chat and `HUGO_WEB_HOURLY_LIMIT` across Hugo, default 20. Failed jobs count. Each job may use several billable provider requests. Call queue limits are two per chat per hour, one per destination per 15 minutes and 12 total per hour. Duplicate requests from the same actor for the same place and time are suppressed for 24 hours unless cancelled. These limits do not cap charges. Set provider budgets and monitor bills separately.
 - Vapi’s [artifact settings](https://docs.vapi.ai/assistants/call-recording) disable audio and video recording, packet capture and detailed logging. Speaker transcripts remain enabled. Hugo checks the transcript in memory. The encrypted job payload contains booking details and the call ID while pending. Terminal processing clears the payload. Periodic maintenance deletes queue records older than 24 hours. Instagram, the business, Vapi and other providers have separate retention policies. See the published `/privacy-policy` and `/data-deletion` pages.
 - To halt new dialing, turn off `HUGO_VAPI_LIVE` across workers. Keep the worker and credentials available to reconcile existing calls. Turning off `HUGO_CONCIERGE` also stops polling. Neither a flag change nor a chat opt-out reverses a call or a booking already submitted.
 - Run `node --import tsx --test tests/concierge-*.test.ts` with simulated providers. Use a dedicated test database for `npm run test:db`. Verify a harmless private lookup separately after deployment. Do not place a live call, create a booking or submit a payment as routine QA.
+
+## Which requests can finish in the chat?
+
+| Request | What Hugo asks | When it can finish |
+| --- | --- | --- |
+| A table | Missing restaurant or link, date, time and party size. Missing contact details only after a matching offer. | An authorized reservation provider or compatible guest checkout must return a matching confirmation. The private practice merchant always uses fictional details. |
+| Public takeout | Restaurant or food and area. | If the workspace pickup pilot is off, Hugo can return a supported public menu and explain who finishes the order. This does not create a purchase. |
+| [Operator pickup](hugo-mealme-pickup.md) | Exact item, quantity, restaurant, US ZIP and any missing contact information. | One operator must approve the quoted total including the workspace fee. The order requires a matching MealMe receipt. Public users cannot spend the workspace balance. |
+| [Private payment](hugo-browser-payments.md) | The customer approves a merchant’s final order and total on a private page. | Only a configured fixed-price checkout with an authenticated merchant receipt is eligible. A payment alone does not verify fulfillment. |
+
+Hugo asks for missing details before attempting a booking. A menu or search result does not count as a reservation. For uncertain results, check the existing order with the merchant before initiating a new request. Open **Task reports** in the private dashboard for [incident details](hugo-monitoring.md).
+
+### Public menu check on December 29, 2026
+
+With model selection set to abstain, the deployed code path in a local read-only run resolved the [Nuba Kitsilano menu](https://www.nuba.ca/menu?location=kitsilano) in 1,397 ms, [White Spot menu](https://www.whitespot.ca/menu) in 408 ms and [Donair Dude menu](https://donairdude.com/menu) in 621 ms. None of the three required a model selection. These single measurements exclude Instagram transit, checkout and payment time. No order was placed.
+
+## Private booking approval latency
+
+Once a supported offer is delivered and committed, the cloud worker can look up the Instagram conversation ID while the customer reviews it. A five-minute encrypted hint lets a different worker resolve that same account, credential, peer and form. It contains no message text. Expired or unavailable hints fall back to a fresh directory lookup.
+
+Approval always reads current messages. For a linked checkout or pickup, Hugo requests eight to twenty messages according to the number of turns, then checks the participants, every source message, the offer and the customer's approval. Missing or changed evidence prevents submission. The operator can compare the anonymous `verify_history` timing with the conversation lookup and read durations in the provider ledger.
+
+The December 29 private Instagram checks used the same practice restaurant and different times and party sizes. The first approval took 10.41 seconds to show a test receipt, including 6.52 seconds to verify history. After the change, the directory request completed while the user reviewed the offer. The second approval took 6.77 seconds including 2.70 seconds to verify history. Each result is one browser observation. Provider response times varied between runs. Neither test reserved a real table.

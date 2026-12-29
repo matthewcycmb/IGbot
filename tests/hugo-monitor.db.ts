@@ -5,8 +5,10 @@ import { after, before, beforeEach, test } from 'node:test';
 import { GET } from '../src/app/api/health/[probe]/route';
 import { status } from '../src/server/account';
 import { mac } from '../src/server/config';
-import { db } from '../src/server/db';
+import { controlDb, db, transaction } from '../src/server/db';
 import { hugoReady, monitorSnapshot, runMonitor, workerFresh } from '../src/server/hugo-monitor';
+import { maintain } from '../src/server/maintenance';
+import { recordTaskReport, reportTaskFailure, taskReports } from '../src/server/task-reports';
 
 const schema = 'health_' + randomBytes(12).toString('hex');
 const env = process.env;
@@ -49,12 +51,13 @@ before(async () => {
   await db().query('CREATE SCHEMA ' + schema);
   created = true;
   await db().query(await readFile(new URL('../scripts/schema.sql', import.meta.url), 'utf8'));
+  await db().query(await readFile(new URL('../scripts/google.sql', import.meta.url), 'utf8'));
 });
 after(async () => {
   try {
     if (created) await db().query('DROP SCHEMA ' + schema + ' CASCADE');
   } finally {
-    if (configured) await db().end();
+    if (configured) await Promise.all([db().end(), controlDb().end()]);
     process.env = env;
   }
 });
@@ -68,6 +71,67 @@ beforeEach(async (t) => {
     interrupted=false,all_chats=false,enabled_at=now()-interval '2 hours',worker_at=now();
     DELETE FROM bot_monitor_alerts; DELETE FROM bot_history_usage; DELETE FROM bot_history_limits;
     DELETE FROM bot_model_usage; DELETE FROM threads; DELETE FROM bot_latency`);
+});
+
+test('a durable, redacted operator report survives a rolled-back send and duplicate attempts', async () => {
+  const chat = { id: 'meta:private-peer', is_group: false };
+  const source = 'private-draft-identifier';
+  const recovery = 'I couldn’t verify the booking. Check with Private Merchant before trying again.';
+  await assert.rejects(
+    transaction(async () => {
+      const reply = await reportTaskFailure(recovery, chat, source);
+      assert.equal(reply, recovery + ' I’ve reported this to the team.');
+      throw Error('delivery interrupted');
+    }),
+    /delivery interrupted/,
+  );
+  const original = await taskReports();
+  assert.equal(original?.length, 1);
+  const references = await Promise.all(
+    Array.from({ length: 5 }, () => recordTaskReport('receipt', chat, source)),
+  );
+  assert.match(references[0]!, /^[a-f0-9]{16}$/);
+  assert.deepEqual(new Set(references), new Set([original![0].reference]));
+  assert.equal((await status(null)).profile, undefined);
+  const dashboard = (await status('test-operator')).profile?.monitor?.reports;
+  assert.deepEqual(dashboard, original);
+  assert.equal(dashboard?.[0].channel, 'Meta DM');
+  assert.equal(dashboard?.[0].title, 'Receipt unverified');
+  assert.deepEqual((await monitorSnapshot()).alerts, ['task_failures']);
+  const stored = await db().query('SELECT * FROM bot_monitor_alerts');
+  assert.equal(stored.rowCount, 1);
+  assert.equal(stored.rows[0].code, 'task.v1.meta.receipt.' + references[0]);
+  assert.doesNotMatch(JSON.stringify({ dashboard, stored: stored.rows }), /private|draft|peer/i);
+  await db().query(`INSERT INTO bot_monitor_alerts(code) VALUES ('history_low');
+    UPDATE bot_monitor_alerts SET last_logged=now()-interval '8 days'`);
+  assert.deepEqual(await taskReports(), []);
+  await maintain();
+  assert.deepEqual((await db().query('SELECT code FROM bot_monitor_alerts')).rows, [{ code: 'history_low' }]);
+});
+
+test('failure collection is private, ignores normal handoffs and never claims a failed write', async (t) => {
+  const chat = { id: 'group-1', is_group: true };
+  for (const message of [
+    'I couldn’t find an opening then. What other day or time works?',
+    'Finish payment here. https://checkout.invalid/',
+    'Stopped.',
+    'Booked! See you tomorrow.',
+  ])
+    assert.equal(await reportTaskFailure(message, chat, 'source'), message);
+  assert.deepEqual(await taskReports(), []);
+  const ref = await recordTaskReport('payment', chat, 'attempt');
+  assert.ok(ref);
+  assert.equal((await taskReports())?.[0].channel, 'Group chat');
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (warning: string) => warnings.push(warning));
+  t.mock.method(controlDb(), 'query', async () => {
+    throw Error('private provider error');
+  });
+  const msg = 'I couldn’t verify a cancellation. Check with the salon before trying again.';
+  assert.equal(await reportTaskFailure(msg, chat, 'source'), msg);
+  assert.equal(await recordTaskReport('payment', chat, 'attempt-2'), undefined);
+  assert.deepEqual(warnings, ['Hugo task reporting unavailable', 'Hugo task reporting unavailable']);
+  assert.equal((await taskReports())?.length, 1);
 });
 
 async function probe(status: number) {

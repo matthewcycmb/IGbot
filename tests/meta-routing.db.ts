@@ -18,6 +18,7 @@ import { metaChatId, metaReady } from '../src/server/meta-config';
 import { MetaError } from '../src/server/meta-client';
 import { checkMetaRoute, metaStatus } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
+import { taskReports } from '../src/server/task-reports';
 
 const schema = 'meta_routing_' + randomBytes(10).toString('hex');
 const account = 'uni-account',
@@ -231,6 +232,56 @@ describe('official private inbox and Unipile groups', () => {
       );
       await configureDirectMessages(c);
     });
+  });
+
+  test('a failed model call is reported at delivery and STOP cancels a pending failure reply', async () => {
+    await db().query('DELETE FROM bot_monitor_alerts');
+    await activate();
+    const model: BotAI = {
+      ...ai,
+      async decide() {
+        throw Object.assign(Error('private provider error'), {
+          status: 429,
+          code: 'api_key_spend_limit_exceeded',
+        });
+      },
+    };
+    await webhook([entry('first', 'how do we play charades?')]);
+    await drain(model);
+    assert.deepEqual(await taskReports(), []);
+    await deliver();
+    assert.equal(graphSends.length, 1);
+    assert.match(graphSends[0].message.text, /I can still set reminders\. I’ve reported this to the team\.$/);
+    const reports = await taskReports();
+    assert.equal(reports?.length, 1);
+    assert.equal(reports?.[0].title, 'Model budget exhausted');
+    assert.doesNotMatch(JSON.stringify(reports), /provider error|charades|spend_limit/);
+    await webhook([entry('again', 'how do we play poker?')]);
+    await drain(model);
+    await webhook([entry('stop', 'stop')]);
+    await drain(model);
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 1);
+    assert.deepEqual(await taskReports(), reports);
+  });
+
+  test('one-time checkout links are delivered, then excluded from follow-up context', async () => {
+    await activate();
+    const link = 'https://bot.example/checkout#' + 'x'.repeat(43);
+    await webhook([entry('one', 'how do we play charades?')]);
+    await drain({
+      ...ai,
+      async decide() {
+        return { kind: 'answer', text: 'Finish here.\n' + link };
+      },
+    });
+    await deliver();
+    assert.ok(graphSends[0].message.text.includes(link));
+    await webhook([entry('two', 'what else should we play?')]);
+    await drain();
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0].history.some((message) => message.text === 'Finish here.'));
+    assert.ok(!JSON.stringify(seen).includes(link));
   });
 
   test('personal setup is optional, one-time and restricted to a signed private sender', async (t) => {

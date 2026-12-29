@@ -62,7 +62,7 @@ export async function finishTestOrder(
          SELECT $1,'request',$2,$3,$4 WHERE
            (SELECT count(*) FROM bot_booking_attempts WHERE actor_key=$2 AND attempted_at>now()-interval '1 hour')<4
            ON CONFLICT DO NOTHING`,
-        [id, key, mac('test-chat', chat), mac('test-order', JSON.stringify([id, d.product]))],
+        [id, key, mac('test-chat', chat), 'sandbox:' + mac('test-order', JSON.stringify([id, d.product]))],
       );
       return result.rowCount === 1;
     });
@@ -89,7 +89,8 @@ export async function latestTestOrder(c: PoolClient, actor: string, chat: string
     'test-out-of-stock',
     'test-invalid-address',
   ] as const) {
-    if (row.source_key === mac('test-order', JSON.stringify([id, product]))) return { id, product };
+    const digest = mac('test-order', JSON.stringify([id, product]));
+    if (row.source_key === 'sandbox:' + digest || row.source_key === digest) return { id, product };
   }
 }
 export async function checkTestOrder(

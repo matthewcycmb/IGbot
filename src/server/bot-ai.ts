@@ -147,7 +147,7 @@ function instructions({ direct, cue, metaDirect }: BotInput) {
     webEnabled()
       ? 'Hugo can check public pages on supported sites. Other actions depend on the site and chat.'
       : 'Browser access is offline.',
-    'Never claim or promise actions, bookings, purchases, payments, pins, messages, monitoring, schedule changes or confirmations. Do not request credentials, payment details or personal information.',
+    'Never claim or promise actions, bookings, purchases, payments, pins, messages, incident reports, monitoring, schedule changes or confirmations. Do not request credentials, payment details or personal information.',
     ...(!metaDirect ? ['Hearts authorize reminders only.'] : []),
     'If asked about a transaction outcome, say you cannot verify it here and suggest checking with the provider.',
     ...(!cue && !metaDirect
@@ -256,10 +256,16 @@ const unsafe =
 // Only verified form prompts can ask for contact details, never generated prose.
 const asksForContact =
   /\b(?:send|drop|share|give|need|enter|provide|what(?:'s|’s|s| is))\b.{0,34}\b(?:phone|mobile|e-?mail|contact info|full name|home address|number to reach you|(?:ur|your) (?:number|address))\b|\b(?:(?:ur|your) )?(?:(?:phone|mobile) number|e-?mail|(?:your|ur) (?:number|address))\s*\?/i;
-// Completion notices come from verified actions and the reminder queue only.
+// Completion notices and incident reports come from verified server outcomes.
 function claimsAction(text: string) {
   const plain = normalized(text);
   return (
+    /\b(?:i|we)(?: ve| will| ll| have| just| already){0,2} (?:report|reported|flagged|escalated|filed a report|opened a ticket)\b/.test(
+      plain,
+    ) ||
+    /\b(?:this|it|issue|problem|failure|error|request)(?: s| has| was| is| been| already){0,3} (?:reported|flagged|escalated)\b/.test(
+      plain,
+    ) ||
     /\b(?:checked you in|sent and paid|put it on your calendar|pushed your ride|added (?:it|that) to your calendar|already took care of it)\b/.test(
       plain,
     ) ||

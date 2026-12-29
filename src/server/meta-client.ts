@@ -314,18 +314,57 @@ export class MetaClient {
     return id;
   }
 
-  async history(recipientId: string, submission?: { bookingApproval: string }) {
-    this.checkPeer(recipientId);
-    if (!submission) return this.historyPage(recipientId, await this.conversationId(recipientId));
-    const key = createHmac('sha256', this.#token)
+  private directoryKey(recipientId: string) {
+    return createHmac('sha256', this.#token)
       .update(JSON.stringify([this.#origin, this.#version, this.#appId, this.accountId, recipientId]))
       .digest('base64url');
+  }
+
+  // Resolve just the two-party directory entry while a customer reviews
+  // the offer. No messages are fetched and this cannot trigger submission.
+  async prepareBooking(recipientId: string, formId: string) {
+    this.checkPeer(recipientId);
+    const key = this.directoryKey(recipientId);
+    const now = Date.now();
+    const cached = bookingChats.get(key);
+    const hint =
+      cached && cached.until > now
+        ? cached
+        : { id: await this.conversationId(recipientId), until: now + bookingChatLifetime };
+    if (!cached || cached.until <= now) {
+      if (bookingChats.size >= bookingChatLimit) bookingChats.delete(bookingChats.keys().next().value!);
+      bookingChats.set(key, hint);
+    }
+    if (process.env.HUGO_CLOUD === '1') {
+      const { storeDirectoryHint } = await import('./meta-approval');
+      await storeDirectoryHint(key, formId, hint.id, hint.until);
+    }
+  }
+
+  async history(
+    recipientId: string,
+    submission?: { bookingApproval: string; formId?: string; turns?: number },
+  ) {
+    this.checkPeer(recipientId);
+    if (!submission) return this.historyPage(recipientId, await this.conversationId(recipientId));
+    const key = this.directoryKey(recipientId);
     const now = Date.now();
     const cached = bookingChats.get(key);
     const hit = cached && cached.until > now;
     try {
-      const id = hit ? cached.id : await this.conversationId(recipientId);
-      const messages = await this.historyPage(recipientId, id);
+      let id = hit ? cached.id : undefined;
+      if (!id && submission.formId && process.env.HUGO_CLOUD === '1') {
+        const { readDirectoryHint } = await import('./meta-approval');
+        id = mid.safeParse(await readDirectoryHint(key, submission.formId).catch(() => undefined)).data;
+      }
+      id ??= await this.conversationId(recipientId);
+      // Each private form turn contributes a user message and a bot reply.
+      // Request two extra entries and at least eight. Every source still has
+      // to be present, unique, unchanged and signed at the point of use.
+      const turns = submission.turns;
+      const limit =
+        turns && Number.isSafeInteger(turns) && turns > 0 ? Math.max(8, Math.min(20, turns * 2 + 2)) : 20;
+      const messages = await this.historyPage(recipientId, id, limit);
       // A missing signed source can indicate replica lag or a replaced
       // conversation. Preserve the full page for reconciliation (e.g. STOP)
       // and let the existing draft and source checks reject the submission.
@@ -345,8 +384,8 @@ export class MetaClient {
 
   // Always validate both participants on the entire returned page before
   // keeping only the newest messages, including on a directory cache hit.
-  private async historyPage(recipientId: string, id: string) {
-    const fields = 'messages.limit(20){id,created_time,from,to,message}';
+  private async historyPage(recipientId: string, id: string, limit = 20) {
+    const fields = 'messages.limit(' + limit + '){id,created_time,from,to,message}';
     const data = await this.request(
       metaRoutes.conversation,
       encodeURIComponent(id) + '?fields=' + encodeURIComponent(fields),
