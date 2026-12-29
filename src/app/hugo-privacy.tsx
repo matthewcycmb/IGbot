@@ -53,6 +53,10 @@ export const hugoGuides: Record<string, Guide> = {
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
       ],
       [
+        'Haircut appointments',
+        'Hugo can check public appointment listings using Browserbase and Stagehand. Hugo keeps your name and phone number out of the remote browser. When you reply with booking details for a specific offer, Hugo sends them to the shop or its scheduling service. Square may create a customer profile even if the appointment fails. If you ask Hugo to check or update your connected calendar, Composio handles the request with Google Calendar.',
+      ],
+      [
         'Where information goes',
         <>
           Vercel hosts Hugo and Supabase provides its database in the United States. Providers may process

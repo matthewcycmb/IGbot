@@ -13,7 +13,9 @@ import {
 import type { FormDraft } from './form-fields';
 
 type Browser = Pick<typeof import('./snappy-browser'), 'inspectSnappy' | 'submitSnappy'>;
-export type FormTransport = typeof documentHtml | Browser;
+export type FormTransport = (typeof documentHtml | Browser) & {
+  salon?: import('./salon-flow').SalonTools;
+};
 export function documentTransport(transport?: FormTransport) {
   if (typeof transport === 'function') return transport;
   if (transport || process.env.NODE_TEST_CONTEXT) throw Error('No document reader');

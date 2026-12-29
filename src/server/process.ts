@@ -10,7 +10,7 @@ import { groupAppointment } from './booked-appointment';
 import { isChatReminderCancellation, reminderRequest, scheduleChatReminder } from './chat-reminders';
 import { cancelReminderControl, withdrawnPlans } from './reminder-control';
 import { cancelDraft, isDraftCancellation } from './bot-actions';
-import { formTurn } from './form-flow';
+import { formTurn, type FormSearch } from './form-flow';
 import type { FormTransport } from './waitlist';
 import { branchFollowUp, branchSelection, isBranchQuestion } from './big-way';
 import { echo, reconcile } from './reconcile';
@@ -274,6 +274,7 @@ function retire(p: Plan) {
 }
 
 type DeferredTurn = {
+  formSearch?: FormSearch;
   input: BotInput;
   mealFollowup: boolean;
   latest: Message;
@@ -431,7 +432,26 @@ async function processMessage(
       admit,
       transport,
       !!formAnswer && addressed === undefined,
+      org.timezone,
     );
+    if (result && 'run' in result) {
+      return {
+        formSearch: result,
+        latest: source,
+        recent,
+        plans: t.plans,
+        mealFollowup: false,
+        input: {
+          history: [source],
+          timeZone: org.timezone,
+          now,
+          handle,
+          addressed: true,
+          direct: true,
+          metaDirect: true,
+        },
+      };
+    }
     if (result !== undefined) {
       if (t.is_group) await advanceNudge(c, t.id);
       // A public booking request can arrive before the venue link. Keep
@@ -861,7 +881,7 @@ async function currentTurn(
     ).rowCount
   )
     return false;
-  const context = new Set(turn.input.history.map((m) => m.id));
+  const context = new Set([...turn.input.history.map((m) => m.id), ...(turn.formSearch?.sources ?? [])]);
   // Inspect encrypted pending revisions in bounded pages. A burst of
   // unrelated later messages must not silently discard an admitted turn.
   let cursor = '';
@@ -910,8 +930,10 @@ async function finishTurn(prepared: Exclude<Awaited<ReturnType<typeof prepareNex
   // No transaction or borrowed pool client spans either external model call.
   const finishTyping = beginMetaTyping(org, thread, claim);
   let text: string | undefined;
+  let persist: Awaited<ReturnType<FormSearch['run']>> | undefined;
   try {
-    text = await draftAssistant(structuredClone(turn.input), turn.plans, ai, turn.mealFollowup);
+    if (turn.formSearch) persist = await turn.formSearch.run();
+    else text = await draftAssistant(structuredClone(turn.input), turn.plans, ai, turn.mealFollowup);
   } finally {
     finishTyping?.();
   }
@@ -958,6 +980,11 @@ async function finishTurn(prepared: Exclude<Awaited<ReturnType<typeof prepareNex
       [t.id, turn.latest.id, mac('content', turn.latest.text), turn.input.now],
     );
     if (!mark.rowCount) return;
+    if (persist) {
+      const reply = await persist(c);
+      if (reply) await queueReply(c, t, turn.latest, reply);
+      return;
+    }
     // Preflight rolled back this local nudge adjustment along with the
     // provisional mark. Apply it once, in the final commit with the plan.
     if (t.is_group) await advanceNudge(c, t.id, turn.latest);

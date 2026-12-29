@@ -39,7 +39,7 @@ async function recent(c: PoolClient) {
   await c.query('SELECT pg_advisory_xact_lock(723340,3)');
   if (!locked.rowCount) throw new PublicError('Booking is unavailable.', 503);
   const rows = await c.query<Attempt>(
-    "SELECT b.*, a.state, extract(epoch from statement_timestamp()-b.attempted_at)::float AS age FROM bot_booking_attempts b LEFT JOIN bot_actions a ON a.id=b.action_id WHERE b.attempted_at>statement_timestamp()-interval '24 hours' OR (b.phase='submit' AND a.state IN ('pending','unknown','submitting'))",
+    "SELECT b.*, a.state, extract(epoch from statement_timestamp()-b.attempted_at)::float AS age FROM bot_booking_attempts b LEFT JOIN bot_actions a ON a.id=b.action_id WHERE b.source_key NOT LIKE 'salon:%' AND (b.attempted_at>statement_timestamp()-interval '24 hours' OR (b.phase='submit' AND a.state IN ('pending','unknown','submitting')))",
   );
   return rows.rows;
 }

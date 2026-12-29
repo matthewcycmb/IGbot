@@ -1,0 +1,175 @@
+import type { Page, Request } from 'playwright';
+import { localZone } from '../zone';
+import { tableBrowser } from './table-browser';
+import type { SalonWindow, SalonSlot } from './salon-types';
+
+const origin = 'https://100starsbarberampsalon.setmore.com';
+const staff = 'r2b36676715289c21804afd0b228d63ff7282d794-d';
+const product = 'sff5105da8d8a01477284b6010f85b5827cc1e301';
+const params = '&products=' + product + '&type=service&staff=' + staff;
+
+export const setmoreShop = {
+  name: '100 stars Barber shop & Salon',
+  area: 'Coquitlam',
+  url: origin + '/book?step=time-slot' + params + '&staffSelected=true',
+  timeZone: 'America/Vancouver',
+  durationMinutes: 30,
+} as const;
+
+// This public calendar uses POST for a read-only GraphQL query. Pin the
+// exact operation, tenant and service. Never visit the customer detail links.
+const getSlots =
+  `query GetSlots($allStaff: Boolean, $companyId: ID!, $durationMins: Int!, $endDateISO: String!, $serviceIds: [ID!]!, $staffId: ID, $startDateISO: String!, $timeZone: String!) {
+ slots(
+ where: {companyId: $companyId, durationMins: $durationMins, endDateISO: $endDateISO, serviceIds: $serviceIds, staffId: $staffId, startDateISO: $startDateISO, timeZone: $timeZone, allStaff: $allStaff}
+ ) {
+ ...Slot_props
+ staffIds
+ __typename
+ }
+}
+
+fragment Slot_props on Slot {
+ displayDateTime
+ ms
+ staffId
+ duration
+ isVideoEnabled
+ __typename
+}`.replace(/\s+/g, ' ');
+function permitted(r: Request) {
+  const url = r.url();
+  if (r.method() === 'GET')
+    return (
+      url === setmoreShop.url ||
+      /^https:\/\/cbpassets\.setmore\.com\/_next\/static\/chunks\/[\w.-]+\.(?:css|js)(?:\?dpl=[0-9a-f]+)?$/.test(
+        url,
+      )
+    );
+  if (url !== 'https://cbphandlers.setmore.com/handlers/graphql?operation=GetSlots') return false;
+  if (r.method() === 'OPTIONS') return true;
+  if (r.method() !== 'POST') return false;
+  try {
+    const { query, variables: v } = r.postDataJSON();
+    return (
+      query.trim().replace(/\s+/g, ' ') === getSlots &&
+      v.companyId === '1db49ffe-ffc6-4b8d-8388-d50cb00c9694' &&
+      v.durationMins === 30 &&
+      v.timeZone === setmoreShop.timeZone &&
+      v.staffId === staff &&
+      !v.allStaff &&
+      Array.isArray(v.serviceIds) &&
+      v.serviceIds.length === 1 &&
+      v.serviceIds[0] === product
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function read(page: Page, window: SalonWindow): Promise<SalonSlot[]> {
+  const from = Date.parse(window.from),
+    until = Date.parse(window.until);
+  const timeZone = localZone(setmoreShop.timeZone, window.from);
+  const date = new Date(from).toLocaleDateString('sv-SE', { timeZone });
+  const day = new Date(from).toLocaleDateString('en-GB', {
+    timeZone,
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+  });
+  const cell = 'td[data-day="' + date + '"]';
+  await page.context().routeWebSocket('**/*', (socket) => socket.close());
+  await page
+    .context()
+    .route('**/*', (route) => (permitted(route.request()) ? route.continue() : route.abort()));
+  await page.goto(setmoreShop.url, { waitUntil: 'domcontentloaded' });
+  // This is the only UI interaction. The calendar exposes slots as links.
+  const button = page.locator(cell + ' > button[type="button"]');
+  await button.waitFor();
+  if (!(await button.isEnabled())) throw Error();
+  await button.click();
+  await page.locator(cell + '[aria-selected=true]').waitFor();
+  await page.getByText(day, { exact: true }).first().waitFor();
+  const links = page.locator(
+    'a[data-component=button-link][href*="step=user-details"]:visible:not([aria-disabled=true])',
+  );
+  await links.first().waitFor();
+  const [text, offers] = await Promise.all([
+    page.locator('body').innerText(),
+    links.evaluateAll((a) =>
+      a.map((x) => ({ url: (x as HTMLAnchorElement).href, time: (x as HTMLElement).innerText })),
+    ),
+  ]);
+  const summary = /Hair Cut With Alex \$(\d{1,3}(?:\.\d\d)?) Total to pay \$\1(?: |$)/.exec(
+    text.replace(/\s+/g, ' '),
+  );
+  if (
+    page.url() !== setmoreShop.url ||
+    !text.includes(setmoreShop.name) ||
+    !text.includes('#403-100 schoolhouse st Coquitlam') ||
+    !summary ||
+    Number(summary[1]) <= 0
+  )
+    throw Error();
+  const priceCents = Math.round(Number(summary[1]) * 100);
+  const slots: SalonSlot[] = [];
+  for (const offer of offers) {
+    const stamp = new URL(offer.url).searchParams.get('slot');
+    if (
+      !stamp ||
+      !/^\d{13}$/.test(stamp) ||
+      offer.url !==
+        origin + '/book?step=user-details' + params + '&slot=' + stamp + '&staffSelected=true&customer='
+    )
+      throw Error();
+    const start = new Date(Number(stamp));
+    const expected = start.toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit' });
+    if (
+      start.toLocaleDateString('sv-SE', { timeZone }) !== date ||
+      expected.replace(/\s/g, '') !== offer.time.replace(/\s/g, '')
+    )
+      throw Error();
+    if (+start >= from && +start < until && +start > Date.now())
+      slots.push({ id: stamp, start: start.toISOString(), priceCents });
+  }
+  return slots;
+}
+
+export async function publicHaircutSlots(window: SalonWindow): Promise<SalonSlot[]> {
+  const engine = tableBrowser({ ...process.env, IGBOT_TABLE_BROWSER: 'browserbase' });
+  if (
+    !engine ||
+    process.env.HUGO_WEB_ENABLED !== '1' ||
+    !(Date.parse(window.from) < Date.parse(window.until) && Date.parse(window.until) > Date.now())
+  )
+    throw Error();
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(Error());
+    }, 7000);
+  });
+  const session = engine.open('setmore.com');
+  try {
+    const job = session.then(async ({ browser }) => {
+      if (expired) throw Error();
+      const page = await browser.newPage({
+        timezoneId: setmoreShop.timeZone,
+        locale: 'en-US',
+        serviceWorkers: 'block',
+        acceptDownloads: false,
+      });
+      page.setDefaultTimeout(6500);
+      return read(page, window);
+    });
+    return await Promise.race([job, timeout]);
+  } catch {
+    throw Error('Public calendar unavailable.');
+  } finally {
+    clearTimeout(timer!);
+    void session.then((s) => s.close()).catch(() => {});
+  }
+}

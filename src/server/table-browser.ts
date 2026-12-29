@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { Browser, ChromiumBrowser } from 'playwright';
 import { z } from 'zod';
 
-type Session = { browser: Browser; pid?: number; close(): Promise<void> };
+type Session = { browser: Browser; pid?: number; sessionId?: string; close(): Promise<void> };
 type Driver = {
   remote: boolean;
   native?: true;
@@ -34,7 +34,11 @@ function socket(raw: string, id: string) {
     url.password ||
     url.port ||
     url.hash ||
-    !['connect.browserbase.com', 'connect.us-west-2.browserbase.com'].includes(url.hostname) ||
+    ![
+      'connect.browserbase.com',
+      'connect.us-west-2.browserbase.com',
+      'connect.usw2.browserbase.com',
+    ].includes(url.hostname) ||
     !['/', '/v1/sessions/' + id].includes(url.pathname) ||
     (url.pathname === '/' && !url.searchParams.get('sessionId') && !url.searchParams.get('signingKey')) ||
     url.searchParams.getAll('sessionId').some((value) => value !== id)
@@ -110,7 +114,7 @@ async function openCloud(
     id = sessionId.parse(body.id);
     const session = created.parse(body);
     browser = await chromium.connectOverCDP(socket(session.connectUrl, id), { timeout: 8000 });
-    return { browser, close };
+    return { browser, close, sessionId: id };
   } catch {
     await close();
     throw Error('Remote browser unavailable.');

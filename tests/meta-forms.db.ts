@@ -4,13 +4,14 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { POST } from '../src/app/api/meta/route';
-import { mac, open } from '../src/server/config';
+import { mac, open, seal } from '../src/server/config';
 import { controlDb, db, owner, transaction, type Thread } from '../src/server/db';
 import { deliverNext } from '../src/server/deliver';
 import { checkedMetaFormQuestion, clearMetaFormAttempt } from '../src/server/form-flow';
 import type { BotReply } from '../src/server/group-bot';
-import { metaBinding } from '../src/server/meta-config';
-import { processNext, type Client } from '../src/server/process';
+import type { SalonTools } from '../src/server/salon-flow';
+import { metaBinding, metaChatId } from '../src/server/meta-config';
+import { history, processNext, type Client } from '../src/server/process';
 import type { FormTransport } from '../src/server/waitlist';
 
 test('signed Meta DM questions survive missing Graph history, submission still requires it', async (t) => {
@@ -220,4 +221,249 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   assert.deepEqual(submissions, [{ name: 'Casey Vale', phone: '+16045550123', partySize: '2' }]);
   assert.match(replies[1], /on the waitlist.*Coquitlam.*for 2/i);
   assert.doesNotMatch(replies.join(' '), /Casey Vale|16045550123/);
+
+  const shop = {
+    id: 'one',
+    name: 'North Cuts',
+    area: 'Coquitlam',
+    url: 'https://salon.example.com/book',
+    durationMinutes: 30,
+    currency: 'CAD' as const,
+    timeZone: 'America/Vancouver',
+  };
+  const second = { ...shop, id: 'two', name: 'West Cuts', url: 'https://west.example.com/book' };
+  const start = 'hugo book me a haircut tomorrow afternoon';
+  const contact = 'Casey Vale, 6045550123';
+  let sequence = 0;
+  async function reset() {
+    peer = String(BigInt(peer) + 1n);
+    replies.length = transcript.length = reads.length = 0;
+    haveHistory = true;
+    await db().query('DELETE FROM bot_provider_calls;DELETE FROM bot_web_budget');
+    process.env.HUGO_SALON_VENUES = JSON.stringify([shop]);
+    const writes: string[] = [];
+    const actors: string[] = [];
+    const calendars: string[] = [];
+    const queries: string[] = [];
+    const tools: SalonTools = {
+      ready: () => true,
+      find: async (v, w) => {
+        // A read cannot block cancellations or consume a pool connection.
+        await db().query('SELECT id FROM threads WHERE id=$1 FOR UPDATE NOWAIT', [metaChatId(account, peer)]);
+        queries.push(v.id);
+        return [
+          { id: 'cut', start: new Date(Date.parse(w.from) + 3 * 3600000).toISOString(), priceCents: 3500 },
+        ];
+      },
+      book: async (v, s, customer, claim) => {
+        assert.deepEqual(customer, { name: 'Casey Vale', phone: '+16045550123' });
+        if (!(await claim())) return { status: 'failed' };
+        writes.push(v.name);
+        assert.equal(await claim(), false);
+        return { status: 'confirmed', reference: 'CUT-42' };
+      },
+      busy: async (actor) => {
+        actors.push(actor);
+        return [];
+      },
+      add: async (actor, venue) => {
+        actors.push(actor);
+        calendars.push(venue.name);
+        return true;
+      },
+    };
+    browser.salon = tools;
+    return { tools, writes, actors, calendars, queries };
+  }
+  async function turn(value: string) {
+    const before = replies.length;
+    await receive('cut-' + ++sequence, value);
+    await deliver();
+    assert.equal(replies.length, before + 1);
+    assert.doesNotMatch(replies.at(-1)!, /Casey|5550123/);
+    return replies.at(-1)!;
+  }
+  async function noDraft() {
+    const id = metaChatId(account, peer);
+    assert.equal((await db().query('SELECT 1 FROM bot_actions WHERE chat_id=$1', [id])).rowCount, 0);
+    const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
+    assert.doesNotMatch(JSON.stringify(history(thread)), /Casey|5550123/);
+  }
+  await t.test(
+    'haircut DM carries the date through nearby, quotes a real price, and submits once',
+    async () => {
+      const { queries, writes, actors } = await reset();
+      assert.equal(await turn(start), 'Gotcha, any specific barber or somewhere nearby?');
+      assert.equal(await turn('somewhere nearby'), 'What city or neighbourhood should I look in?');
+      assert.equal(queries.length, 0);
+      assert.match(
+        await turn('Coquitlam'),
+        /North Cuts in Coquitlam.*3pm for \$35 CAD.*name and number.*book it\?/,
+      );
+      assert.deepEqual(queries, ['one']);
+      assert.equal(reads.length, 0);
+      assert.equal(writes.length, 0);
+      assert.match(await turn('Casey Vale'), /phone number/);
+      assert.equal(writes.length, 0);
+      assert.match(await turn('604-555-0123'), /^Booked! Haircut at North Cuts.*3pm.*Confirmation #CUT-42/);
+      assert.deepEqual(writes, [shop.name]);
+      assert.equal(actors.length, 0);
+      await noDraft();
+      assert.match(await turn(start + ' in Coquitlam'), /North Cuts/);
+      // A second history read inside one second hits the local Meta read
+      // budget. The user must get an answer even when a write is blocked.
+      assert.match(await turn(contact), /couldn’t verify this chat.*didn’t submit/i);
+      await noDraft();
+      await db().query('DELETE FROM bot_provider_calls');
+      assert.match(await turn(start + ' in Coquitlam'), /North Cuts/);
+      assert.match(await turn(contact), /couldn’t verify the booking/);
+      assert.deepEqual(writes, [shop.name]);
+    },
+  );
+  await t.test(
+    'nearby uses a recent area from this peer, no cross-user inference, cancel erases all details',
+    async () => {
+      const { writes } = await reset();
+      await turn(start);
+      const id = metaChatId(account, peer);
+      const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
+      await db().query('UPDATE threads SET history=$2 WHERE id=$1', [
+        id,
+        seal(id, [
+          {
+            senderId: thread.direct_peer,
+            id: 'context',
+            at: new Date(Date.now() - 1000).toISOString(),
+            text: 'I’m in Coquitlam',
+          },
+          ...history(thread),
+        ]),
+      ]);
+      assert.match(await turn('somewhere nearby'), /North Cuts.*3pm/);
+      assert.match(await turn('6045550123'), /your name/);
+      assert.match(await turn('cancel'), /cancelled/);
+      assert.deepEqual(writes, []);
+      await noDraft();
+    },
+  );
+  await t.test(
+    'two shops and the requested private calendar run concurrently, busy slots excluded and receipt verified first',
+    async () => {
+      const { tools, writes, actors, calendars, queries } = await reset();
+      process.env.HUGO_SALON_VENUES = JSON.stringify([shop, second]);
+      const check = tools.find;
+      let started = 0;
+      tools.find = async (v, w) => {
+        started++;
+        const [s] = await check(v, w);
+        assert.equal(started, 2);
+        assert.equal(actors.length, 1);
+        return [
+          { ...s, start: new Date(Date.parse(w.from) + (v.id === 'two' ? 3 : 2) * 3600000).toISOString() },
+        ];
+      };
+      tools.busy = async (a, w) => {
+        actors.push(a);
+        if (actors.length > 1) return [];
+        return [
+          {
+            from: new Date(Date.parse(w.from) + 135 * 60000).toISOString(),
+            until: new Date(Date.parse(w.from) + 180 * 60000).toISOString(),
+          },
+        ];
+      };
+      const add = tools.add;
+      tools.add = async (...args) => {
+        assert.deepEqual(writes, [second.name]);
+        return add(...args);
+      };
+      assert.match(
+        await turn(start + ' in Coquitlam and check my calendar and add it to my calendar'),
+        /West Cuts.*3pm/,
+      );
+      assert.equal(queries.length, 2);
+      assert.equal(calendars.length, 0);
+      assert.match(await turn(contact), /Booked!.*Added to your calendar/);
+      assert.deepEqual(calendars, [second.name]);
+      assert.deepEqual(actors, Array(3).fill(mac('reservation-actor', peer)));
+      await noDraft();
+    },
+  );
+  await t.test('calendar unavailable needs an explicit choice, never infers a free slot', async () => {
+    const { tools, writes } = await reset();
+    tools.busy = async () => undefined;
+    assert.match(await turn(start + ' in Coquitlam and check my calendar'), /without it/);
+    assert.match(await turn('yes'), /North Cuts.*name and number/);
+    assert.match(await turn('cancel'), /cancelled/);
+    assert.equal(writes.length, 0);
+  });
+  await t.test('a change discards previous answers and requires the new quote', async () => {
+    const { tools, writes } = await reset();
+    assert.match(await turn(start + ' in Coquitlam'), /North Cuts.*3pm/);
+    assert.match(await turn('Casey Vale'), /phone number/);
+    tools.find = async (_, w) => [{ id: 'late', start: w.from, priceCents: 4200 }];
+    assert.match(await turn('4pm instead'), /4pm for \$42.*name and number/);
+    assert.match(await turn('6045550123'), /your name/);
+    await turn('cancel');
+    assert.deepEqual(writes, []);
+    await noDraft();
+  });
+  await t.test(
+    'unsupported areas, no opening, changed price, denied browser access, and lost receipt never claim success',
+    async () => {
+      const { tools } = await reset();
+      assert.match(await turn(start + ' in Vancouver'), /maps\/search/);
+      await noDraft();
+      tools.find = async () => [];
+      assert.match(await turn(start + ' in Coquitlam'), /other day or time/);
+      await turn('cancel');
+      for (const status of ['uncertain', 'unavailable', 'failed'] as const) {
+        const { tools, calendars } = await reset();
+        tools.book = async () => ({ status });
+        assert.match(await turn(start + ' in Coquitlam and add it to my calendar'), /name and number/);
+        const text = await turn(contact);
+        assert.doesNotMatch(text, /Booked!|Confirmation #/);
+        assert.match(text, /before trying again|changed|stopped/);
+        assert.equal(calendars.length, 0);
+        await noDraft();
+      }
+      const limited = await reset();
+      limited.tools.find = async () => {
+        throw Error('HTTP 429');
+      };
+      assert.match(await turn(start + ' in Coquitlam'), /couldn’t verify.*Nothing booked/);
+      await noDraft();
+    },
+  );
+  await t.test('a public calendar can report availability, never take contact details or book', async () => {
+    const { tools, writes } = await reset();
+    process.env.HUGO_SALON_SETMORE = '1';
+    delete process.env.HUGO_SALON_VENUES;
+    tools.publicSlots = async (w) => [{ id: 'preview', start: w.from, priceCents: 2500 }];
+    const result = await turn(start + ' in Coquitlam');
+    assert.match(result, /Coquitlam.*\$25 CAD.*reserved yet.*\nhttps:\/\/.*setmore\.com/);
+    assert.doesNotMatch(result, /name and number|Booked!/);
+    await noDraft();
+    tools.publicSlots = async () => {
+      throw Error('HTTP 429');
+    };
+    assert.match(await turn(start + ' in Coquitlam'), /Nothing booked.*\nhttps:\/\/.*setmore\.com/);
+    assert.equal(writes.length, 0);
+    await noDraft();
+    delete process.env.HUGO_SALON_SETMORE;
+  });
+  await t.test('missing Graph history and changed merchant config block contact disclosure', async () => {
+    const { writes } = await reset();
+    await turn(start + ' in Coquitlam');
+    haveHistory = false;
+    assert.match(await turn(contact), /couldn’t verify.*didn’t submit/i);
+    assert.deepEqual(writes, []);
+    await noDraft();
+    haveHistory = true;
+    await turn(start + ' in Coquitlam');
+    process.env.HUGO_SALON_VENUES = JSON.stringify([{ ...shop, url: second.url }]);
+    assert.match(await turn(contact), /closed/);
+    assert.deepEqual(writes, []);
+    await noDraft();
+  });
 });

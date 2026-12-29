@@ -1069,6 +1069,13 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
       messages.push(incoming(result.id, self, result.text).message);
       return result;
     }
+    test('a haircut request in a group moves private details to DMs without opening a form', async () => {
+      const out = await turn(alice, 'Hugo, book me a haircut tomorrow afternoon');
+      assert.match(out!.text, /DM me.*haircut/i);
+      assert.equal(inputs.length, 0);
+      assert.deepEqual(posted, []);
+      assert.equal((await db().query('SELECT id FROM bot_actions')).rowCount, 0);
+    });
     test('a scheduled group reservation uses its verified receipt as the only pinned heart prompt', async () => {
       process.env.HUGO_REQUEST_FORMS = JSON.stringify([
         { ...venue, button: 'Reserve', timeZone: 'America/Vancouver' },

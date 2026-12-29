@@ -367,7 +367,11 @@ export async function deliverNext(
             } catch (error) {
               // This is before any external submission. Never turn an ambiguous
               // submission or send failure into a claim that nothing happened.
-              if (!reply?.form?.submit || !(error instanceof MetaError) || error.kind !== 'unavailable')
+              if (
+                !reply?.form?.submit ||
+                !(error instanceof MetaError) ||
+                (error.kind !== 'unavailable' && !(error instanceof MetaAdmissionHold))
+              )
                 throw error;
               unverifiableForm = true;
             }

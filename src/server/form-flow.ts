@@ -14,6 +14,8 @@ import {
   waitlistEngine,
   type FormTransport,
 } from './waitlist';
+import { cancelHaircut, haircutRequest } from './salon-language';
+import { finishSalonBooking, salonStep, validSalon, type SalonDraft, type SalonAnswer } from './salon-flow';
 import { pendingFor } from './reconcile';
 import { isMetaChat, metaMode } from './meta-config';
 import { takePreview } from './waitlist-preview';
@@ -77,6 +79,12 @@ function destinations(): FormDraft['spec'][] {
 
 type Row = { id: string; payload: Buffer; sources: string[]; created_at: Date };
 type Reply = Omit<BotReply, 'quoteId'>;
+type Draft = FormDraft | SalonDraft;
+const isSalon = (d: Draft): d is SalonDraft => 'kind' in d && d.kind === 'haircut';
+export type FormSearch = {
+  sources: string[];
+  run: () => Promise<(c: PoolClient) => Promise<Reply | null>>;
+};
 const requester = (sender: string) => 'form:' + sender;
 const binding = (t: Thread, id: string) => 'form:' + t.id + ':' + id;
 const remove = (c: PoolClient, id: string) =>
@@ -88,18 +96,20 @@ const lookup = async (c: PoolClient, t: Thread, sender: string) =>
       [t.id, requester(sender)],
     )
   ).rows[0];
-const valid = (r: Row, t: Thread, d: FormDraft) =>
+const valid = (r: Row, t: Thread, d: Draft) =>
   +r.created_at >= +t.started_at &&
   Date.now() - +r.created_at < 600000 &&
-  (d.snappy
-    ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
-    : destinations().some(
-        (s) =>
-          s.label === d.spec.label &&
-          s.url === d.spec.url &&
-          s.button === d.spec.button &&
-          s.timeZone === d.spec.timeZone,
-      ));
+  (isSalon(d)
+    ? !t.is_group && isMetaChat(t.id) && validSalon(d)
+    : d.snappy
+      ? enabledBranch(d.spec.url)?.[1] === d.snappy.street && waitlistEngine() === d.snappy.engine
+      : destinations().some(
+          (s) =>
+            s.label === d.spec.label &&
+            s.url === d.spec.url &&
+            s.button === d.spec.button &&
+            s.timeZone === d.spec.timeZone,
+        ));
 const needsPrivacy = (d: Pick<FormDraft, 'fields'>) =>
   d.fields.some((f) => ['name', 'phone', 'email', 'service'].includes(f));
 const cancel =
@@ -209,7 +219,8 @@ export async function formTurn(
   admit: () => Promise<boolean>,
   transport?: FormTransport,
   continuationOnly = false,
-): Promise<Reply | null | undefined> {
+  timeZone = 'America/Vancouver',
+): Promise<Reply | FormSearch | null | undefined> {
   if (
     scope() !== 'bot' ||
     !t.bot_approved ||
@@ -224,6 +235,54 @@ export async function formTurn(
   const text = raw.trim();
   const last = recent.at(-1);
   const age = Date.now() - Date.parse(m.at);
+  const haircut = async (d?: SalonDraft): Promise<Reply | FormSearch | null> => {
+    const step = salonStep(t, m, text, recent, actor, timeZone, d, transport?.salon);
+    const persist = async (client: PoolClient, answer: SalonAnswer): Promise<Reply> => {
+      if (!answer.draft) {
+        if (row) await remove(client, row.id);
+        return safeReply(answer.text);
+      }
+      const id = row?.id ?? randomUUID();
+      const submit = !!answer.draft.delivery;
+      if (!submit) answer.draft.question = chatVoice(answer.text);
+      await client.query(
+        `INSERT INTO bot_actions(id,chat_id,requester,sources,payload,state) VALUES($1,$2,$3,$4,$5,'draft')
+        ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,payload=excluded.payload,updated_at=now()`,
+        [
+          id,
+          t.id,
+          requester(m.senderId),
+          [...(row?.sources ?? []), m.id],
+          seal(binding(t, id), answer.draft),
+        ],
+      );
+      return {
+        text: answer.draft.question ?? answer.text,
+        form: { id, submit, sender: m.senderId },
+        omitQuote: true,
+      };
+    };
+    if (!('search' in step)) return persist(c, step);
+    return {
+      sources: row?.sources ?? [],
+      run: async () => {
+        const answer = await step
+          .search()
+          .catch(() => ({ text: 'I couldn’t check openings just now. Nothing booked.' }));
+        return async (client) => {
+          // The read ran outside the transaction. Never revive an expired or
+          // replaced draft even if the worker retained its original lease.
+          const current = await lookup(client, t, m.senderId);
+          if (
+            current?.id !== row?.id ||
+            (row && (!current?.payload.equals(row.payload) || Date.now() - +row.created_at >= 600000))
+          )
+            return null;
+          return persist(client, answer);
+        };
+      },
+    };
+  };
   const fresh = age >= -5000 && age < 300000 && !recent.some((x) => x.at > m.at);
   if (row) {
     const close = async (message: string) => {
@@ -231,11 +290,31 @@ export async function formTurn(
       return fresh ? safeReply(message) : null;
     };
     if (cancel.test(text)) return close('Got it, cancelled. I cleared your details.');
+    const d = open<Draft>(binding(t, row.id), row.payload);
+    if (isSalon(d) && cancelHaircut(text))
+      return close('Got it, I stopped the haircut request and cleared your details.');
     if (!fresh || !(await admit())) return null;
-    const d = open<FormDraft>(binding(t, row.id), row.payload);
     if (!valid(row, t, d) || row.sources.length >= 14) return close(expired);
     if (d.delivery && thanks(m.text)) return null;
     if (d.delivery) return close('I stopped this request. Check with the site before trying again.');
+    if (isSalon(d)) {
+      if (!d.question || m.voiceKey) return close(expired);
+      if (
+        !last?.privateForm ||
+        last.senderId !== 'owner' ||
+        last.replyTo !== row.sources.at(-1) ||
+        last.text !== d.question ||
+        (m.replyTo && m.replyTo !== last.id)
+      ) {
+        const pending = await c.query(
+          "SELECT 1 FROM deliveries WHERE chat_id=$1 AND plan_id=$2 AND kind='reply' AND status IN ('pending','sending')",
+          [t.id, row.sources.at(-1)],
+        );
+        if (pending.rowCount) return null;
+        return close(expired);
+      }
+      return haircut(d);
+    }
     const field = missingField(d);
     if (!field || !d.question || (t.is_group && needsPrivacy(d))) return close(expired);
     const checkIn = !m.voiceKey && ((!text && !!m.text.trim()) || formCheckIn(text));
@@ -301,6 +380,17 @@ export async function formTurn(
     return ask(!ok);
   }
   if (continuationOnly) return m.replyTo ? null : undefined;
+  if (
+    fresh &&
+    !m.voiceKey &&
+    !privateDetails(text) &&
+    (t.is_group || isMetaChat(t.id)) &&
+    haircutRequest(text)
+  ) {
+    if (!(await admit())) return null;
+    if (t.is_group) return safeReply('DM me the haircut request so your details stay private.');
+    return haircut();
+  }
   if (
     !t.is_group &&
     (last?.privateForm || (m.replyTo && recent.some((x) => x.id === m.replyTo && x.privateForm))) &&
@@ -439,7 +529,7 @@ async function metaDraft(c: PoolClient, t: Thread, source: string, marker: NonNu
     return;
   const row = await lookup(c, t, marker.sender);
   if (!row || marker.id !== row.id || row.sources.at(-1) !== source) return;
-  const d = open<FormDraft>(binding(t, row.id), row.payload);
+  const d = open<Draft>(binding(t, row.id), row.payload);
   if (marker.submit !== !!d.delivery) return;
   // Each signed turn gets exactly one mark in this DM. Edits/deletions
   // permanently clear its digest and invalidate the entire draft.
@@ -466,7 +556,7 @@ export async function checkedMetaFormQuestion(
 ): Promise<boolean> {
   if (marker.submit !== false) return false;
   const d = await metaDraft(c, t, source, marker);
-  return !!d?.question && d.question === text && !!missingField(d);
+  return !!d?.question && d.question === text && (isSalon(d) || !!missingField(d));
 }
 
 // Only before a submission attempt. A failed history read must not retain
@@ -499,12 +589,12 @@ export async function checkedFormReply(
     return false;
   const row = await lookup(c, t, marker.sender);
   if (!row || marker.id !== row.id || row.sources.at(-1) !== source) return false;
-  const d = open<FormDraft>(binding(t, row.id), row.payload);
+  const d = open<Draft>(binding(t, row.id), row.payload);
   const clear = async (result: string | false) => {
     await remove(c, row.id);
     return result;
   };
-  if (!valid(row, t, d) || marker.submit !== !!d.delivery || (t.is_group && needsPrivacy(d)))
+  if (!valid(row, t, d) || marker.submit !== !!d.delivery || (t.is_group && (isSalon(d) || needsPrivacy(d))))
     return clear(false);
   const marks = await c.query<{ message_id: string; digest: string | null }>(
     'SELECT message_id,digest FROM message_marks WHERE chat_id=$1 AND message_id=ANY($2::text[])',
@@ -522,7 +612,7 @@ export async function checkedFormReply(
     );
   });
   if (!unchanged) return clear(false);
-  if (!marker.submit) return !!d.question && !!missingField(d);
+  if (!marker.submit) return !!d.question && (isSalon(d) || !!missingField(d));
   const answer = chat.find((m) => m.id === source)!;
   const prompt = d.delivery?.prompt;
   const sent = prompt && chat.find((m) => m.self && m.id === prompt.id);
@@ -530,7 +620,7 @@ export async function checkedFormReply(
   const latest = Date.parse(answer.at);
   if (
     (prompt && (!sent || sent.text !== prompt.text || (answer.replyTo && answer.replyTo !== sent.id))) ||
-    (!prompt && (needsPrivacy(d) || d.snappy)) ||
+    (!prompt && (isSalon(d) || needsPrivacy(d) || d.snappy)) ||
     !Number.isFinite(cutoff) ||
     cutoff > latest ||
     latest > Date.now() + 5000 ||
@@ -543,15 +633,18 @@ export async function checkedFormReply(
         (!t.is_group || (!m.self && m.senderId === answer.senderId)),
     ) ||
     Date.now() - latest > 90000 ||
-    missingField(d) ||
-    !validSlot(d, new Date().toISOString())
+    (!isSalon(d) && (missingField(d) || !validSlot(d, new Date().toISOString())))
   )
     return clear('I couldn’t verify the latest details, so I didn’t submit anything.');
   const beforeFill = async () =>
     Date.now() - latest < 90000 &&
     valid(row, t, d) &&
-    validSlot(d, new Date().toISOString()) &&
+    (isSalon(d) || validSlot(d, new Date().toISOString())) &&
     !(await c.query(pendingFor('$1') + ' LIMIT 1', [t.id])).rowCount;
+  if (isSalon(d)) {
+    const actor = mac('reservation-actor', answer.senderId);
+    return clear(await finishSalonBooking(d, row.id, actor, t, beforeFill, transport?.salon));
+  }
   if (d.snappy) {
     // A number can arrive before the rest of the details. Bind it to
     // the disclosure that actually preceded it, even after later questions.

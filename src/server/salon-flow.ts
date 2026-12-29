@@ -1,0 +1,399 @@
+import { isDeepStrictEqual } from 'node:util';
+import { localZone } from '../zone';
+import type { Message } from '../planner';
+import { areaReply, locationContext } from './bot-location';
+import { enforcementActive } from './enforcement';
+import { mac, seal } from './config';
+import { reserveBudget, type Thread } from './db';
+import { admitBrowser } from './computer-use';
+import { salonVenues } from './salon-venues';
+import { parseSalonTurn } from './salon-language';
+import { salonBrowserReady, findSalonSlots, bookSalonSlot } from './salon-browser';
+import { squareSalonReady, findSquareSlots, bookSquareSlot } from './salon-square';
+import { setmoreShop, publicHaircutSlots } from './salon-setmore';
+import { salonBusy, addSalonEvent } from './salon-calendar';
+import type { SalonContact, SalonSlot, SalonVenue, SalonWindow } from './salon-types';
+
+export type SalonTools = {
+  ready: (venue: SalonVenue) => boolean;
+  find: typeof findSalonSlots;
+  publicSlots?: typeof publicHaircutSlots;
+  book: typeof bookSalonSlot;
+  busy: typeof salonBusy;
+  add: typeof addSalonEvent;
+};
+const providers: SalonTools = {
+  ready: (v) =>
+    v.square
+      ? process.env.HUGO_SALON_SQUARE_ENV === 'production' && squareSalonReady(v)
+      : salonBrowserReady(v),
+  publicSlots: publicHaircutSlots,
+  find: (v, w) => (v.square ? findSquareSlots : findSalonSlots)(v, w),
+  book: (v, s, c, before) => (v.square ? bookSquareSlot : bookSalonSlot)(v, s, c, before),
+  busy: salonBusy,
+  add: addSalonEvent,
+};
+
+// The public shop is read-only and is deliberately excluded from salonVenues().
+// Only the configured merchant path may create an offer or collect contact data.
+const publicShop: SalonVenue = { ...setmoreShop, id: 'setmore-public', currency: 'CAD' };
+type Offer = { venue: SalonVenue; slot: SalonSlot };
+export type SalonDraft = {
+  kind: 'haircut';
+  timeZone: string;
+  expect?: 'preference' | 'area' | 'contact';
+  window?: SalonWindow;
+  previousWindow?: SalonWindow;
+  area?: string;
+  barber?: string;
+  nearby?: boolean;
+  checkCalendar?: boolean;
+  skipCalendarPrompt?: boolean;
+  addCalendar?: boolean;
+  offer?: Offer;
+  contact?: Partial<SalonContact>;
+  question?: string;
+  delivery?: { prompt: { id: string; text: string } };
+};
+export type SalonAnswer = { text: string; draft?: SalonDraft };
+type Search = { search: () => Promise<SalonAnswer> };
+
+function ask(d: SalonDraft, text: string, expect?: SalonDraft['expect']): SalonAnswer {
+  return { text, draft: { ...d, expect, question: text } };
+}
+function matches(a: string, b: string) {
+  const key = (s: string) => s.normalize('NFKC').toLowerCase().replaceAll('’', "'").trim();
+  return key(a) === key(b);
+}
+function slotLabel({ venue, slot }: Offer) {
+  const date = new Date(slot.start);
+  const timeZone = localZone(venue.timeZone, slot.start);
+  const day = date.toLocaleDateString('en-US', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+  const at = date
+    .toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit' })
+    .replace(':00', '')
+    .replace(/\s/g, '')
+    .toLowerCase();
+  const price = (slot.priceCents / 100).toFixed(2).replace(/\.00$/, '');
+  return (
+    venue.name + ' in ' + venue.area + ' on ' + day + ' at ' + at + ' for $' + price + ' ' + venue.currency
+  );
+}
+function contactPrompt(d: SalonDraft) {
+  const need = d.contact?.name ? 'phone number' : d.contact?.phone ? 'name' : 'name and number';
+  const profile = d.offer!.venue.square ? ' The shop needs a customer profile for the booking.' : '';
+  return ask(
+    d,
+    'Found a spot at ' + slotLabel(d.offer!) + '.' + profile + ' What’s your ' + need + ' so I can book it?',
+    'contact',
+  );
+}
+
+function handoff(d: SalonDraft, venue?: SalonVenue): SalonAnswer {
+  if (venue)
+    return {
+      text:
+        'I couldn’t verify a slot at ' + venue.name + '. Nothing booked. You can check here.\n' + venue.url,
+    };
+  // Only use a known coarse place. Never interpolate untrusted contact text in a link.
+  const area = d.area && areaReply(d.area);
+  const link =
+    area && !d.barber
+      ? '\nhttps://www.google.com/maps/search/?api=1&query=' + encodeURIComponent('barbers in ' + area)
+      : '';
+  return {
+    text: link
+      ? 'I can’t book directly there yet. Here are nearby barbers you can check.' + link
+      : 'I can’t book that shop directly yet. Send “book an appointment” with the link and I’ll check it.',
+  };
+}
+
+export function validSalon(d: SalonDraft) {
+  if (!d.offer) return !d.contact && !d.delivery;
+  const { venue, slot } = d.offer;
+  const at = Date.parse(slot.start);
+  return (
+    !!d.window &&
+    d.timeZone === venue.timeZone &&
+    at > Date.now() &&
+    at >= Date.parse(d.window.from) &&
+    at < Date.parse(d.window.until) &&
+    salonVenues().some((v) => isDeepStrictEqual(v, venue))
+  );
+}
+
+export function salonStep(
+  thread: Thread,
+  source: Message,
+  text: string,
+  recent: Message[],
+  actor: string,
+  timeZone: string,
+  previous?: SalonDraft,
+  injected?: SalonTools,
+): SalonAnswer | Search {
+  const d: SalonDraft = previous ?? { kind: 'haircut', timeZone };
+  const turn = parseSalonTurn(text, source.at, d.timeZone, {
+    expect: d.expect,
+    window: d.window ?? d.previousWindow,
+  });
+  if (turn.cancel) return { text: 'Got it, I stopped the haircut request and cleared your details.' };
+  if (/^wait[.! ]*$/i.test(text)) {
+    delete d.contact;
+    return ask(d, 'Okay, I’ll wait. Nothing booked. Say “go ahead” to pick this back up.');
+  }
+  if (d.skipCalendarPrompt) {
+    if (/^(?:yes|yep|yeah|ok|okay|sure|go ahead|without (?:it|my calendar))[.! ]*$/i.test(text))
+      d.checkCalendar = false;
+    else if (turn.checkCalendar !== false) return ask(d, 'Should I look without checking your calendar?');
+    delete d.skipCalendarPrompt;
+  }
+  if (turn.addCalendar !== undefined) d.addCalendar = turn.addCalendar;
+  const changed =
+    turn.timeIssue ||
+    turn.window ||
+    turn.barber ||
+    turn.area ||
+    turn.nearby ||
+    (turn.checkCalendar !== undefined && turn.checkCalendar !== d.checkCalendar);
+  if (turn.checkCalendar !== undefined) d.checkCalendar = turn.checkCalendar;
+  if (changed) {
+    delete d.offer;
+    delete d.contact;
+  }
+  if (turn.nearby) {
+    delete d.barber;
+    d.nearby = true;
+    d.area ??= locationContext([...recent, source], source.at)?.area;
+  }
+  if (turn.area) d.area = turn.area;
+  if (turn.barber) d.barber = turn.barber;
+  if (turn.timeIssue) {
+    d.previousWindow = d.window;
+    delete d.window;
+  }
+  if (turn.window) d.window = turn.window;
+  if (!d.window) return ask(d, 'What day and time works for your haircut?');
+  if (!d.area && !d.barber)
+    return d.nearby
+      ? ask(d, 'What city or neighbourhood should I look in?', 'area')
+      : ask(d, 'Gotcha, any specific barber or somewhere nearby?', 'preference');
+
+  if (d.offer) {
+    if (turn.name) (d.contact ??= {}).name = turn.name;
+    if (turn.phone) {
+      if (!/^\+1\d{10}$/.test(turn.phone)) {
+        if (d.contact) delete d.contact.phone;
+        return ask(
+          d,
+          'This shop needs a US or Canadian phone number. What number should I use for ' +
+            slotLabel(d.offer) +
+            '?',
+          'contact',
+        );
+      }
+      (d.contact ??= {}).phone = turn.phone;
+    }
+    if (!d.contact?.name || !d.contact.phone || (!turn.phone && !turn.name)) return contactPrompt(d);
+    const last = recent.at(-1);
+    if (!last || last.text !== d.question || !last.privateForm || d.expect !== 'contact')
+      return { text: 'I couldn’t verify the offer, so I didn’t book it.' };
+    d.delivery = { prompt: { id: last.id, text: last.text } };
+    delete d.question;
+    return { draft: d, text: 'I couldn’t verify the booking. Check with the shop before trying again.' };
+  }
+
+  const tools = injected ?? providers;
+  const matchesArea = salonVenues().filter(
+    (v) => (!d.area || matches(v.area, d.area)) && (!d.barber || matches(v.name, d.barber)),
+  );
+  if (!d.area && matchesArea.length > 1) return ask(d, 'Which neighbourhood is that shop in?', 'area');
+  if (
+    !matchesArea.length &&
+    process.env.HUGO_WEB_ENABLED === '1' &&
+    process.env.HUGO_SALON_SETMORE === '1' &&
+    d.area &&
+    matches(publicShop.area, d.area) &&
+    !d.barber &&
+    tools.publicSlots
+  ) {
+    matchesArea.push(publicShop);
+  }
+  if (!matchesArea.length) return handoff(d);
+  const venues = matchesArea.filter((v) => v === publicShop || tools.ready(v)).slice(0, 2);
+  if (!venues.length) return handoff(d, matchesArea[0]);
+  if (!venues.every((v) => v.timeZone === venues[0].timeZone))
+    return ask(d, 'Which shop should I check?', 'preference');
+  if (d.timeZone !== venues[0].timeZone) {
+    d.timeZone = venues[0].timeZone;
+    delete d.window;
+    return ask(d, 'What day and time works in ' + venues[0].area + ' local time?');
+  }
+  const window = d.window;
+  return { search: () => findOffer(thread, actor, d, venues, window, tools) };
+}
+
+// The inbox lease covers read-only discovery. No thread lock, database client,
+// contact details or previous browser session travel into the search.
+async function findOffer(
+  thread: Thread,
+  actor: string,
+  d: SalonDraft,
+  venues: SalonVenue[],
+  window: SalonWindow,
+  tools: SalonTools,
+): Promise<SalonAnswer> {
+  const allowed = await reserveBudget('browser', async (c) => {
+    const selected = [];
+    for (const v of venues) {
+      if (!(await admitBrowser(c, thread, actor))) break;
+      selected.push(v);
+    }
+    return selected;
+  });
+  if (!allowed.length && venues[0] === publicShop) return handoff(d, publicShop);
+  if (!allowed.length) return { text: 'I’ve hit my booking search limit for now. Try again in an hour.' };
+  const tail = Math.max(...allowed.map((v) => v.durationMinutes)) * 60000;
+  const [busy, results] = await Promise.all([
+    d.checkCalendar
+      ? tools
+          .busy(actor, { from: window.from, until: new Date(Date.parse(window.until) + tail).toISOString() })
+          .catch(() => undefined)
+      : [],
+    Promise.allSettled(
+      allowed.map(async (venue) => ({
+        venue,
+        slots: venue === publicShop ? await tools.publicSlots!(window) : await tools.find(venue, window),
+      })),
+    ),
+  ]);
+  if (!busy)
+    return ask(
+      { ...d, skipCalendarPrompt: true },
+      'I couldn’t check your calendar. Want me to look without it?',
+      undefined,
+    );
+  const offers: Offer[] = [];
+  for (const result of results) {
+    if (result.status !== 'fulfilled') continue;
+    const { venue, slots } = result.value;
+    for (const slot of slots) {
+      const start = Date.parse(slot.start);
+      const end = start + venue.durationMinutes * 60000;
+      if (
+        !Number.isInteger(slot.priceCents) ||
+        slot.priceCents < 100 ||
+        slot.priceCents > 100000 ||
+        !(start >= Date.parse(window.from) && start < Date.parse(window.until) && start > Date.now()) ||
+        busy.some((b) => Date.parse(b.from) < end && Date.parse(b.until) > start)
+      )
+        continue;
+      offers.push({ venue, slot });
+    }
+  }
+  offers.sort(
+    (a, b) => Date.parse(a.slot.start) - Date.parse(b.slot.start) || a.slot.priceCents - b.slot.priceCents,
+  );
+  if (!offers.length) {
+    if (results.every((r) => r.status === 'rejected')) return handoff(d, allowed[0]);
+    d.previousWindow = d.window;
+    delete d.window;
+    return ask(d, 'I couldn’t find an opening then. What other day or time works?');
+  }
+  if (offers[0].venue === publicShop)
+    return {
+      text:
+        'I found a spot at ' +
+        slotLabel(offers[0]) +
+        '. Pick that time here to finish booking. Nothing’s reserved yet.\n' +
+        publicShop.url,
+    };
+  d.offer = offers[0];
+  return contactPrompt(d);
+}
+
+export async function finishSalonBooking(
+  d: SalonDraft,
+  id: string,
+  actor: string,
+  thread: Thread,
+  stillCurrent: () => Promise<boolean>,
+  injected?: SalonTools,
+) {
+  const tools = injected ?? providers;
+  const offer = d.offer;
+  const stopped = 'I stopped before booking. Nothing was confirmed.';
+  if (
+    !offer ||
+    !d.delivery ||
+    !d.contact?.name ||
+    !d.contact.phone ||
+    !validSalon(d) ||
+    !tools.ready(offer.venue)
+  )
+    return stopped;
+  const { venue, slot } = offer;
+  const unknown = 'I couldn’t verify the booking. Check with ' + venue.name + ' before trying again.';
+  let attempted = false;
+  let authorized = false;
+  let duplicate = false;
+  const beforeSubmit = async () => {
+    if (attempted || !validSalon(d)) return false;
+    if (d.checkCalendar) {
+      const busy = await tools.busy(actor, {
+        from: slot.start,
+        until: new Date(Date.parse(slot.start) + venue.durationMinutes * 60000).toISOString(),
+      });
+      if (!busy || busy.length) return false;
+    }
+    if (!(await stillCurrent())) return false;
+    // Independent commit survives an interrupted delivery. Also deduplicate
+    // a new DM for the same person and time after a lost merchant receipt.
+    attempted = await reserveBudget('browser', async (c) => {
+      const key = 'salon:' + mac('salon-time', JSON.stringify([actor, Date.parse(slot.start)]));
+      const result = await c.query(
+        `INSERT INTO bot_booking_attempts(action_id,phase,actor_key,chat_key,source_key,slot)
+        SELECT $1,'submit',$2,$3,$4,$5 WHERE NOT EXISTS
+        (SELECT 1 FROM bot_booking_attempts WHERE source_key=$4 AND attempted_at>now()-interval '24 hours')
+        ON CONFLICT DO NOTHING`,
+        [
+          id,
+          actor,
+          mac('reservation-chat', thread.id),
+          key,
+          seal('booking-time:' + id, Date.parse(slot.start)),
+        ],
+      );
+      return result.rowCount === 1;
+    });
+    duplicate = !attempted;
+    authorized = attempted && validSalon(d) && (await stillCurrent()) && !(await enforcementActive());
+    return authorized;
+  };
+  try {
+    const receipt = await tools.book(
+      venue,
+      slot,
+      { name: d.contact.name, phone: d.contact.phone },
+      beforeSubmit,
+    );
+    if (duplicate || receipt.status === 'uncertain') return unknown;
+    if (receipt.status === 'unavailable')
+      return 'That spot or price changed. Nothing booked. Send a new request or check here.\n' + venue.url;
+    if (receipt.status !== 'confirmed') return stopped;
+    if (!authorized || !/^[A-Za-z0-9_-]{1,64}$/.test(receipt.reference)) return unknown;
+    const calendar = d.addCalendar
+      ? (await tools.add(actor, venue, slot, id).catch(() => false))
+        ? ' Added to your calendar.'
+        : ' I couldn’t verify the calendar entry.'
+      : '';
+    return 'Booked! Haircut at ' + slotLabel(offer) + '. Confirmation #' + receipt.reference + '.' + calendar;
+  } catch {
+    return attempted ? unknown : stopped;
+  }
+}
