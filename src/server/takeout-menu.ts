@@ -2,6 +2,7 @@ import { privateDetails } from './action-intent';
 import { chatVoice } from './chat-voice';
 import { computerRequest } from './computer-request';
 import { browseSite, siteReply } from './computer-web';
+import { fiveGuysHandoff, menuItem } from './five-guys';
 import { suspicious } from './hugo-safety';
 import { mealMeSearch } from './mealme';
 import { providerHandoff } from './provider-handoff';
@@ -16,9 +17,16 @@ const missing =
 
 // Only an exact public cuisine + ZIP or a known public menu leaves this process.
 export function takeoutMenu(text: string, prior?: string, browse = browseSite) {
+  const fiveGuys = fiveGuysHandoff(text, prior, prior === takeoutQuestion);
+  if (fiveGuys) return fiveGuys;
   const value = text.trim().replace(/[.!?]+$/, '');
   const request = prompt.exec(value);
-  if (!request && prior !== takeoutQuestion) return;
+  const order =
+    /^(?:hey )?(?:hugo[, ]+)?(?:(?:can|could|will|would) (?:you|u) )?(?:please )?(?:order|get|grab) (?:(?:me|us) )?(.+?) (?:from|at) ((?:nuba|white ?spot|donair dude)\b.*)$/i.exec(
+      value,
+    );
+  const item = order && !request ? menuItem(order[1]) : undefined;
+  if (!request && !item && prior !== takeoutQuestion) return;
   if (
     value.length > 100 ||
     suspicious(value) ||
@@ -28,7 +36,7 @@ export function takeoutMenu(text: string, prior?: string, browse = browseSite) {
     )
   )
     return;
-  const detail = request ? request[1] : value;
+  const detail = request ? request[1] : item && order ? order[2] : value;
   if (!detail) return takeoutQuestion;
   const approved = providerHandoff('order takeout from ' + detail);
   if (approved) return approved;
@@ -47,7 +55,9 @@ export function takeoutMenu(text: string, prior?: string, browse = browseSite) {
       const page = await browse(task).catch(() => undefined);
       if (!page || !/\bmenu\b/i.test(page.label) || new URL(page.href).origin !== 'https://' + task.host)
         return missing;
-      return siteReply(page) + '\nOrder and pay directly with the restaurant. Nothing ordered.';
+      const instructions = 'Order and pay directly with the restaurant. Nothing ordered.';
+      if (item) return 'Check the menu for ' + item + '. ' + instructions + '\n' + page.href;
+      return siteReply(page) + '\n' + instructions;
     },
   };
 }

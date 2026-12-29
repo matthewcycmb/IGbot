@@ -46,6 +46,16 @@ In a private DM, try “remind me in 10 minutes to stretch”. The timer starts 
 
 The requester can say “Hugo cancel reminder” or reply to the specific confirmation with “cancel reminder”. If multiple reminders are pending, reply to the one to cancel. A reminder has one delivery, with no calendar entry, Meet link or heart reaction. Meetup plans and requests such as “remind us 45 minutes before dinner Friday at 7pm” retain the existing confirmation flow.
 
+### Private reminders after 24 hours
+
+In official Instagram DMs, Hugo offers a calendar alert for a reminder due 24 hours or more after the request. Reply “add to calendar” and save the private calendar file on your device. Canceling in chat revokes an unused download link. Delete any saved calendar copy on the device too.
+
+When personal setup and the dedicated Resend sender are enabled, you can also reply “email reminder” or ask “remind me by email in 48 hours to finish my project.” “In 3 days” uses the same local clock time three days later. Hugo sends a private setup link if you haven’t verified your receipt address. Finish verification, then reply “email reminder” to use the original task and time. Verification alone never schedules email. Each email reminder needs a separate request and an acknowledged reply in your private DM. Hugo uses your verified address, never the operator’s Gmail account or an address typed into the message.
+
+“Cancel reminder” withdraws one reminder. “Stop email reminders” withdraws all pending email reminders in this DM and leaves ordinary DM reminders alone. Changing your verified address or removing its opt-in blocks pending mail. A failed or unconfirmed email delivery stays off Instagram. The normal DM window still applies.
+
+The existing settings are `HUGO_PERSONAL_SETUP=1`, `HUGO_RECEIPT_EMAIL=resend`, `HUGO_RECEIPT_FROM`, and `HUGO_RESEND_API_KEY` on the active Meta worker. Email reminders share the customer receipt rate limits. The worker checks the saved instant and original time zone, the authorization and the pending delivery at dispatch. It suppresses a delivery five minutes or more late. A sent status means Resend accepted the message.
+
 ## First group test
 
 Call Hugo by name, swipe to reply or tag @hugothedog.co. Lowercase `hugo` works on its own. Hugo replies “Yeah? What’s up?” and the caller can ask a question in the very next group message within two minutes. If someone else has spoken, call Hugo again or swipe to reply. The short follow-up is for conversation. Address tool requests directly.

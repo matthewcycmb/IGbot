@@ -52,3 +52,32 @@ Private Meta DMs require the bot deployment and `HUGO_WEB_ENABLED=1`, `HUGO_WEB_
 Live customer purchases, paid deposits, automatic acceptance of third-party terms and unrestricted form submission are outside these routes. A site that changes its terms or asks for payment or account verification can require the user's own action.
 
 [Read the 100 Chrome conversations and outcomes](hugo-linked-checkout-results.md).
+
+## Customer-paid pickup in private Instagram messages
+
+Hugo can open public menus including Five Guys. The customer selects their items and pays the restaurant. A menu visit, a screenshot, a redirect and a chat message saying “paid” never count as merchant confirmation.
+
+For a participating restaurant, use its own [Stripe Payment Link](https://docs.stripe.com/payment-links/url-parameters) for each fixed pickup bundle. Have the restaurant verify the link ID, total including tax, branch, currency, quantity, availability and pickup terms. Use a one-time purchase with no adjustable quantities, upsells, currency conversion, special instructions, tips or variable charges. Deactivate links at the merchant when an item is unavailable. Removing an offer in Hugo stops new links but cannot revoke links customers already have. Stripe links can be paid more than once. Customers should use a link once and check with the restaurant if payment is uncertain. Only enable a restaurant that can fulfill paid orders.
+
+Set the server-only `HUGO_HOSTED_PICKUP` JSON array in the bot deployment, alongside the existing link checkout flags. The following is an illustrative record with deliberately invalid placeholders.
+
+```json
+[{
+  "id": "example-kitchen",
+  "name": "Example Kitchen",
+  "timeZone": "America/Vancouver",
+  "stripeSecret": "<this restaurant's Stripe webhook signing secret>",
+  "receiptSecret": "<separate random secret shared only with the restaurant>",
+  "offers": [{
+    "quantity": 2, "item": "cheeseburgers", "currency": "CAD", "totalCents": 2450,
+    "estimateMinutes": 20,
+    "url": "https://buy.stripe.com/<merchant link>",
+    "paymentLinkId": "plink_<matching link ID>"
+  }]
+}]
+```
+
+* The DM “order me 2 cheeseburgers from Example Kitchen” matches one exact bundle. The customer reviews and pays through Stripe. Apple Pay appears only when checkout, merchant, device and wallet support it. Hugo never collects card data. This route needs no Hugo charge key or Evervault production card access.
+* Configure Stripe to POST live `checkout.session.completed` and `checkout.session.async_payment_succeeded` events to `https://hugo-instagram.vercel.app/api/hugo-orders/example-kitchen`. Use a dedicated endpoint signing secret for each restaurant. Hugo checks the signed raw body, time, mode, currency, amount, link ID and random reference. Delayed payments must settle before Hugo can report payment. The encrypted chat reference expires in two hours. Keep the merchant’s own receipts enabled.
+* To confirm pickup independently, the restaurant sends a second POST to the same endpoint with JSON fields `type` equal to `order.accepted`, `client_reference_id`, `session_id`, `payment_link` and `ready_at` (ISO 8601 timestamp with offset). These identifiers must match the Stripe session. Use a unique random 32-byte base64url secret and the header `Hugo-Receipt-Signature: t=<unix seconds>,v1=<lowercase hex HMAC-SHA256>` over the timestamp, a period and the exact UTF-8 body. Use a fresh timestamp on retries. Both signatures have a five-minute tolerance. Either callback can arrive first. Without this integration omit `receiptSecret` and Hugo reports payment only.
+* The webhook never charges, submits or retries a purchase. It acknowledges ignored events with HTTP 204. HTTP 400 indicates a rejected request and HTTP 503 indicates a temporary storage or delivery problem. Use the restaurant's order system for cancellations, fulfillment issues and refunds.

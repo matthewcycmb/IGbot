@@ -11,6 +11,7 @@ import type { Thread } from './db';
 import type { BotReply } from './group-bot';
 import { isMetaChat, metaWindowMs } from './meta-config';
 import { calendarDmOnly, calendarLink } from './reminder-calendar';
+import { reminderDestination, reminderEmailInvite, reminderMailAvailable } from './reminder-email';
 
 // The name is only ever used in the text of a message in the source chat.
 // The requester is a chat-scoped participant digest, never an Instagram ID.
@@ -25,26 +26,41 @@ export type ChatReminder = Pick<BotReply, 'text' | 'quoteId' | 'omitQuote'> & {
   repeatTimes?: string[];
   calendar?: { request: string; expires: number };
   calendarOnly?: boolean;
+  email?: { request: string; grant: string; dueAt: string; zone: string; acknowledged?: true };
+  zone?: string;
 };
 type Request = {
-  action: ChatReminderRequest | { kind: 'cancel' } | { kind: 'calendar' };
+  action: ChatReminderRequest | { kind: 'cancel' } | { kind: 'calendar' } | { kind: 'email' };
   originalId?: string;
   calendar?: boolean;
+  email?: boolean;
 };
 
 // Require a distinct opt-in clause. "Remind me to add it to my calendar"
 // describes the task and must not generate a download link.
-function calendarOption(text: string) {
-  const body = text.replace(
+function deliveryOptions(text: string) {
+  // A delivery instruction must be distinct from a task like “email Sam”.
+  const stripped = text
+    .replace(
+      /^((?:(?:can|could|would|will) (?:you|u) )?(?:(?:please|pls|plz) )?\/?remind me) (?:by|via) email\b/i,
+      '$1',
+    )
+    .replace(/(?:[,;]\s*(?:by|via) email|\s+\/email)[.!?]*$/i, '');
+  const body = stripped.replace(
     /(?:(?:\s*[,;]\s*|\s+and\s+)add (?:this |it )?to (?:my )?calendar|\s+with (?:a )?calendar (?:alert|link)|\s+\/calendar)[.!?]*$/i,
     '',
   );
-  return { body, calendar: body !== text };
+  return { body, calendar: body !== stripped, email: stripped !== text };
 }
 
+const stopReminderMail =
+  /^\/?(?:stop|disable|cancel|turn off) (?:all )?(?:my )?(?:email reminders|reminder emails)[.!?]*$/i;
 export function isChatReminderCancellation(text: string) {
-  return /^\/?(?:cancel|remove|delete) (?:my |the |that |this )?(?:chat )?reminder(?:,? please)?[.!?]*$/i.test(
-    text.trim(),
+  return (
+    stopReminderMail.test(text.trim()) ||
+    /^\/?(?:cancel|remove|delete) (?:my |the |that |this )?(?:(?:chat|email) )?reminder(?:,? please)?[.!?]*$/i.test(
+      text.trim(),
+    )
   );
 }
 
@@ -80,15 +96,21 @@ export function reminderRequest(
   const m = history.at(-1)!;
   if (command === m.text || m.senderId === 'owner') return;
   const text = (command ?? m.text).trim();
-  if (called || /^\/(?:remind|cancel reminder|calendar)\b/i.test(text)) {
+  if (called || /^\/(?:remind|cancel reminder|calendar|email)\b/i.test(text)) {
     if (isChatReminderCancellation(text)) return { action: { kind: 'cancel' } };
     if (/^(?:\/calendar|calendar link|add (?:this |it )?to (?:my )?calendar)[.!?]*$/i.test(text))
       return { action: { kind: 'calendar' } };
-    const { body, calendar } = calendarOption(text);
+    if (
+      /^(?:\/email|email (?:my |that |this |the )?reminder|send (?:my |that |this |the )?reminder by email)[.!?]*$/i.test(
+        text,
+      )
+    )
+      return { action: { kind: 'email' } };
+    const { body, calendar, email } = deliveryOptions(text);
     const action = parseChatReminder(body, m.at, zone, group);
     if (group && action?.kind === 'schedule' && action.target === 'me' && /\bremind\s+me\s+/i.test(body))
-      return { action: restatement(history, body, handle, zone) ?? action, calendar };
-    if (action) return { action, calendar };
+      return { action: restatement(history, body, handle, zone) ?? action, calendar, email };
+    if (action) return { action, calendar, email };
   }
   // A bare time belongs only to the person Hugo asked, in this chat.
   const prompt = m.replyTo ? history.find((x) => x.id === m.replyTo) : history.at(-2);
@@ -96,11 +118,16 @@ export function reminderRequest(
   const original = history.find((x) => x.id === prompt.replyTo);
   const age = Date.parse(m.at) - Date.parse(prompt.at);
   if (!original || original.senderId !== m.senderId || !(age >= 0 && age < 300_000)) return;
-  const originalRequest = calendarOption(addressedText(original.text, handle) ?? original.text);
-  const response = calendarOption(text);
+  const originalRequest = deliveryOptions(addressedText(original.text, handle) ?? original.text);
+  const response = deliveryOptions(text);
   const action = completeReminderTime(originalRequest.body, response.body, m.at, zone, group);
   if (action)
-    return { action, originalId: original.id, calendar: originalRequest.calendar || response.calendar };
+    return {
+      action,
+      originalId: original.id,
+      calendar: originalRequest.calendar || response.calendar,
+      email: originalRequest.email || response.email,
+    };
 }
 
 function stamp(dueAt: string, at: string, zone: string) {
@@ -158,19 +185,49 @@ async function matchingReminders(c: PoolClient, thread: Thread, latest: Message)
 }
 
 export async function cancelChatReminder(c: PoolClient, thread: Thread, latest: Message) {
-  const mine = await matchingReminders(c, thread, latest);
+  const allMail = /\b(?:email reminders|reminder emails)[.!?]*$/i.test(latest.text.trim());
+  const emailOnly = allMail || /\bemail reminder\b/i.test(latest.text);
+  const mine = (
+    await matchingReminders(c, thread, allMail ? { ...latest, replyTo: undefined } : latest)
+  ).filter(({ pending }) => !emailOnly || !!pending.email);
   if (!mine.length) return { text: 'I can’t find a pending chat reminder from you here.', cancelled: false };
-  if (mine.length > 1)
+  if (!allMail && mine.length > 1)
     return { text: 'Which one? Swipe to reply to my confirmation with “cancel reminder”.', cancelled: false };
-  const [{ id, pending }] = mine;
   await c.query(
     `UPDATE deliveries SET status='cancelled',reply_body=NULL WHERE chat_id=$1
-     AND ((plan_id=$2 AND kind='chat_reminder') OR (kind='reply' AND plan_id=ANY($3::text[])))
+     AND ((plan_id=ANY($2::text[]) AND kind='chat_reminder') OR (kind='reply' AND plan_id=ANY($3::text[])))
      AND status IN ('pending','sending')`,
-    [thread.id, id, [id, ...(pending.repeatedIds ?? [])]],
+    [
+      thread.id,
+      mine.map(({ id }) => id),
+      mine.flatMap(({ id, pending }) => [id, ...(pending.repeatedIds ?? [])]),
+    ],
   );
-  const note = pending.calendar ? ' If you added it to Calendar, delete that copy too.' : '';
+  const note = mine.some(({ pending }) => pending.calendar)
+    ? ' If you added it to Calendar, delete that copy too.'
+    : '';
+  if (allMail) return { text: 'Got it, cancelled your pending email reminders.' + note, cancelled: true };
   return { text: 'Got it, cancelled that reminder.' + note, cancelled: true };
+}
+
+// Reminders can outlive the short edit history. Revoke a dependent grant
+// immediately if an earlier question or a separate email instruction changes.
+export async function revokeReminderSource(c: PoolClient, chat: string, source: string) {
+  const { rows } = await c.query<{ plan_id: string; reply_body: Buffer }>(
+    `SELECT plan_id,reply_body FROM deliveries WHERE chat_id=$1 AND kind='chat_reminder'
+     AND status IN ('pending','sending') AND reply_body IS NOT NULL FOR UPDATE`,
+    [chat],
+  );
+  const revoked = rows.flatMap((r) => {
+    const saved = open<ChatReminder>(chat, r.reply_body);
+    return saved.originalId === source || saved.email?.request === source ? [r.plan_id] : [];
+  });
+  if (revoked.length)
+    await c.query(
+      `UPDATE deliveries SET status='cancelled',reply_body=NULL WHERE chat_id=$1
+       AND plan_id=ANY($2::text[]) AND kind IN ('chat_reminder','reply') AND status IN ('pending','sending')`,
+      [chat, revoked],
+    );
 }
 
 async function saveAlias(c: PoolClient, thread: Thread, latest: Message, id: string, saved: ChatReminder) {
@@ -231,6 +288,37 @@ export async function scheduleChatReminder(
 ): Promise<Omit<BotReply, 'quoteId'>> {
   const { action, originalId } = request;
   if (action.kind === 'cancel') return { text: (await cancelChatReminder(c, thread, latest)).text };
+  if (action.kind === 'ask')
+    return {
+      text: action.text,
+      ...(action.missingTime && !originalId && { reminderTimePrompt: true as const }),
+    };
+  const wantsEmail = request.email || action.kind === 'email';
+  const canEmail =
+    !thread.is_group &&
+    thread.direct_peer === latest.senderId &&
+    isMetaChat(thread.id) &&
+    reminderMailAvailable();
+  if (wantsEmail && !canEmail)
+    return { text: 'Email reminders aren’t available in this chat. I haven’t set one.' };
+  const email = wantsEmail ? await reminderDestination(c, thread) : undefined;
+  if (action.kind === 'email') {
+    const mine = (await matchingReminders(c, thread, latest)).filter((r) => +r.dueAt > Date.parse(now));
+    if (!mine.length) return { text: 'Try “remind me by email tomorrow at 9am to stretch”.' };
+    if (mine.length > 1)
+      return { text: 'Which one? Swipe to reply to my confirmation with “email reminder”.' };
+    const [{ id, pending, dueAt }] = mine;
+    if (!email) return { ...(await reminderEmailInvite(c, thread)), reminderDueAt: dueAt.toISOString() };
+    const timeZone = pending.zone ?? zone;
+    const { day, clock } = stamp(dueAt.toISOString(), latest.at, timeZone);
+    pending.email = { request: latest.id, grant: email.grant, dueAt: dueAt.toISOString(), zone: timeZone };
+    await saveAlias(c, thread, latest, id, pending);
+    return {
+      text: `Got it, I’ll email your reminder ${day} at ${clock} instead of sending a DM.`,
+      reminderDueAt: dueAt.toISOString(),
+      emailReminderId: id,
+    };
+  }
   if (action.kind === 'calendar') {
     if (thread.is_group) return { text: calendarDmOnly };
     const mine = (await matchingReminders(c, thread, latest)).filter((r) => +r.dueAt > Date.parse(now));
@@ -242,16 +330,14 @@ export async function scheduleChatReminder(
     const link = calendarLink(thread, pending, latest.id, dueAt, now);
     const text =
       pending.calendarOnly && pending.calendar?.request === latest.id
-        ? 'Save this on your phone for the alert. I won’t DM you.\n' + link
+        ? 'Save this on your phone for the alert. I won’t DM you.' +
+          (canEmail && !pending.email ? ' Prefer email? Reply “email reminder”.' : '') +
+          '\n' +
+          link
         : link;
     await saveAlias(c, thread, latest, id, pending);
     return { text, reminderDueAt: dueAt.toISOString() };
   }
-  if (action.kind === 'ask')
-    return {
-      text: action.text,
-      ...(action.missingTime && !originalId && { reminderTimePrompt: true as const }),
-    };
   const { dueAt, target, task } = action;
   if (!(Date.parse(dueAt) > Date.parse(now)))
     return { text: 'That time passed. What future time should I use?' };
@@ -272,6 +358,7 @@ export async function scheduleChatReminder(
     text: reminder(due),
     ...(due !== task && { originalText: reminder(task) }),
     requester: latest.senderId,
+    ...(canEmail && { zone }),
     sourceAt: latest.at,
     quoteId: latest.id,
     originalId,
@@ -282,19 +369,45 @@ export async function scheduleChatReminder(
   // A later inbound can reopen Meta's window. Only a new scheduling
   // request, never unrelated chat or a calendar opt-in, can enable a DM.
   const calendarOnly = isMetaChat(thread.id) && Date.parse(dueAt) >= Date.parse(latest.at) + metaWindowMs;
-  function acknowledge(saved: ChatReminder, repeated: boolean) {
+  async function acknowledge(saved: ChatReminder, repeated: boolean): Promise<Omit<BotReply, 'quoteId'>> {
+    if (wantsEmail && !email) {
+      // Keep a draft for the post-setup reply, never a fallback DM.
+      if (!repeated) saved.calendarOnly = true;
+      return { ...(await reminderEmailInvite(c, thread)), reminderDueAt: dueAt };
+    }
     const link = request.calendar ? calendarLink(thread, saved, latest.id, new Date(dueAt), now) : '';
+    if (email) saved.email = { request: latest.id, grant: email.grant, dueAt, zone };
+    const reply = (text: string) => ({ text, reminderDueAt: dueAt });
+    if (saved.email && !email && saved.email.grant !== (await reminderDestination(c, thread))?.grant)
+      return reply('Your previous email reminder is off. Reply “email reminder” to set it up again.');
+    if (saved.email) {
+      const intro = repeated && !email ? 'Already set, ' : 'Got it, ';
+      return {
+        ...reply(intro + when + ' I’ll email you a reminder' + detail + '.' + (link ? '\n' + link : '')),
+        emailReminderId: saved.quoteId,
+      };
+    }
     if (calendarOnly) {
       saved.calendarOnly = true;
       const why = 'I can’t DM you ' + when + '. That’s outside Instagram’s 24h window. ';
-      if (!link) return why + 'Reply “add to calendar” for a phone alert.';
-      return (
-        why + (saved.calendar?.request === latest.id ? 'Save this on your phone for the alert.\n' : '') + link
+      if (!link)
+        return reply(
+          why +
+            (canEmail
+              ? 'Reply “add to calendar” for a phone alert or “email reminder” to use your verified email.'
+              : 'Reply “add to calendar” for a phone alert.'),
+        );
+      return reply(
+        why +
+          (saved.calendar?.request === latest.id ? 'Save this on your phone for the alert. ' : '') +
+          (canEmail ? 'Prefer email? Reply “email reminder”.' : '') +
+          '\n' +
+          link,
       );
     }
     const prefix = repeated && !saved.calendarOnly ? 'Already set, ' : 'Got it, ';
     delete saved.calendarOnly;
-    return prefix + details + (link ? '\n' + link : '');
+    return reply(prefix + details + (link ? '\n' + link : ''));
   }
   // Webhook replays already share a key. Two separate messages can
   // request the very same reminder. Compare only this chat and instant,
@@ -311,15 +424,15 @@ export async function scheduleChatReminder(
       normalized(saved.originalText ?? saved.text) !== normalized(message.originalText ?? message.text)
     )
       continue;
-    const text = acknowledge(saved, true);
+    const response = await acknowledge(saved, true);
     await saveAlias(c, thread, latest, row.plan_id, saved);
-    return { text, reminderDueAt: dueAt };
+    return response;
   }
-  const text = acknowledge(message, false);
+  const response = await acknowledge(message, false);
   await c.query(
     `INSERT INTO deliveries(chat_id,plan_id,revision,kind,due_at,reply_body)
     VALUES ($1,$2,1,'chat_reminder',$3,$4) ON CONFLICT DO NOTHING`,
     [thread.id, latest.id, dueAt, seal(thread.id, message)],
   );
-  return { text, reminderDueAt: dueAt };
+  return response;
 }

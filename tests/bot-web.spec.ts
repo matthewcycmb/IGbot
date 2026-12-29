@@ -102,11 +102,17 @@ for (const width of [390, 1440]) {
       for (const [path, heading, other] of [
         ['privacy-policy', 'Hugo privacy policy', 'data-deletion'],
         ['data-deletion', 'Delete your Hugo data', 'privacy-policy'],
+        ['support', 'Hugo support', 'privacy-policy'],
       ]) {
         expect((await page.goto('/' + path))?.status()).toBe(200);
         await expect(page.getByRole('heading', { level: 1 })).toHaveText(heading);
         const article = page.getByRole('article');
         await expect(article).toContainText('Hugo stop');
+        await expect(article).toContainText('unsubscribe');
+        if (path === 'support') {
+          for (const command of ['talk to a human', 'report a problem', 'delete my data'])
+            await expect(article).toContainText(command);
+        }
         await expect(article).not.toContainText(/UniLogin|IG bot|pilot code/);
         await expect(
           article.locator('a[href="https://www.instagram.com/hugothedog.co/"]').first(),
@@ -157,7 +163,7 @@ test('dedicated profile connects on Vancouver time and approves groups individua
   await expect(dialog).toContainText('just your latest question or greeting');
   const preview = dialog.getByText('Preview Hugo’s first message');
   await preview.click();
-  await expect(dialog.getByText(/hey everyone, i'm hugo/)).toBeVisible();
+  await expect(dialog.getByText(/hey, i'm hugo 🐶/)).toBeVisible();
   await expect(dialog).toContainText("reply to me or tag @hugo and i'll respond.");
   await expect(dialog).toContainText('anyone can send “hugo stop” to mute me for the group.');
   await preview.click();

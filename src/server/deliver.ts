@@ -1,3 +1,4 @@
+import { currentPickup } from './hosted-pickup';
 import { queueConfirmation, deliverConfirmation } from './booking-receipts';
 import type { ConfirmationImage } from './confirmation-image';
 import { allowedTestChat } from './practice-order';
@@ -34,6 +35,7 @@ import type { BotAI } from './bot-ai';
 import { nudgeContext, stillOpen, suggestNudge } from './group-nudges';
 import type { BotReply } from './group-bot';
 import type { ChatReminder } from './chat-reminders';
+import { acknowledgeReminderMail, deliverReminderMail } from './reminder-email';
 import { executePin } from './bot-pins';
 import { activeStart } from './inbox';
 import {
@@ -273,7 +275,7 @@ export async function deliverNext(
       if (d.kind === 'chat_reminder') {
         if (
           !reminder ||
-          reminder.calendarOnly ||
+          (reminder.calendarOnly && !reminder.email) ||
           !row.bot_approved ||
           o.interrupted ||
           scope() !== 'bot' ||
@@ -282,6 +284,7 @@ export async function deliverNext(
           (!row.is_group && reminder.requester !== row.direct_peer)
         )
           return finish('cancelled');
+        if (reminder.email) return finish(await deliverReminderMail(c, o, row, reservation, reminder));
         // Edits to either half of a two-message request revoke the request,
         // even when the chat's short conversation history has expired.
         if (
@@ -302,7 +305,13 @@ export async function deliverNext(
           : d.kind === 'reply' && row.bot_approved && reservation.reply_body
             ? open<BotReply>(row.id, reservation.reply_body)
             : undefined);
+      if (row.support_paused && d.kind === 'reply' && !reply?.support) return finish('cancelled');
       if (reply?.reminderDueAt && Date.parse(reply.reminderDueAt) <= Date.now()) return finish('cancelled');
+      if (
+        reply?.payUrl &&
+        (!meta || row.is_group || !(await currentPickup(c, row.id, d.plan_id, reply.payUrl)))
+      )
+        return finish('cancelled');
       const isReceipt = d.kind === 'locked' || d.kind === 'rechecked';
       let text = reply?.text ?? (current(p, d) ? deliveryText(p, d.kind, o) : '');
       // Use the exact final wording in the outbound digest, echo detection
@@ -360,6 +369,7 @@ export async function deliverNext(
           !reply.form &&
           !reply.receiptPreview &&
           !reply.setupToken &&
+          !reply.payUrl &&
           !reply.pin &&
           !reply.reminderDueAt &&
           !d.defer_until
@@ -586,6 +596,7 @@ export async function deliverNext(
           row.bot_approved &&
           (!reply.form || reply.form.submit) &&
           !reply.setupToken &&
+          !reply.payUrl &&
           !reply.pin &&
           !reply.reminderDueAt
         ) {
@@ -634,7 +645,15 @@ export async function deliverNext(
           // Handle a pre-dispatch rejection here, where deferral is still safe.
           // Once HTTP has started, never retry even if the receipt is lost.
           const result = client
-            .send(recipient.id, text, undefined, recipient.last, reply?.setupToken, reply?.plainSetupLink)
+            .send(
+              recipient.id,
+              text,
+              undefined,
+              recipient.last,
+              reply?.setupToken,
+              reply?.plainSetupLink,
+              reply?.payUrl,
+            )
             .then(
               (sent) => ({ sent }),
               (error: unknown) => ({ error }),
@@ -694,6 +713,7 @@ export async function deliverNext(
                 recipient.last,
                 reply?.setupToken,
                 reply?.plainSetupLink,
+                reply?.payUrl,
               )
             : await api.send(o.account_id, d.chat_id, text, reply?.omitQuote ? undefined : reply?.quoteId);
         measureSend();
@@ -758,7 +778,9 @@ export async function deliverNext(
         booking.promptAt = sentAt;
         await save(c, row, withAppointment(row.plans, booking));
       }
-      if (row.bot_approved) {
+      if (row.bot_approved && !reply?.support) {
+        if (meta && d.kind === 'reply' && reply?.emailReminderId)
+          await acknowledgeReminderMail(c, row.id, reply.emailReminderId, d.plan_id);
         await rememberSend(c, row, receipt.id, sentAt, text, reply);
       }
       if (

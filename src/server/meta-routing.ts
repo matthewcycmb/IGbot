@@ -161,13 +161,7 @@ export async function ingestMeta(events: MetaEvent[]): Promise<boolean> {
             )
           ).rows[0];
         }
-        if (
-          thread.is_group ||
-          !thread.bot_approved ||
-          thread.direct_peer !== peer ||
-          !thread.meta_recipient ||
-          thread.stopped
-        )
+        if (thread.is_group || !thread.bot_approved || thread.direct_peer !== peer || !thread.meta_recipient)
           return;
         const event = metaPayload(e, o.account_id, chatId);
         if (!(await ingestMessage(c, event, true))) continue;

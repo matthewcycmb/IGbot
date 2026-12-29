@@ -77,6 +77,7 @@ export type Thread = {
   selected: boolean;
   bot_approved?: boolean;
   setup_offered?: boolean;
+  support_paused?: boolean;
   direct_peer?: string | null;
   meta_recipient?: Buffer | null;
   muted: boolean;

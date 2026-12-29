@@ -10,10 +10,10 @@ export type Guide = {
 const contact = <a href="https://www.instagram.com/hugothedog.co/">@hugothedog.co</a>;
 const stop = (
   <>
-    Send <strong>stop</strong> in your private chat or <strong>Hugo stop</strong> in an approved group. This
-    turns off Hugo for everyone in that conversation, clears its recent context, plans, tasks and unsubmitted
-    drafts, and cancels pending reminders. It leaves a record of the opt-out. It does not cancel a booking or
-    order already sent to a business.
+    Send <strong>stop</strong> or <strong>unsubscribe</strong> in your private chat, or{' '}
+    <strong>Hugo stop</strong> in an approved group. This turns off Hugo for everyone in that conversation,
+    clears its recent context, plans, tasks and unsubmitted drafts, and cancels pending reminders. It leaves a
+    record of the opt-out. It does not cancel a booking or order already sent to a business.
   </>
 );
 
@@ -51,6 +51,14 @@ export const hugoGuides: Record<string, Guide> = {
       [
         'Searches, bookings and reminders',
         'Searches can include a location, preferences, time and group size. For actions you request, Hugo may share the necessary details, such as a name, phone number or email, with the relevant business, booking site or connected service. These services handle submitted details under their own policies. Anyone with a private calendar link can see its reminder until the link expires.',
+      ],
+      [
+        'Paying a restaurant',
+        'When you open a menu or checkout, the restaurant and its payment provider handle your payment. Keep card details out of Instagram. For participating restaurants, Hugo shares a random order reference with Stripe and checks payment and pickup notices against your request. Hugo keeps an encrypted link between the reference and your chat for up to two hours. Stopping Hugo does not cancel a purchase.',
+      ],
+      [
+        'Email reminders',
+        'Hugo sends a reminder through Resend only when you ask for email delivery to your verified address. Verifying your address for receipts alone does not turn on email reminders. DM “cancel email reminders” to cancel pending email reminders.',
       ],
       [
         'Restaurant booking links',
@@ -132,6 +140,18 @@ export const hugoGuides: Record<string, Guide> = {
       ],
       ['How to stop Hugo', stop],
       [
+        'Get help from a person',
+        <>
+          DM {contact} with “report a problem” or “talk to a human.” Asking for a human pauses automated chat
+          replies in that DM until the operator closes the handoff. Scheduled reminders stay active unless you
+          cancel them. Keep personal details out of groups.
+        </>,
+      ],
+      [
+        'Support and deletion records',
+        'The operator reviews requests in Instagram. Hugo records a reference, the type of request, a conversation ID, a coded sender ID and timestamps in a separate support queue. The queue does not copy your message text. Open requests stay in the queue for review. Routine cleanup removes closed requests after seven days.',
+      ],
+      [
         'Contact and deletion',
         <>
           For privacy questions, access, corrections or deletion, send a private Instagram message to the
@@ -155,19 +175,46 @@ export const hugoGuides: Record<string, Guide> = {
       [
         'Request deletion privately',
         <>
-          Send a private Instagram message to {contact} from the account you used with Hugo. Write “Privacy
-          request — delete my Hugo data.” Mention whether the request concerns a private chat or a group and,
-          if helpful, the approximate date. Keep other people’s messages, passwords, security codes and
-          payment details out of your request.
+          Send a private Instagram message to {contact} from the account you used with Hugo. Write “delete my
+          data” or “Privacy request — delete my Hugo data.” Mention whether the request concerns a private
+          chat or a group and, if helpful, the approximate date. Keep other people’s messages, passwords,
+          security codes and payment details out of your request.
         </>,
       ],
       [
         'What happens next',
-        'The operator reviews requests manually and may ask you to verify the account before removing associated data. Ask for confirmation in the same conversation. An automated reply does not confirm deletion. A minimal record may remain to honor a stop request or meet legal obligations.',
+        'The operator reviews requests manually and may ask you to verify the account before removing associated data. You can still request deletion after stopping Hugo. In that case Hugo stays silent. Ask the operator for confirmation in the same conversation. An automated reply does not confirm deletion. A minimal record may remain to honor a stop request or meet legal obligations.',
       ],
       [
         'Copies outside Hugo',
         'Deleting Hugo’s records does not remove messages or images from Instagram, receipts in your email, copies saved by other participants or reminders imported into a calendar. Manage those copies in the relevant app. Contact the business directly about data it received for a booking or order.',
+      ],
+    ],
+    related: 'privacy-policy',
+  },
+  support: {
+    title: 'Hugo support',
+    intro: 'Hugo is an AI assistant. You can reach the people behind Hugo in the same Instagram inbox.',
+    sections: [
+      [
+        'Talk to a person',
+        <>
+          Send “talk to a human” in a private DM to {contact}. Hugo pauses automated chat replies until the
+          operator closes your request. Existing reminders stay scheduled. Use “cancel my reminder” to cancel
+          a reminder.
+        </>,
+      ],
+      [
+        'Report a problem',
+        'Send “report a problem” in a private DM. Include a short description after a colon if helpful. Keep any reference Hugo gives you. Leave out passwords, payment details, verification codes and other people’s messages.',
+      ],
+      ['Stop Hugo', stop],
+      [
+        'Delete your data',
+        <>
+          Send “delete my data” in a private DM. The operator reviews requests manually. Read the{' '}
+          <a href="/data-deletion">deletion instructions</a> for what happens next.
+        </>,
       ],
     ],
     related: 'privacy-policy',

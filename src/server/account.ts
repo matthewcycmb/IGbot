@@ -4,6 +4,7 @@ import { providerUsage, withEnforcementReview } from './provider-usage';
 import { catalogNames } from './catalog-tools';
 import { botActivity, workerFresh } from './hugo-monitor';
 import { taskReports } from './task-reports';
+import { pendingSupport, resolveSupport } from './support';
 import { botModel } from '../planner/ai';
 import { z } from 'zod';
 import { type Unipile, ProviderError } from '../provider';
@@ -39,6 +40,7 @@ const givenName = z
   .trim()
   .regex(/^[\p{L}\p{M}'’-]{1,30}$/u);
 const action = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('resolve-support'), reference: z.string().regex(/^[0-9a-f]{16}$/) }),
   z.strictObject({
     action: z.literal('connect'),
     handle: z
@@ -206,6 +208,11 @@ export async function control(raw: unknown, session: string, api?: Unipile) {
     throw new PublicError('Unavailable on a dedicated bot account.', 403);
   return transaction(async (c) => {
     const org = await owner(c, true);
+    if (data.action === 'resolve-support') {
+      if (!bot || !org.account_id || !(await resolveSupport(c, data.reference)))
+        throw new PublicError('Refresh the dashboard and check the current support requests.', 409);
+      return { ok: true };
+    }
     if (data.action === 'resume-reviewed') {
       if (
         !bot ||
@@ -453,12 +460,13 @@ async function operatorMeta(o: Owner): Promise<MetaStatus> {
   };
 }
 async function operatorMetrics(accountId: string, o: Owner) {
-  const [activity, enforcement, endpoints, meta, reports] = await Promise.all([
+  const [activity, enforcement, endpoints, meta, reports, support] = await Promise.all([
     botActivity(accountId),
     enforcementStatus(),
     providerUsage(),
     operatorMeta(o),
     taskReports(),
+    pendingSupport(),
   ]);
   const { alerts, callsToday, searchesToday, usdToday, unknownPriceCalls, deliveries, replyP95Ms } = activity;
   // A failed metrics query must never clear an active approval hold.
@@ -474,6 +482,7 @@ async function operatorMetrics(accountId: string, o: Owner) {
     meta,
     endpoints,
     monitor: {
+      support,
       reports,
       deliveries,
       replyP95Ms,

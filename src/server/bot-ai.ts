@@ -39,6 +39,7 @@ import { vancouverCheck } from './vancouver-venues';
 import { chatVoice, speakerGuidance } from './chat-voice';
 import { chatCalculation } from './chat-calculations';
 import { capabilityAnswer, webEnabled } from './hugo-capabilities';
+import { reminderMailAvailable } from './reminder-email';
 
 // The model proposes one next move. It never gets the provider, scheduler,
 // credentials, or an action that can write to the chat or change a plan.
@@ -138,7 +139,14 @@ function instructions({ direct, cue, metaDirect }: BotInput) {
           'An unresolved meal choice needs local suggestions. Use restaurant when an area is given. Ask for the city or neighbourhood if missing.',
         ]
       : metaDirect
-        ? metaContext
+        ? [
+            ...metaContext,
+            ...(reminderMailAvailable()
+              ? [
+                  'Users may also explicitly request “remind me by email” using an address verified in Hugo setup. Never ask for an email address in chat.',
+                ]
+              : []),
+          ]
         : direct
           ? directContext
           : groupContext),
@@ -635,8 +643,12 @@ async function citedOptions(
   return lines.join('\n\n');
 }
 
-const metaReminderHelp =
-  'No heart needed here. Try “remind me in 10 minutes to stretch”. For reminders 24 hours or more away, ask for a calendar alert.';
+function laterReminderHelp() {
+  return (
+    'For reminders 24 hours or more away, ask for a calendar alert' +
+    (reminderMailAvailable() ? ' or say “remind me by email” after verifying your address in setup.' : '.')
+  );
+}
 
 function quickAnswer(text: string, direct: boolean, metaDirect = false) {
   const capabilities = capabilityAnswer(text, direct, metaDirect);
@@ -645,7 +657,7 @@ function quickAnswer(text: string, direct: boolean, metaDirect = false) {
   if (calculated) return calculated;
   if (/^when do (?:the |your )?reminders go out(?: by default)?[?!. ]*$/i.test(text.trim()))
     return metaDirect
-      ? 'At the time you ask. For reminders 24 hours or more away, ask for a calendar alert.'
+      ? 'At the time you ask. ' + laterReminderHelp()
       : 'Personal reminders go out here at the time you ask. Meetups default to 24 hours and 2 hours before. Booked group appointments get one reminder 24 hours before once both people react ❤️. I skip times that have already passed.';
 }
 
@@ -666,7 +678,8 @@ function reminderOrPayment(text: string, direct: boolean, metaDirect = false): s
     return metaDirect
       ? 'No, reacting here never authorizes payment.'
       : 'No, hearts only confirm reminders. Paying needs separate approval.';
-  if (metaDirect && reacts && /\breminders?\b/.test(q)) return metaReminderHelp;
+  if (metaDirect && reacts && /\breminders?\b/.test(q))
+    return 'No heart needed here. Try “remind me in 10 minutes to stretch”. ' + laterReminderHelp();
   if (
     /\b(?:book|reserve|buy|purchase|order|pay|place|make|get|find|check out)\b/.test(q) &&
     !/^(?:hey )?(?:did|have) (?:you|we) (?:already |actually )?(?:pay|book|reserve|order|buy)\b/.test(q)

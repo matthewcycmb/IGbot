@@ -5,14 +5,20 @@ import { readFile } from 'node:fs/promises';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { BotAI, BotDecision } from '../src/server/bot-ai';
-import { mac, open } from '../src/server/config';
-import { controlDb, db, owner } from '../src/server/db';
+import { mac, open, seal } from '../src/server/config';
+import { controlDb, db, owner, transaction, type Thread } from '../src/server/db';
+import { deliverNext } from '../src/server/deliver';
+import { reminderRequest, scheduleChatReminder, type ChatReminder } from '../src/server/chat-reminders';
+import { savePreferences } from '../src/server/personal-setup';
+import { acknowledgeReminderMail } from '../src/server/reminder-email';
 import { ingest } from '../src/server/inbox';
-import { metaBinding } from '../src/server/meta-config';
+import { metaBinding, metaChatId } from '../src/server/meta-config';
 import { ingestMeta } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
 import { draftAssistant } from '../src/server/group-bot';
 import { botActivity } from '../src/server/hugo-monitor';
+import { pendingSupport } from '../src/server/support';
+import { control } from '../src/server/account';
 import { pendingFor } from '../src/server/reconcile';
 import { reminderCalendar } from '../src/server/reminder-calendar';
 import {
@@ -156,6 +162,88 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
       mac('meta-credential', process.env.META_IG_ACCESS_TOKEN!),
     ]);
   });
+  test('support routes bypass exhausted request budgets, deduplicate and never expose report details', async () => {
+    await db().query(
+      'INSERT INTO bot_request_budget(actor_key,chat_key) SELECT $1,$2 FROM generate_series(1,40)',
+      [mac('reservation-actor', '1'), 'limited'],
+    );
+    for (const [id, text] of [
+      ['report', 'Report a problem: private content'],
+      ['repeat', 'REPORT A PROBLEM'],
+      ['delete', 'Privacy request — delete my Hugo data. Private chat'],
+    ]) {
+      assert(await send(1, id, text));
+      assert(await processNext(api, model));
+    }
+    const tickets = await pendingSupport();
+    assert(tickets);
+    assert.deepEqual(
+      tickets.map((t) => t.title),
+      ['Problem report', 'Deletion request'],
+    );
+    assert(!JSON.stringify(tickets).includes('private content'));
+    assert((await botActivity()).alerts.includes('support_pending'));
+    const responses = await replies();
+    assert.equal(responses.length, 2);
+    assert(responses.some((text) => text.includes('hasn’t been deleted')));
+    for (const ticket of tickets)
+      assert.equal(responses.filter((text) => text.includes(ticket.reference)).length, 1);
+    assert.equal((await db().query('SELECT 1 FROM threads WHERE history IS NOT NULL')).rowCount, 0);
+    assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 40);
+  });
+  test('support handoff suspends private automation until an operator resolves the request', async () => {
+    assert(await send(1, 'handoff', 'Hugo, can I talk to a human?'));
+    assert(await processNext(api, model));
+    const [ticket] = (await pendingSupport())!;
+    assert(ticket.paused);
+    assert(await send(1, 'private-details', 'here is the problem'));
+    assert(await processNext(api, model));
+    assert.equal((await replies()).length, 1);
+    assert.match((await replies())[0], /paused/);
+    assert.equal((await db().query('SELECT 1 FROM bot_request_budget')).rowCount, 0);
+    await control({ action: 'resolve-support', reference: ticket.reference }, 'session');
+    assert.deepEqual(await pendingSupport(), []);
+    assert(!(await botActivity()).alerts.includes('support_pending'));
+    await assert.rejects(control({ action: 'resolve-support', reference: ticket.reference }, 'session'), {
+      status: 409,
+    });
+    assert(await send(1, 'again'));
+    assert(await processNext(api, model));
+    assert((await replies()).includes('fresh answer'));
+  });
+  test('support respects STOP during handoff and accepts silent deletion requests afterward', async () => {
+    assert(await send(1, 'handoff', 'talk to a human'));
+    assert(await processNext(api, model));
+    const [ticket] = (await pendingSupport())!;
+    assert(await send(1, 'halt', 'UnSuBsCrIbE!'));
+    assert(await processNext(api, model));
+    await control({ action: 'resolve-support', reference: ticket.reference }, 'session');
+    assert.equal(await send(1, 'privacy', 'delete my data'), false);
+    assert.equal(await send(1, 'regular'), false);
+    assert.equal((await pendingSupport())?.[0].title, 'Deletion request');
+    assert.equal((await db().query('SELECT 1 FROM threads WHERE stopped AND muted')).rowCount, 1);
+    assert.deepEqual(await replies(), []);
+  });
+  test('support in groups redirects privately and never pauses the whole group, even at capacity', async () => {
+    await db().query(`INSERT INTO threads(id,name,is_group,selected,bot_approved,started_at,synced)
+      VALUES ('group','Dinner',true,true,true,now()-interval '1 minute',true)`);
+    await db().query(
+      'INSERT INTO bot_request_budget(actor_key,chat_key) SELECT $1,$2 FROM generate_series(1,40)',
+      [mac('reservation-actor', 'friend'), mac('budget-chat', 'group')],
+    );
+    await groupMessage('handoff', 'Hugo, talk to a human');
+    assert(await processNext({} as Client, model));
+    const [ticket] = (await pendingSupport())!;
+    assert(ticket.group && !ticket.paused);
+    assert.match((await replies())[0], /DM @hugothedog\.co privately/);
+    await groupMessage('halt', 'Hugo UNSUBSCRIBE');
+    assert(await processNext({} as Client, model));
+    assert.equal(
+      (await db().query('SELECT 1 FROM threads WHERE stopped AND muted AND NOT support_paused')).rowCount,
+      1,
+    );
+    assert.deepEqual(await replies(), []);
+  });
   test('copied browser takeover and payment links never reach the model or request history', async () => {
     const token = 'private'.repeat(8);
     for (const page of ['checkout', 'assist']) {
@@ -228,6 +316,209 @@ describe('fenced chat model turns', { timeout: 30000 }, () => {
     for (const answer of answers) assert.match(answer, /Cal\.com.*Big Way waitlist/i);
     for (const table of ['bot_actions', 'bot_web_budget', 'chat_tasks', 'bot_booking_attempts'])
       assert.equal((await db().query('SELECT 1 FROM ' + table)).rowCount, 0);
+  });
+  describe('private reminder email', () => {
+    const to = 'guest@example.org';
+    const actor = () => mac('reservation-actor', '1');
+    const verifiedAt = new Date(Date.now() - 4 * 86400000).toISOString();
+    const verify = (email = to) =>
+      transaction((c) =>
+        savePreferences(c, actor(), {
+          email,
+          emailReceiptOptIn: { address: email, verifiedAt },
+        }),
+      );
+    let env: NodeJS.ProcessEnv;
+    before(() => {
+      env = process.env;
+      process.env = {
+        ...env,
+        HUGO_PERSONAL_SETUP: '1',
+        HUGO_RECEIPT_EMAIL: 'resend',
+        HUGO_RECEIPT_FROM: 'receipts@hugo.example.org',
+        HUGO_RESEND_API_KEY: 're_' + 'a'.repeat(32),
+      };
+    });
+    after(() => {
+      process.env = env;
+    });
+    beforeEach(async () => {
+      await db().query('TRUNCATE bot_customer_profiles,bot_receipt_mail_limits');
+    });
+    test('only an explicit opt-in schedules mail, a duplicate stays single and editing the opt-in cancels it', async () => {
+      await verify();
+      const request = async (id: string, text: string, kind: 'new' | 'edit' = 'new') => {
+        assert(await send(1, id, text, kind));
+        assert(await processNext(api, model));
+      };
+      const pending = async () => {
+        const { rows } = await db().query(
+          "SELECT * FROM deliveries WHERE kind='chat_reminder' AND status='pending'",
+        );
+        assert.equal(rows.length, 1);
+        return open<ChatReminder>(rows[0].chat_id, rows[0].reply_body);
+      };
+      await request('source', 'remind me in 3 days to finish my project');
+      assert.match((await replies())[0], /email reminder/);
+      assert.equal((await pending()).email, undefined);
+      await request('grant', 'email reminder');
+      assert((await replies()).some((text) => text.includes('I’ll email your reminder')));
+      assert.equal((await pending()).email?.request, 'grant');
+      await request('again', 'email reminder');
+      assert.equal((await pending()).email?.request, 'again');
+      await request('again', 'changed', 'edit');
+      assert.equal(
+        (await db().query("SELECT 1 FROM deliveries WHERE kind='chat_reminder' AND status='pending'"))
+          .rowCount,
+        0,
+      );
+    });
+    test('a contact alone only gets a setup link, then the user can opt in without repeating their task', async () => {
+      await transaction((c) => savePreferences(c, actor(), { email: to }));
+      assert(await send(1, 'mail', 'remind me by email in 24 hours to stretch'));
+      assert(await processNext(api, model));
+      const read = async <T>(kind: string) => {
+        const { rows } = await db().query(
+          'SELECT chat_id,reply_body FROM deliveries WHERE kind=$1 AND plan_id=$2',
+          [kind, 'mail'],
+        );
+        return open<T>(rows[0].chat_id, rows[0].reply_body);
+      };
+      const invite = await read<{ setupToken: string; text: string; plainSetupLink: boolean }>('reply');
+      assert.match(invite.text, /verify your email/i);
+      assert.match(invite.setupToken, /^[\w-]{43}$/);
+      assert(invite.plainSetupLink);
+      assert.equal((await read<ChatReminder>('chat_reminder')).calendarOnly, true);
+      await verify();
+      assert.equal((await read<ChatReminder>('chat_reminder')).email, undefined);
+      assert(await send(1, 'opt-in', 'email reminder'));
+      assert(await processNext(api, model));
+      assert.equal((await read<ChatReminder>('chat_reminder')).email?.request, 'opt-in');
+    });
+    test('a three-day calendar request also offers email without authorizing it', async () => {
+      assert(await send(1, 'later', 'remind me in 3 days to stretch, add to calendar'));
+      assert(await processNext(api, model));
+      assert.match((await replies())[0], /email reminder[\s\S]*\/reminder#/i);
+      const {
+        rows: [row],
+      } = await db().query("SELECT chat_id,reply_body FROM deliveries WHERE kind='chat_reminder'");
+      const pending = open<ChatReminder>(row.chat_id, row.reply_body);
+      assert(pending.calendar && pending.calendarOnly);
+      assert.equal(pending.email, undefined);
+    });
+    test('stop email reminders withdraws all and only this sender’s scheduled email', async () => {
+      await verify();
+      for (const [id, text] of [
+        ['one', 'remind me by email in 24 hours to stretch'],
+        ['two', 'remind me in 48 hours to exercise, by email'],
+        ['dm', 'remind me in 5 minutes to go outside'],
+        ['stop-mail', 'stop email reminders'],
+      ]) {
+        assert(await send(1, id, text));
+        assert(await processNext(api, model));
+      }
+      const { rows } = await db().query(
+        "SELECT plan_id,status FROM deliveries WHERE kind='chat_reminder' ORDER BY plan_id",
+      );
+      assert.deepEqual(rows, [
+        { plan_id: 'dm', status: 'pending' },
+        { plan_id: 'one', status: 'cancelled' },
+        { plan_id: 'two', status: 'cancelled' },
+      ]);
+    });
+    test('only a successful Graph acknowledgment unlocks the deferred email', async (t) => {
+      await verify();
+      const sent = t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({ recipient_id: '1', message_id: 'mid.123' }),
+      );
+      assert(await send(1, 'future', 'remind me by email in 3 days to stretch'));
+      assert(await processNext(api, model));
+      const read = async () => {
+        const {
+          rows: [r],
+        } = await db().query("SELECT * FROM deliveries WHERE kind='chat_reminder'");
+        return open<ChatReminder>(r.chat_id, r.reply_body);
+      };
+      assert.equal((await read()).email?.acknowledged, undefined);
+      assert(await deliverNext(api));
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal((await read()).email?.acknowledged, true);
+      assert.equal(await deliverNext(api), false);
+    });
+    for (const scenario of [
+      'success',
+      'changed address',
+      'no acknowledgment',
+      'opt out',
+      'overdue',
+      'provider failure',
+    ]) {
+      test('a 48-hour reminder never calls Instagram or Gmail even on ' + scenario, async (t) => {
+        const calls: { url: string; body: Record<string, unknown>; key: string | null }[] = [];
+        t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+          calls.push({
+            url,
+            body: JSON.parse(String(init.body)),
+            key: new Headers(init.headers).get('idempotency-key'),
+          });
+          return scenario === 'provider failure'
+            ? new Response('', { status: 503 })
+            : Response.json({ id: '1357e5c0-ea10-4a43-bede-7355ee11dffa' });
+        });
+        await verify();
+        const id = metaChatId(account, '1');
+        const senderId = mac('participant', JSON.stringify([id, '1']));
+        const at = new Date(
+          Date.now() - 48 * 3600000 - (scenario === 'overdue' ? 310000 : 1500),
+        ).toISOString();
+        await db().query(
+          "UPDATE organizer SET enabled_at=now()-interval '3 days',bot_direct_since=now()-interval '3 days',meta_dm_since=now()-interval '3 days'",
+        );
+        const {
+          rows: [thread],
+        } = await db().query<Thread>(
+          `INSERT INTO threads(id,name,is_group,selected,bot_approved,direct_peer,started_at,synced,meta_recipient)
+           VALUES ($1,'private',false,true,true,$2,now()-interval '3 days',true,$3) RETURNING *`,
+          [id, senderId, seal(id, '1')],
+        );
+        const message = {
+          id: 'source',
+          senderId,
+          at,
+          text: 'remind me by email in 48 hours to finish my project',
+        };
+        const zone = 'America/Vancouver';
+        const req = reminderRequest([message], 'hugo', zone, false, true, undefined);
+        assert(req);
+        const ack = await transaction((c) => scheduleChatReminder(c, thread, message, req, zone, at));
+        assert.match(ack.text, /I’ll email you a reminder to finish your project/);
+        if (scenario !== 'no acknowledgment') {
+          const clock = t.mock.method(Date, 'now', () => Date.parse(at) + 1000);
+          await transaction((c) => acknowledgeReminderMail(c, id, ack.emailReminderId!, message.id));
+          clock.mock.restore();
+        }
+        if (scenario === 'changed address') await verify('other@example.org');
+        if (scenario === 'opt out') await transaction((c) => savePreferences(c, actor(), { email: to }));
+        assert(await deliverNext(api));
+        assert.equal(await deliverNext(api), false);
+        const {
+          rows: [delivery],
+        } = await db().query("SELECT status,reply_body FROM deliveries WHERE kind='chat_reminder'");
+        assert.equal(delivery.reply_body, null);
+        if (scenario === 'success' || scenario === 'provider failure') {
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0].url, 'https://api.resend.com/emails');
+          assert.deepEqual(calls[0].body.to, [to]);
+          assert.equal(calls[0].body.from, 'receipts@hugo.example.org');
+          assert.match(String(calls[0].body.text), /finish your project[\s\S]*America\/Vancouver/);
+          assert.match(calls[0].key!, /^hugo-reminder\/[\w-]{43}$/);
+          assert.equal(delivery.status, scenario === 'success' ? 'sent' : 'unavailable');
+        } else {
+          assert.deepEqual(calls, []);
+          assert.equal(delivery.status, scenario === 'overdue' ? 'unavailable' : 'cancelled');
+        }
+      });
+    }
   });
   test('a possible stop holds an unrelated group request until the route hold expires', async () => {
     await groupSetup();

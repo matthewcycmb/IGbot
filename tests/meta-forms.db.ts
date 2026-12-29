@@ -83,6 +83,7 @@ test('signed Meta DM questions survive missing Graph history, submission still r
   let haveHistory = false;
   const submissions: unknown[] = [];
   const photos: string[] = [];
+  const checkouts: string[] = [];
   let failPhoto = false;
   function fetchPhoto(link: string) {
     const file = new URL(link).pathname.split('/').at(-1)!;
@@ -122,6 +123,14 @@ test('signed Meta DM questions survive missing Graph history, submission still r
       assert.equal((await fetchPhoto(link)).status, 200);
       if (failPhoto) throw Error('Lost photo acknowledgement');
       return Response.json({ recipient_id: peer, message_id: 'photo-' + photos.length });
+    }
+    if (body.message.attachment?.payload?.buttons?.[0]?.title === 'Pay securely') {
+      const payload = body.message.attachment.payload;
+      assert.equal(payload.template_type, 'button');
+      assert.equal(payload.buttons.length, 1);
+      assert.equal(payload.buttons[0].type, 'web_url');
+      checkouts.push(payload.buttons[0].url);
+      body.message.text = payload.text;
     }
     replies.push(body.message.text);
     transcript.push(message('out-' + replies.length, body.message.text, true));
@@ -540,6 +549,137 @@ test('signed Meta DM questions survive missing Graph history, submission still r
     const thread = (await db().query<Thread>('SELECT * FROM threads WHERE id=$1', [id])).rows[0];
     assert.doesNotMatch(JSON.stringify(history(thread)), /Casey|5550123/);
   }
+  await t.test('fixed merchant checkout, verified payment and separate pickup acceptance', async (tc) => {
+    const env = { ...process.env };
+    tc.after(() => {
+      process.env = env;
+    });
+    await reset();
+    const shop = {
+      id: 'test-kitchen',
+      name: 'Test Kitchen',
+      timeZone: 'America/Vancouver',
+      stripeSecret: 'whsec_' + randomBytes(24).toString('hex'),
+      receiptSecret: randomBytes(32).toString('hex'),
+      offers: [
+        {
+          item: 'cheeseburgers',
+          quantity: 2,
+          totalCents: 2450,
+          currency: 'CAD',
+          estimateMinutes: 20,
+          url: 'https://buy.stripe.com/FictionalMerchant',
+          paymentLinkId: 'plink_FictionalMerchant',
+        },
+      ],
+    };
+    Object.assign(process.env, {
+      HUGO_WEB_AGENT: '1',
+      HUGO_CONCIERGE: '1',
+      HUGO_HOSTED_PICKUP: JSON.stringify([shop]),
+    });
+    const { POST: callback } = await import('../src/app/api/hugo-orders/[merchant]/route');
+    async function send(event: object, isMerchant = false, age = 0, wrong = false) {
+      const body = JSON.stringify(event);
+      const time = Math.floor(Date.now() / 1000) - age;
+      const header = isMerchant ? 'hugo-receipt-signature' : 'stripe-signature';
+      const signature = createHmac(
+        'sha256',
+        wrong ? 'fake' : isMerchant ? shop.receiptSecret : shop.stripeSecret,
+      )
+        .update(time + '.' + body)
+        .digest('hex');
+      const res = await callback(
+        new Request('https://bot.example/api/hugo-orders/test-kitchen', {
+          method: 'POST',
+          headers: { [header]: `t=${time},v1=${signature}` },
+          body,
+        }),
+        { params: Promise.resolve({ merchant: shop.id }) },
+      );
+      return res.status;
+    }
+    const offer = await turn('hugo order me 2 cheeseburgers from test kitchen');
+    assert.match(offer, /2 cheeseburgers from Test Kitchen.*\$24\.50 CAD total.*20 mins.*Apple Pay/);
+    assert.equal(checkouts.length, 1);
+    const url = new URL(checkouts[0]);
+    assert.equal(url.origin + url.pathname, shop.offers[0].url);
+    assert.deepEqual(Array.from(url.searchParams.keys()), ['client_reference_id']);
+    const ref = url.searchParams.get('client_reference_id');
+    assert.match(ref!, /^[\w-]{43}$/);
+    const id = metaChatId(account, peer);
+    assert(
+      !JSON.stringify(
+        history((await db().query('SELECT * FROM threads WHERE id=$1', [id])).rows[0]),
+      ).includes(ref!),
+    );
+    const session = {
+      id: 'cs_live_Example1234',
+      object: 'checkout.session',
+      livemode: true,
+      payment_status: 'paid',
+      status: 'complete',
+      mode: 'payment',
+      payment_link: shop.offers[0].paymentLinkId,
+      client_reference_id: ref,
+      amount_total: 2450,
+      currency: 'cad',
+    };
+    const event = (change = {}) => ({
+      type: 'checkout.session.completed',
+      livemode: true,
+      data: { object: { ...session, ...change } },
+    });
+    const order = {
+      type: 'order.accepted',
+      client_reference_id: ref,
+      session_id: session.id,
+      payment_link: session.payment_link,
+      ready_at: new Date(Date.now() + 1200000).toISOString(),
+    };
+    assert.equal(await send(event(), false, 0, true), 400);
+    assert.equal(await send(event(), false, 330), 400);
+    assert.equal(await send(order, true, 0, true), 400);
+    for (const change of [
+      { currency: 'usd' },
+      { livemode: false },
+      { amount_total: 24 },
+      { client_reference_id: 'a'.repeat(43) },
+      { payment_status: 'unpaid' },
+      { payment_link: 'plink_wrong' },
+    ])
+      assert.equal(await send(event(change)), 204);
+    assert.equal(await deliverNext(api), false);
+    assert.deepEqual(await Promise.all([send(event()), send(event())]), [204, 204]);
+    await deliver();
+    assert.match(replies.at(-1)!, /Payment received by Test Kitchen.*24\.50/);
+    assert.doesNotMatch(replies.at(-1)!, /order confirmed/i);
+    assert.equal(await send({ ...order, session_id: 'cs_live_different123' }, true), 204);
+    assert.equal(await deliverNext(api), false);
+    assert.deepEqual(await Promise.all([send(order, true), send(order, true)]), [204, 204]);
+    await deliver();
+    assert.match(replies.at(-1)!, /Order confirmed at Test Kitchen! Pickup at \d+:\d\d[ap]m local time/);
+    assert.equal(await send(event()), 204);
+    assert.equal(await deliverNext(api), false);
+    await reset();
+    await turn('order me two cheeseburgers from test kitchen');
+    const ref2 = new URL(checkouts.at(-1)!).searchParams.get('client_reference_id');
+    assert.notEqual(ref2, ref);
+    assert.equal(
+      await send({ ...order, client_reference_id: ref2, session_id: 'cs_live_second123' }, true),
+      204,
+    );
+    assert.equal(await deliverNext(api), false);
+    assert.equal(await send(event({ client_reference_id: ref2, id: 'cs_live_second123' })), 204);
+    await deliver();
+    assert.match(replies.at(-1)!, /Order confirmed/);
+    await reset();
+    await turn('order me 2 cheeseburgers from test kitchen');
+    const ref3 = new URL(checkouts.at(-1)!).searchParams.get('client_reference_id');
+    await db().query('UPDATE threads SET stopped=true WHERE id=$1', [metaChatId(account, peer)]);
+    assert.equal(await send(event({ client_reference_id: ref3, id: 'cs_live_third1234' })), 204);
+    assert.equal(await deliverNext(api), false);
+  });
   await t.test(
     'operator preview inspects Coquitlam only and emails the practice image exclusively to the connected operator',
     async (tc) => {

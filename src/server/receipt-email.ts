@@ -97,6 +97,13 @@ export async function sendReceiptMail(input: Mail & { to: string }): Promise<boo
   return resend(input.to, input.subject, input.text, 'hugo-confirmation/' + input.id, input.image);
 }
 
+// Reminder emails have no attachments or user-controlled headers and never
+// use the operator's connected Gmail account, even when Resend is down.
+export async function sendReminderMail(to: string, id: string, text: string) {
+  if (!mail.shape.id.safeParse(id).success || !mail.shape.text.safeParse(text).success) return false;
+  return resend(to, 'Your Hugo reminder', text, 'hugo-reminder/' + id);
+}
+
 // Practice uses the same dedicated sender. It has no destination
 // argument. Only the private operator's current Gmail profile supplies it.
 const composio = 'https://backend.composio.dev/api/v3';

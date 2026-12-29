@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { after, before, beforeEach, test } from 'node:test';
 import { GET } from '../src/app/api/health/[probe]/route';
-import { status } from '../src/server/account';
+import { control, status } from '../src/server/account';
 import { mac } from '../src/server/config';
 import { controlDb, db, transaction } from '../src/server/db';
 import { hugoReady, monitorSnapshot, runMonitor, workerFresh } from '../src/server/hugo-monitor';
@@ -71,6 +71,29 @@ beforeEach(async (t) => {
     interrupted=false,all_chats=false,enabled_at=now()-interval '2 hours',worker_at=now();
     DELETE FROM bot_monitor_alerts; DELETE FROM bot_history_usage; DELETE FROM bot_history_limits;
     DELETE FROM bot_model_usage; DELETE FROM threads; DELETE FROM bot_latency`);
+});
+
+test('operator support queue redacts identities, retains open tickets and expires resolved tickets only', async () => {
+  const reference = 'abcd1234abcd1234';
+  await db().query(`INSERT INTO threads(id,name,is_group,selected,bot_approved,synced,started_at)
+      VALUES ('meta:private-peer','private',false,true,true,true,now()-interval '9 days');
+    INSERT INTO bot_support_requests(reference,chat_id,requester,kind,opened_at)
+      VALUES ('abcd1234abcd1234','meta:private-peer','private-user','delete',now()-interval '8 days')`);
+  await maintain();
+  assert.equal((await status(null)).profile, undefined);
+  const tickets = (await status('test-operator')).profile?.monitor?.support;
+  assert.equal(tickets?.length, 1);
+  assert.equal(tickets?.[0].reference, reference);
+  assert.equal(tickets?.[0].title, 'Deletion request');
+  assert.doesNotMatch(JSON.stringify(tickets), /private/);
+  assert.deepEqual((await monitorSnapshot()).alerts, ['support_pending']);
+  await control({ action: 'resolve-support', reference }, 'test-operator');
+  assert.deepEqual((await monitorSnapshot()).alerts, []);
+  assert.deepEqual((await status('test-operator')).profile?.monitor?.support, []);
+  assert.equal((await db().query('SELECT 1 FROM threads')).rowCount, 1);
+  await db().query("UPDATE bot_support_requests SET resolved_at=now()-interval '8 days'");
+  await maintain();
+  assert.equal((await db().query('SELECT 1 FROM bot_support_requests')).rowCount, 0);
 });
 
 test('a durable, redacted operator report survives a rolled-back send and duplicate attempts', async () => {

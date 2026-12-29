@@ -19,6 +19,7 @@ import { MetaError } from '../src/server/meta-client';
 import { checkMetaRoute, metaStatus } from '../src/server/meta-routing';
 import { processNext, type Client } from '../src/server/process';
 import { taskReports } from '../src/server/task-reports';
+import { pendingSupport } from '../src/server/support';
 
 const schema = 'meta_routing_' + randomBytes(10).toString('hex');
 const account = 'uni-account',
@@ -234,6 +235,31 @@ describe('official private inbox and Unipile groups', () => {
     });
   });
 
+  test('a signed human handoff replaces queued replies and the operator gets the same reference', async () => {
+    await activate();
+    await webhook([entry('old', 'How do we play charades?')]);
+    await drain();
+    const handoff = entry('human', 'talk to a human');
+    await webhook([handoff]);
+    await drain();
+    await webhook([handoff, entry('details', 'personal information stays in the inbox')]);
+    await drain();
+    assert(await deliverNext(api));
+    await deliver();
+    const [ticket] = (await pendingSupport())!;
+    assert.equal(graphSends.length, 1);
+    assert(graphSends[0].message.text.includes(ticket.reference));
+    assert.match(graphSends[0].message.text, /paused/);
+    assert.equal(seen.length, 1);
+    assert.equal(uniSends.length, 0);
+    await webhook([entry('unsubscribe', 'UNSUBSCRIBE')]);
+    await drain();
+    await webhook([entry('late', 'delete my data')]);
+    await drain();
+    assert.equal((await pendingSupport())?.length, 2);
+    assert.equal(await deliverNext(api), false);
+    assert.equal(graphSends.length, 1);
+  });
   test('a failed model call is reported at delivery and STOP cancels a pending failure reply', async () => {
     await db().query('DELETE FROM bot_monitor_alerts');
     await activate();
@@ -303,7 +329,10 @@ describe('official private inbox and Unipile groups', () => {
       welcome.attachment.payload.buttons.map((b) => b.title),
       ['Set up Hugo', 'Maybe later'],
     );
-    assert.match(welcome.attachment.payload.text, /booking details once.*Google Calendar.*or just tell me/);
+    assert.match(
+      welcome.attachment.payload.text,
+      /^hey, i'm hugo 🐶 your ai personal assistant\.[\s\S]*what can i help with\?$/,
+    );
     const link = welcome.attachment.payload.buttons[0].url!;
     assert.match(link, /^https:\/\/bot\.example\/connect#[\w-]{43}$/);
     assert.equal(seen.length, 0);

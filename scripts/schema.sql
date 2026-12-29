@@ -349,3 +349,19 @@ ALTER TABLE bot_booking_receipts ADD COLUMN IF NOT EXISTS mail_released_at times
 ALTER TABLE bot_booking_receipts ADD COLUMN IF NOT EXISTS invite_pending boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS booking_invite_pending ON bot_booking_receipts(created_at) WHERE invite_pending;
 -- END HUGO RECEIPT INVITATIONS
+
+-- BEGIN HUGO SUPPORT REQUESTS
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS support_paused boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS bot_support_requests (
+  reference text PRIMARY KEY CHECK (reference ~ '^[0-9a-f]{16}$'),
+  chat_id text NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  requester text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('delete','human','problem')),
+  opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  resolved_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS bot_support_open_unique
+  ON bot_support_requests (chat_id,requester,kind) WHERE resolved_at IS NULL;
+CREATE INDEX IF NOT EXISTS bot_support_inbox
+  ON bot_support_requests (opened_at) WHERE resolved_at IS NULL;
+-- END HUGO SUPPORT REQUESTS

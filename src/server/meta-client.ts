@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { retrySeconds } from '../provider';
+import { hugoWelcome } from '../group-welcome';
 import { origin } from './config';
 import { metaWindowMs } from './meta-config';
 
@@ -17,11 +18,12 @@ export const metaRoutes = {
 } as const;
 export type MetaRoute = (typeof metaRoutes)[keyof typeof metaRoutes];
 export const metaFields = ['messages', 'message_reactions'] as const;
-export const metaWelcome = `hey, i’m hugo 🐶 i can help book appointments, make plans and send reminders.
-
-verify your email for automatic receipts. save your booking details once and link Google Calendar, or just tell me what you need.`;
+export const metaWelcome = hugoWelcome;
+export const setupInfo = `verify your email for automatic receipts. save your booking details once and link Google Calendar, or just tell me what you need.`;
 export const receiptInvite =
   'Want this receipt by email too? Open this link within 10 minutes and verify once. I’ll email this one and future receipts automatically.';
+export const reminderInvite =
+  'Verify your email in setup, then reply “email reminder” here. No email reminder is scheduled yet.';
 const linkHint = '\n\nOpen this link or copy it into your browser.\n';
 type Transport = (route: MetaRoute, dispatch: () => Promise<Response>) => Promise<Response>;
 
@@ -159,7 +161,10 @@ function publicOrigin() {
 
 // This token comes from sealed delivery metadata, never the wording of a DM.
 // Only put it in the URL fragment, so HTTP request paths and logs omit it.
-function setupMessages(token: string, prompt: typeof metaWelcome | typeof receiptInvite) {
+function setupMessages(
+  token: string,
+  prompt: typeof metaWelcome | typeof setupInfo | typeof receiptInvite | typeof reminderInvite,
+) {
   if (!/^[\w-]{43}$/.test(token)) throw new MetaError('invalid');
   const url = publicOrigin() + '/connect#' + token;
   const text = prompt + (prompt === receiptInvite ? '\n' : linkHint) + url;
@@ -186,9 +191,12 @@ function setupMessages(token: string, prompt: typeof metaWelcome | typeof receip
 // Keep only the original prompt for echo detection, even for an older template.
 function historyText(text: string, self: boolean) {
   if (/\/api\/hugo-confirmation\/[\w-]{43}\.png/.test(text)) return '';
+  if (text.includes('buy.stripe.com/') && text.includes('client_reference_id=')) return '';
   const link = /\/connect#[\w-]{43}/.test(text);
   if (!self) return link ? '' : text;
+  if (link && text.startsWith(setupInfo)) return setupInfo;
   if (link && text.startsWith(receiptInvite)) return receiptInvite;
+  if (link && text.startsWith(reminderInvite)) return reminderInvite;
   return link || text.startsWith(metaWelcome + linkHint) ? metaWelcome : text;
 }
 
@@ -506,11 +514,43 @@ export class MetaClient {
     lastInboundAt: Date,
     setupToken?: string,
     plainSetupLink = false,
+    payUrl?: string,
   ) {
     if (!fitsMetaText(text) || (replyTo !== undefined && !mid.safeParse(replyTo).success))
       throw new MetaError('invalid');
+    if (payUrl !== undefined) {
+      // Only a server-issued offer can request this template. Never turn
+      // model-written links into trusted payment buttons.
+      if (
+        setupToken !== undefined ||
+        plainSetupLink ||
+        replyTo !== undefined ||
+        !/^https:\/\/buy\.stripe\.com\/[a-zA-Z0-9]{8,128}\?client_reference_id=[\w-]{43}$/.test(payUrl) ||
+        !fitsMetaText(text + '\n' + payUrl)
+      )
+        throw new MetaError('invalid');
+      try {
+        return await this.sendMessage(recipientId, lastInboundAt, {
+          attachment: {
+            type: 'template',
+            payload: {
+              template_type: 'button',
+              text,
+              buttons: [{ type: 'web_url', title: 'Pay securely', url: payUrl }],
+            },
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof ButtonRejected)) throw error;
+        return this.sendMessage(recipientId, lastInboundAt, { text: text + '\n' + payUrl });
+      }
+    }
     if (setupToken !== undefined || plainSetupLink) {
-      if (!setupToken || (text !== metaWelcome && text !== receiptInvite) || replyTo !== undefined)
+      if (
+        !setupToken ||
+        (text !== metaWelcome && text !== setupInfo && text !== receiptInvite && text !== reminderInvite) ||
+        replyTo !== undefined
+      )
         throw new MetaError('invalid');
       const { plain, buttons } = setupMessages(setupToken, text);
       // Instagram Web does not render button templates. A typed request for

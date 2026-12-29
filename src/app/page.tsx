@@ -822,6 +822,39 @@ export default function Page() {
           </a>
         )}
         {handle && <OperatorAlerts profile={p} />}
+        {handle && monitor?.support !== undefined && (
+          <details className="private-mode service-status" open={!!monitor.support?.length}>
+            <summary>Support requests {monitor.support && `· ${monitor.support.length}`}</summary>
+            {monitor.support === null ? (
+              <p>Support requests are temporarily unavailable. Check the Instagram inbox.</p>
+            ) : monitor.support.length === 0 ? (
+              <p>No open requests.</p>
+            ) : (
+              <>
+                <p>
+                  Showing the oldest 50 open requests. Find the reference or time in Instagram. Verify and
+                  handle each request there before closing it here. Closing a request doesn’t delete data.
+                </p>
+                {monitor.support.map((item) => (
+                  <section key={item.reference} style={{ marginBlock: '1rem' }}>
+                    <strong>{item.title}</strong>
+                    <p>
+                      {item.group ? 'Group' : 'Private DM'} · {time(item.at, p.timezone)}
+                    </p>
+                    <p>Reference {item.reference}</p>
+                    <button
+                      className="secondary"
+                      disabled={busy}
+                      onClick={() => void action({ action: 'resolve-support', reference: item.reference })}
+                    >
+                      {item.paused ? 'End human handoff' : 'Mark handled'}
+                    </button>
+                  </section>
+                ))}
+              </>
+            )}
+          </details>
+        )}
         {handle && monitor?.reports !== undefined && (
           <details className="private-mode service-status">
             <summary>Task reports {monitor.reports && `· ${monitor.reports.length}`}</summary>

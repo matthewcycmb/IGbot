@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { directMessages, mac, open, origin, seal, token } from './config';
 import { isMetaChat, metaMode } from './meta-config';
-import { metaWelcome } from './meta-client';
+import { metaWelcome, setupInfo } from './meta-client';
 import type { Thread } from './db';
 import type { BotReply } from './group-bot';
 
@@ -143,7 +143,7 @@ export async function setupTurn(
   if (!(await admit())) return;
   const setupToken = await createSetupInvite(c, t.id, actor);
   return {
-    text: metaWelcome,
+    text: explicit ? setupInfo : metaWelcome,
     setupToken,
     plainSetupLink: /link$/i.test(command) || wantsReceipts.test(command) || getStarted.test(command),
     omitQuote: true,

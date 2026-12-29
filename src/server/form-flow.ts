@@ -1,3 +1,4 @@
+import { pickupQuote, preparePickup } from './hosted-pickup';
 import { paymentRequest, invitePayment, claimPayment } from './private-checkout';
 import { pickupRequest, pickupIntake, validPickup, finishPickup, type PickupDraft } from './pickup-intake';
 import {
@@ -875,6 +876,8 @@ export async function formTurn(
         },
       };
     }
+    const quote = pickupQuote(text);
+    if (quote) return (await admit()) ? preparePickup(c, t.id, m.id, m.senderId, quote) : null;
     const payment = paymentRequest(m, t, last);
     if (payment) {
       if (!(await admit())) return null;

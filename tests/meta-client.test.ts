@@ -7,7 +7,9 @@ import {
   metaFields,
   metaRoutes,
   metaWelcome,
+  setupInfo,
   receiptInvite,
+  reminderInvite,
   type MetaRoute,
 } from '../src/server/meta-client';
 
@@ -268,10 +270,25 @@ const setupOrigin = 'https://hugo.example';
 const setupLink = setupOrigin + '/connect#' + setupToken;
 const badTemplate = () => Response.json({ error: { code: 100, error_subcode: 2018397 } }, { status: 400 });
 
+test('a reminder setup invitation uses the private connection button and only an exact server template', async (t) => {
+  process.env.APP_ORIGIN = setupOrigin;
+  const { client, calls } = fixture(t, receipt);
+  await client.send(peer, reminderInvite, undefined, active, setupToken);
+  const payload = (await calls[0].json()).message.attachment.payload;
+  assert.equal(payload.text, reminderInvite);
+  assert.equal(payload.buttons[0].url, setupLink);
+  await assert.rejects(client.send(peer, reminderInvite + ' altered', undefined, active, setupToken));
+  assert.equal(calls.length, 1);
+});
+
 test('only a trusted setup delivery can show the two Instagram buttons', async (t) => {
   process.env.APP_ORIGIN = setupOrigin + '/';
   process.env.META_LOGIN = 'unified';
-  assert.match(metaWelcome, /verify your email for automatic receipts/i);
+  assert.equal(
+    metaWelcome,
+    "hey, i'm hugo 🐶 your ai personal assistant.\n\ni can help you make plans, book appointments and remember stuff.\n\nwhat can i help with?",
+  );
+  assert.match(setupInfo, /verify your email for automatic receipts/i);
   const { client, calls, routes } = fixture(t, receipt, receipt, receipt);
   assert.deepEqual(await client.send(peer, metaWelcome, undefined, active, setupToken), {
     id: receipt.message_id,
@@ -864,4 +881,27 @@ test('private attachment URLs never enter recovered sender text', async (t) => {
   assert.equal(messages.length, 3);
   assert(!JSON.stringify(messages).includes(confirmationPath));
   assert(messages.every((m) => (m.self ? m.text === '' : m.text === incoming.message)));
+});
+
+test('hosted pay button requires trusted HTTPS, one definitive fallback and a live DM window', async (t) => {
+  const url = 'https://buy.stripe.com/FictionalShop?client_reference_id=' + 'a'.repeat(43);
+  const { client, calls } = fixture(t, badTemplate(), receipt, Response.json({}, { status: 503 }));
+  const send = (payUrl: string, at = active) =>
+    client.send(peer, 'Review and pay', undefined, at, undefined, false, payUrl);
+  for (const bad of [
+    url + '#leak',
+    url + '&more=1',
+    url.replace('stripe.com', 'stripe.com.evil.example'),
+    url.replace('https', 'http'),
+    url.slice(0, -1),
+  ])
+    await assert.rejects(send(bad), error('invalid'));
+  await assert.rejects(send(url, new Date(Date.now() - 86400000)), error('window'));
+  await send(url);
+  assert.deepEqual((await calls[0].json()).message.attachment.payload.buttons, [
+    { type: 'web_url', title: 'Pay securely', url },
+  ]);
+  assert.deepEqual((await calls[1].json()).message, { text: 'Review and pay\n' + url });
+  await assert.rejects(send(url), error('unavailable'));
+  assert.equal(calls.length, 3);
 });

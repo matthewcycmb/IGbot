@@ -1340,10 +1340,10 @@ describe('dedicated Instagram group bot with fake AI and Instagram', () => {
     assert.deepEqual(quotes, [undefined, 'fast']);
     const intro = sent[0];
     assert.equal(intro.text, groupWelcome());
-    assert.match(intro.text, /^hey everyone, i'm hugo - your group's personal assistant/);
-    assert.match(intro.text, /book a table for 4/);
+    assert.match(intro.text, /^hey, i'm hugo 🐶 your ai personal assistant/);
+    assert.match(intro.text, /make plans, book appointments and remember stuff/);
     assert.match(intro.text, /reply to me or tag @hugo and i'll respond/);
-    assert.match(intro.text, /hugo, what should we eat tonight\?/);
+    assert.match(intro.text, /what can i help with\?/);
     assert.match(intro.text, /anyone can send “hugo stop” to mute me for the group/);
     assert.doesNotMatch(intro.text, /[A-Z\u2014]/);
     assert.equal(sent[1].text, 'Try charades');

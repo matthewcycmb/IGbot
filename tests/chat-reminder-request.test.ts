@@ -6,6 +6,27 @@ const at = '2026-12-28T06:05:19.200Z';
 const zone = 'America/Vancouver';
 const read = (s: string, group = true) => parseChatReminder(s, at, zone, group);
 
+test('relative days keep the local clock time, including across daylight saving changes', () => {
+  for (const phrase of ['in 3 days', 'in three days', '3 days from now']) {
+    assert.deepEqual(read('remind me ' + phrase + ' to stretch', false), {
+      kind: 'schedule',
+      target: 'me',
+      cue: 'to',
+      task: 'stretch',
+      dueAt: '2026-12-31T06:05:19.200Z',
+    });
+  }
+  const later = parseChatReminder(
+    'remind me in 3 days to stretch',
+    '2026-03-06T15:00:00.000Z',
+    'America/New_York',
+    false,
+  );
+  assert(later?.kind === 'schedule');
+  assert.equal(later.dueAt, '2026-03-09T14:00:00.000Z');
+  assert.equal(read('remind me on Friday to stretch', false)?.kind, 'ask');
+});
+
 test('a named reminder posts here tomorrow in Vancouver even when the UTC date differs', () => {
   for (const text of [
     'Remind ava tomorrow at 8am, send a message here',

@@ -89,6 +89,7 @@ export type SetupState = {
     historyRetryAt?: string;
     historyUsage?: { allowance: number; remaining: number; resetAt: string; checkedAt: string };
     monitor?: {
+      support?: { reference: string; title: string; at: string; group: boolean; paused: boolean }[] | null;
       reports?: { reference: string; channel: string; title: string; action: string; at: string }[] | null;
       deliveries: { sent: number; failed: number; overdue: number } | null;
       replyP95Ms: number | null;

@@ -41,14 +41,21 @@ function timing(body: string, at: string, zone: string) {
   const hits = dates(body, at, zone);
   if (hits.length !== 1 || hits[0].end) return;
   const { start, text, index } = hits[0];
-  if (!start.isCertain('hour')) return;
+  // A relative day means the current local clock time on that day. A bare
+  // date like “Friday” still needs the sender to choose a time.
+  const relativeDay =
+    /^(?:in )?(?:\d+|[a-z]+) days?(?: from now)?$/i.test(text) && /^(?:in )| from now$/i.test(text);
+  if (!start.isCertain('hour') && !relativeDay) return;
   const left = trim(body.slice(0, index)).replace(/(?:^| )(?:on|at|for)$/i, '');
   const right = trim(body.slice(index + text.length));
   const rest = trim(left + ' ' + right);
   if (/\b(?:today|tomorrow|tonight|yesterday|\d+\s*(?:am|pm|mins?|hours?|seconds?))\b/i.test(rest)) return;
 
   let dueAt: string | undefined;
-  if (
+  if (relativeDay) {
+    const localTime = Temporal.Instant.from(at).toZonedDateTimeISO(localZone(zone, at)).toPlainTime();
+    dueAt = appointmentInstant(start.date().toISOString().slice(0, 10), localTime.toString(), zone);
+  } else if (
     start.isCertain('millisecond') &&
     /(?:seconds?|minutes?|hours?|secs?|mins?|hrs?|\d\s*[hms])\b/i.test(text)
   ) {

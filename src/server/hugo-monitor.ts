@@ -38,9 +38,9 @@ export function workerFresh(ageSeconds: number | null) {
 const healthQuery = {
   query_timeout: 1500,
   text: `WITH schema_probe AS (
-    SELECT t.bot_approved, e.stop_candidate, e.ai_claim, d.defer_until, a.slow_status, a.status_due_at,
+    SELECT t.bot_approved, t.support_paused, r.resolved_at, e.stop_candidate, e.ai_claim, d.defer_until, a.slow_status, a.status_due_at,
       h.remaining, l.retry_at, u.estimated_usd, m.last_logged, pc.route, wl.slot, ai.usd, ai.ceiling, ai.blocked_until
-    FROM threads t, events e, deliveries d, bot_actions a, bot_history_usage h,
+    FROM threads t, bot_support_requests r, events e, deliveries d, bot_actions a, bot_history_usage h,
       bot_history_limits l, bot_model_usage u, bot_monitor_alerts m, bot_provider_calls pc, bot_worker_leases wl, bot_ai_capacity ai LIMIT 0
   )
   SELECT account_id,self_id,bot_handle,bot_direct_since,all_chats,meta_dm_key,meta_dm_since,
@@ -157,6 +157,7 @@ type Totals = {
   ai_cooldown: boolean;
   failed_event: boolean;
   task_failure: boolean;
+  support_pending: boolean;
   stale_event: boolean;
   allowance: number | null;
   remaining: number;
@@ -177,6 +178,7 @@ const totalsQuery = {
   text: `SELECT h.allowance,h.remaining,h.reset_at,h.checked_at,l.retry_at,
     EXISTS(SELECT 1 FROM events WHERE retries>=4 AND body IS NULL AND received_at>now()-interval '1 hour') AS failed_event,
     EXISTS(SELECT 1 FROM bot_monitor_alerts WHERE code LIKE 'task.v1.%' AND last_logged>now()-interval '1 hour') AS task_failure,
+    EXISTS(SELECT 1 FROM bot_support_requests WHERE resolved_at IS NULL) AS support_pending,
     EXISTS(SELECT 1 FROM events WHERE body IS NOT NULL AND run_at<now()-interval '30 seconds') AS stale_event,
     EXISTS(SELECT 1 FROM bot_ai_capacity WHERE month=date_trunc('month',now() AT TIME ZONE 'UTC')::date AND usd>=ceiling*0.8) AS ai_high,
     EXISTS(SELECT 1 FROM bot_ai_capacity WHERE blocked_until>now()) AS ai_cooldown,
@@ -226,6 +228,7 @@ export async function botActivity(accountId?: string): Promise<Activity> {
     if (r.stale_event) state.alerts.push('inbox_backlog');
     if (r.failed_event) state.alerts.push('inbox_failed');
     if (r.task_failure) state.alerts.push('task_failures');
+    if (r.support_pending) state.alerts.push('support_pending');
     state.searchesToday = r.searches;
     state.usdToday = r.usd;
     state.unknownPriceCalls = r.unpriced;

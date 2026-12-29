@@ -5,6 +5,7 @@ import { isStopCommand } from '../planner/evaluate';
 import { allowed, clearData, mute, retainStops, owner, transaction, type Owner, type Thread } from './db';
 import { enforcePause } from './enforcement';
 import { cancelPausedControl } from './reminder-control';
+import { requestSupport, supportKind } from './support';
 import { addressedText } from './bot-address';
 import { botHandle, directMessages, mac, scope, seal } from './config';
 
@@ -127,12 +128,16 @@ export async function ingestMessage(
     )
       return;
     const known = await route(c, m.chatId, key);
-    if (!known?.bot_approved || known.stopped || !(Date.parse(m.at) >= +activeStart(org, known))) return;
+    if (!known?.bot_approved || !(Date.parse(m.at) >= +activeStart(org, known))) return;
     const senderId = mac('participant', JSON.stringify([known.id, m.senderId]));
     if (!known.is_group && senderId !== known.direct_peer) return;
     const handle = botHandle(org.bot_handle) || '';
     // Never queue a reply or require a provider read during a safety hold.
-    if (isStopCommand(addressedText(m.text, handle) ?? m.text)) return mute(c, known.id, true);
+    const command = addressedText(m.text, handle) ?? m.text;
+    if (!known.is_group && !m.voice && supportKind(command) === 'delete')
+      await requestSupport(c, known, senderId, m.id, 'delete');
+    if (known.stopped) return;
+    if (isStopCommand(command)) return mute(c, known.id, true);
     if (handle && known.selected && !known.muted)
       await cancelPausedControl(
         c,
@@ -150,6 +155,22 @@ export async function ingestMessage(
     m.senderId !== org.self_id &&
     m.profileId !== org.self_id &&
     (t.is_group || mac('participant', JSON.stringify([t.id, m.senderId])) === t.direct_peer);
+  // A verified DM may still request privacy review after STOP. This never
+  // reopens the messaging window, queues a reply or saves the request text.
+  if (
+    scope() === 'bot' &&
+    botPeer &&
+    t &&
+    !t.is_group &&
+    (t.stopped || t.muted) &&
+    event.kind === 'new' &&
+    !m.voice &&
+    Date.parse(m.at) >= +activeStart(org, t) &&
+    supportKind(addressedText(m.text, botHandle(org.bot_handle) || '') ?? m.text) === 'delete'
+  ) {
+    await requestSupport(c, t, t.direct_peer!, m.id, 'delete');
+    return;
+  }
   // A participant may opt out while the organizer has the chat turned
   // off. Record only the opt-out flag for a known, unambiguous route.
   if (

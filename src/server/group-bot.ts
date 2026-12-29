@@ -70,9 +70,11 @@ export function followsGreeting(history: Message[], handle: string, now: string)
 }
 
 export type BotReply = {
+  support?: true;
   issue?: TaskReason;
   setupToken?: string;
   plainSetupLink?: boolean;
+  payUrl?: string;
   receiptPreview?: true;
   text: string;
   quoteId: string;
@@ -81,6 +83,7 @@ export type BotReply = {
   browserPage?: string;
   reminderTimePrompt?: true;
   reminderDueAt?: string;
+  emailReminderId?: string;
   pin?: PinAction;
   appointment?: Appointment;
   form?: { id: string; submit: boolean; sender: string; approvalTurns?: number };

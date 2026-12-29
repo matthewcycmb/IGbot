@@ -9,8 +9,14 @@ import { leaseMs, startTurnHeartbeat } from './worker-leases';
 import { isDeepStrictEqual } from 'node:util';
 import { appointmentPlan, withAppointment } from './appointment-plan';
 import { groupAppointment } from './booked-appointment';
-import { isChatReminderCancellation, reminderRequest, scheduleChatReminder } from './chat-reminders';
-import { cancelReminderControl, withdrawnPlans } from './reminder-control';
+import {
+  isChatReminderCancellation,
+  reminderRequest,
+  revokeReminderSource,
+  scheduleChatReminder,
+} from './chat-reminders';
+import { cancelPausedControl, cancelReminderControl, withdrawnPlans } from './reminder-control';
+import { requestSupport, supportKind } from './support';
 import { cancelDraft, isDraftCancellation } from './bot-actions';
 import { formTurn, type FormSearch } from './form-flow';
 import type { FormTransport } from './waitlist';
@@ -328,6 +334,7 @@ async function processMessage(
   const handle = botHandle(org.bot_handle);
   if (t.bot_approved && (!handle || (m.self && (event.kind === 'reaction' || event.kind === 'new')))) return;
   if (event.kind === 'reaction') {
+    if (t.support_paused) return;
     if (!m.replyTo || m.chatId !== t.id || Date.parse(m.at) < t.started_at.getTime()) return;
     const plans = structuredClone(t.plans);
     const p = plans.find((plan) => acceptsReaction(plan, m, now));
@@ -350,6 +357,7 @@ async function processMessage(
     recent = recent.filter((h) => Date.parse(h.at) >= t.started_at.getTime());
   if (event.kind !== 'new') {
     if (handle && t.is_group) await advanceNudge(c, t.id);
+    if (handle && isMetaChat(t.id)) await revokeReminderSource(c, t.id, m.id);
     if (handle) await c.query('DELETE FROM chat_tasks WHERE chat_id=$1 AND source_id=$2', [t.id, m.id]);
     if (handle)
       await c.query(
@@ -381,6 +389,11 @@ async function processMessage(
       recent.filter((h) => h.id !== m.id),
     );
   }
+  const support =
+    handle && t.bot_approved && !m.voice && (!t.is_group || addressed !== undefined)
+      ? supportKind(addressed ?? m.text)
+      : undefined;
+  if (t.support_paused && handle && !support) return cancelPausedControl(c, t, normalize(m), handle);
   const mark = await c.query(
     'INSERT INTO message_marks(chat_id,message_id,digest) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
     [t.id, m.id, mac('content', m.text)],
@@ -388,6 +401,14 @@ async function processMessage(
   if (!mark.rowCount) return;
   if (recent.some((h) => h.id === m.id)) return;
   const age = Date.parse(now) - Date.parse(m.at);
+  if (support) {
+    if (t.is_group) await advanceNudge(c, t.id);
+    const source = normalize(m);
+    const text = await requestSupport(c, t, source.senderId, source.id, support);
+    if (text && age >= -5000 && age < replyAgeLimit)
+      await queueReply(c, t, source, { text, omitQuote: true, support: true });
+    return;
+  }
   const behind = recent.some((h) => h.at > m.at) || age > replyAgeLimit;
   const actorKey = handle ? mac('reservation-actor', m.senderId) : undefined;
   // A voice transcription and its answer share one turn, including when the
